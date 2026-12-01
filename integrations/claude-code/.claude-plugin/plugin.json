@@ -14,5 +14,19 @@
     "codex",
     "hermes",
     "mcp"
-  ]
+  ],
+  "icon": ".claude-plugin/icon.png",
+  "network": {
+    "hosts": [
+      "huggingface.co",
+      "github.com",
+      "objects.githubusercontent.com",
+      "pypi.org",
+      "files.pythonhosted.org",
+      "download.pytorch.org",
+      "neosift.aiforge.uk",
+      "openrouter.ai",
+      "api.openai.com"
+    ]
+  }
 }
