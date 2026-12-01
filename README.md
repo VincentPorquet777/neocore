@@ -1,4 +1,9 @@
-# NeoCore
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/VincentPorquet777/neocore/main/docs/assets/neocore-lockup-dark-bg.svg">
+    <img src="https://raw.githubusercontent.com/VincentPorquet777/neocore/main/docs/assets/neocore-lockup-light-bg.svg" alt="NeoCore" width="420">
+  </picture>
+</p>
 
 [![test](https://github.com/VincentPorquet777/neocore/actions/workflows/test.yml/badge.svg)](https://github.com/VincentPorquet777/neocore/actions/workflows/test.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
