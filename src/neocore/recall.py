@@ -28,6 +28,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -125,12 +126,48 @@ FactExtractor = Callable[[dict[str, Any]], Sequence[dict[str, Any]]]
 Embedder = Callable[[Sequence[str]], Sequence[Sequence[float]]]
 
 
+def _fold(char: str) -> str:
+    """A Latin letter without its accent ("é" -> "e"), as SQLite's unicode61 tokenizer indexes
+    it; letters of other scripts stay as they are, as that tokenizer keeps them."""
+    if char.isascii():
+        return char
+    base = unicodedata.normalize("NFKD", char)
+    return base[0] if base[0].isascii() and base[0].isalpha() else char
+
+
 def query_terms(text: str) -> list[str]:
+    """The words of ``text`` worth matching, in any script ("données" -> "donnees"; Arabic and
+    Cyrillic words as written). Chinese and Japanese have no spaces: a run of them is one
+    term, which matches only the same run in a memory, so recall there rests on the embedder."""
     seen: dict[str, None] = {}
-    for token in re.findall(r"[a-z0-9]+", text.lower()):
+    folded = "".join(_fold(c) for c in text.lower())
+    for token in re.findall(r"[^\W_]+", folded):
         if len(token) > 1 and token not in _STOP:
             seen.setdefault(token, None)
     return list(seen)
+
+
+def _wide(char: str) -> bool:
+    return unicodedata.east_asian_width(char) == "W" and char.isalpha()
+
+
+def word_count(text: str) -> int:
+    """Words in ``text``, a run of Chinese or Japanese counting one per two characters."""
+    count = 0
+    for word in _WORD.findall(text):
+        wide = sum(_wide(c) for c in word)
+        count += max(1, wide // 2) if wide else 1
+    return count
+
+
+def prompt_words(text: str) -> int:
+    """How many words ``text`` says: its terms, with a run of Chinese or Japanese counted as one
+    word per two characters (they have no spaces)."""
+    count = 0
+    for term in query_terms(text):
+        wide = sum(_wide(c) for c in term)
+        count += max(1, wide // 2) if wide else 1
+    return count
 
 
 def split_spans(content: str, *, limit: int = SPAN_CHARACTERS) -> list[tuple[int, int]]:
@@ -294,9 +331,7 @@ class GovernedRecall:
         # Off when a separate process keeps the index current (``backfill`` after each capture):
         # a foreground refresh would then only wait on that writer's lock.
         self.refresh_on_recall = refresh_on_recall
-        self.embedder = embedder
-        self.query_embedder = query_embedder or embedder
-        self.embedding_model = embedding_model
+        self.use_embedder(embedder, embedding_model, query_embedder)
         # Measured on LoCoMo and LongMemEval-S: dense evidence outranks lexical 2:1 in the fusion.
         self.dense_weight = dense_weight
         self._coverage = 1.0  # share of the permitted history the last dense ranking could see
@@ -411,7 +446,8 @@ class GovernedRecall:
                 "SELECT s.span_id AS id,s.anchored_text AS text FROM recall_spans s "
                 "LEFT JOIN recall_vectors v ON v.span_id=s.span_id AND v.model=? "
                 "WHERE v.span_id IS NULL ORDER BY s.rowid LIMIT ?",
-                "INSERT OR REPLACE INTO recall_vectors(span_id,model,vector) VALUES(?,?,?)",
+                "INSERT OR REPLACE INTO recall_vectors(span_id,model,vector) SELECT ?,?,? "
+                "WHERE EXISTS(SELECT 1 FROM recall_spans WHERE span_id=?)",
                 limit,
             )
             if limit is not None:
@@ -420,7 +456,8 @@ class GovernedRecall:
                 "SELECT f.fact_id AS id,f.text AS text FROM recall_facts f "
                 "LEFT JOIN recall_fact_vectors v ON v.fact_id=f.fact_id AND v.model=? "
                 "WHERE v.fact_id IS NULL ORDER BY f.rowid LIMIT ?",
-                "INSERT OR REPLACE INTO recall_fact_vectors(fact_id,model,vector) VALUES(?,?,?)",
+                "INSERT OR REPLACE INTO recall_fact_vectors(fact_id,model,vector) SELECT ?,?,? "
+                "WHERE EXISTS(SELECT 1 FROM recall_facts WHERE fact_id=?)",
                 limit,
             )
         return counts
@@ -506,6 +543,16 @@ class GovernedRecall:
                 put += 1
         return put
 
+    def use_embedder(self, embedder: Embedder | None, model: str,
+                     query_embedder: Embedder | None = None) -> None:
+        """Embed with ``embedder`` from now on (``model`` names its vectors). An embedder with a
+        ``query`` method embeds questions with it (e5: "query: " vs "passage: ")."""
+        side = getattr(embedder, "query", None)
+        self.embedder = embedder
+        self.query_embedder = query_embedder or (side if callable(side) else None) or embedder
+        self.embedding_model = model if embedder is not None else ""
+        self._coverage = 1.0
+
     def _embed_missing(self, select: str, insert: str, limit: int | None, batch: int = 64) -> int:
         from array import array
 
@@ -518,10 +565,12 @@ class GovernedRecall:
                 break
             vectors = self.embedder([str(r["text"]) for r in rows])
             with self.store.connection() as connection:
+                # Only for rows that still exist: one forgotten while this batch was embedded
+                # must not get its vector back.
                 connection.executemany(
                     insert,
                     [
-                        (str(r["id"]), self.embedding_model, array("f", v).tobytes())
+                        (str(r["id"]), self.embedding_model, array("f", v).tobytes(), str(r["id"]))
                         for r, v in zip(rows, vectors, strict=True)
                     ],
                 )
@@ -869,7 +918,8 @@ class GovernedRecall:
         active = self._permitted_evidence(scopes, set()) if scopes else set()
         return consolidation.consolidate(
             self.store.rows, self.consolidation, judge, active=active, max_calls=max_calls,
-            tau=consolidation.TAU if tau is None else tau, model=self.embedding_model)
+            tau=getattr(self.embedder, "same_topic", consolidation.TAU) if tau is None else tau,
+            model=self.embedding_model)
 
     def _nearest(
         self, cache: _VectorCache, query_vector: Any, allowed: set[str], limit: int
@@ -878,6 +928,7 @@ class GovernedRecall:
 
         ids, matrix = cache.load(self.store, self.embedding_model)
         if matrix is None or not len(ids):
+            self._coverage = 0.0  # nothing embedded yet: the dense ranking sees nothing
             return []
         # While a backfill runs, only part of the history has vectors: the dense ranking can
         # only see that part, so its vote counts in proportion to what it can see.
@@ -1366,7 +1417,7 @@ def _render(
         for span in spans:
             # Pasted or re-sent text recurs across turns; one copy of it is enough.
             key = " ".join(span.text.split())
-            if key in shown or (not span.matched and len(_WORD.findall(span.text)) < 3):
+            if key in shown or (not span.matched and word_count(span.text) < 3):
                 continue  # a neighbour line like "```" or "---" adds bytes, not context
             cost = len(_line(span).encode()) + 1
             if span.evidence_id not in headed:

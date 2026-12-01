@@ -26,7 +26,7 @@ Recall works in four steps.
 1. **Permit.** The permitted set is computed first. It holds the messages that are in an allowed
    scope, active, on a live branch and at their latest revision, minus the conversation that is
    asking. Ranking only ever sees this set, so a forbidden message can't rank its way in.
-2. **Rank.** BM25 (SQLite FTS5) and dense similarity (bge-small-en-v1.5, a local 35 MB ONNX
+2. **Rank.** BM25 (SQLite FTS5) and dense similarity (bge-small-en-v1.5, a local 65 MB ONNX
    model) each rank the permitted messages. Reciprocal-rank fusion merges the two lists, with
    dense counted double. A line rarely names its own topic, so lines are also matched through
    the turn around them.

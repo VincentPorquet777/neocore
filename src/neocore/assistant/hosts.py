@@ -106,7 +106,9 @@ def main(argv: list[str]) -> None:
     try:
         if os.environ.get("NEOCORE_DISABLED"):
             return
-        event = json.loads(sys.stdin.read() or "{}")
+        from neocore.assistant.memory import read_event
+
+        event = read_event()
         if not isinstance(event, dict):
             return
         if argv[1] == "prompt":

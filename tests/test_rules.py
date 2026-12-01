@@ -230,7 +230,9 @@ def test_build_checks_cited_words_word_for_word(tmp_path: Path) -> None:
 
 # ----- which hooks get installed -----
 
-def test_hook_plan_installs_only_what_the_rules_need() -> None:
+def test_hook_plan_installs_only_what_the_rules_need(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEOCORE_HOME", str(tmp_path))  # no why records on this machine count
     assert R.hook_plan([], "claude-code") == {} and R.hook_plan([], "codex") == {}
     push = R.Rule.from_dict(FORCE_PUSH)
     plan = R.hook_plan([push], "claude-code")

@@ -163,7 +163,21 @@ def test_config_round_trip(home):
     provider.save_config({"scope": "user", "budget_chars": "12000", "junk": 1}, str(home))
     config = plugin.load_config(home / plugin.DATA_DIR)
     assert config == {"scope": "user", "budget_chars": 12000, "dense_recall": False,
-                      "neosift": "auto", "shared": "off", "owners": ""}
+                      "language": "english", "neosift": "auto", "shared": "off", "owners": ""}
+
+
+def test_the_language_setting_chooses_the_embedder(home):
+    provider = plugin.NeoCoreMemoryProvider()
+    provider.save_config({"language": "Multilingual"}, str(home))
+    config = plugin.load_config(home / plugin.DATA_DIR)
+    assert config["language"] == "multilingual"
+    assert plugin.model_folder(home, config["language"]).name == plugin.MULTILINGUAL
+    assert plugin.model_folder(home).name == plugin.EMBEDDER
+    provider.save_config({"language": "klingon"}, str(home))
+    assert plugin.load_config(home / plugin.DATA_DIR)["language"] == "english"
+    from neocore import cli
+
+    assert plugin.MULTILINGUAL == cli.MULTILINGUAL and plugin.EMBEDDER == cli.EMBEDDER
 
 
 # -- NeoSift (a stand-in scorer: the real one needs a graphics card) ----------------------------

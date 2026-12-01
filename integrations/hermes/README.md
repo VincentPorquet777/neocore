@@ -60,6 +60,7 @@ Hermes uses whatever that machine is set up with; nothing else to configure.
 | `scope` | `auto` | The memory of everyone else's conversations. `auto`: each messaging chat has its own. `profile`: one person uses this agent, so everything joins the shared memory. `chat`: always per chat. `user`: follows a person across chats (it can surface a private chat in a group they are in). |
 | `budget_chars` | `8000` | The most recalled text added before a turn in a chat's own memory, in bytes (the shared memory uses its own `budget_bytes`). |
 | `dense_recall` | `true` | Also match meaning, not only words. Downloads the embedding model once (see below). `false`: word matching only, no download. |
+| `language` | `english` | The language of your chats. `multilingual`: use multilingual-e5-small (~135 MB, about 100 languages) instead of the English model. On 20 test questions it found the right memory for 18 in Arabic (English model: 2) and 20 in Chinese (9). The shared memory keeps the model it has; switch it with `neocore embedder multilingual`. |
 | `neosift` | `auto` | NeoSift, the relevance model. `auto`: on a machine with an NVIDIA graphics card or Apple silicon, install it once in the background and filter every recall with it. `off`: never. |
 
 ## Tools
@@ -68,11 +69,13 @@ In your own conversations Hermes gets the same tools as Claude Code and Codex:
 
 | Tool | What it does |
 |---|---|
+| `neocore_profile` | A short briefing on you: who you are, how you like to work, what you are working on. |
 | `neocore_search` | Searches everything you said and decided with any of your AIs. Dated hits with ids. |
 | `neocore_open` | Opens one memory in full, with the turns before and after it. |
 | `neocore_timeline` | What you worked on, in time order, for a date range, project or AI. |
 | `neocore_facts` | Current facts about your work, newest first. |
 | `neocore_remember` | Stores something you asked it to remember, for every AI sharing the memory. |
+| `neocore_feedback` | Records a correction you made ("don't do X, do Y"); repeated ones become standing rules. |
 
 In other people's conversations: `neocore_search` over that conversation's own memory, and
 `neocore_forget`, which deletes one message by id when the person asks (an audit record stays,
@@ -99,7 +102,9 @@ without the text).
   telemetry.
 - **Embedding model:** only when `dense_recall` is on and the model is missing. Three files from
   `huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q` in a background thread, each refused unless
-  its SHA-256 matches the hash pinned in `neocore-memory`. Until then, recall matches words only.
+  its SHA-256 matches the hash pinned in `neocore-memory` (with `language: multilingual`, two
+  files from `huggingface.co/Xenova/multilingual-e5-small`, pinned the same way). Until then,
+  recall matches words only.
 - **NeoSift:** only with `neosift: auto` on a machine with a graphics card, once: pip packages
   (torch from download.pytorch.org, transformers) and the model from this repository's GitHub
   release, refused unless its SHA-256 matches. NeoSift switches on only if a speed check

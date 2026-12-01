@@ -19,7 +19,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from neocore.assistant.validity import label as _validity_label
-from neocore.recall import _SPEAKER_PREFIX, _WORD, _parse_time
+from neocore.recall import _SPEAKER_PREFIX, _parse_time, word_count
 
 # -- repairing and comparing text ---------------------------------------------------------------
 
@@ -303,7 +303,7 @@ def render(items: list[dict[str, Any]], origin: dict[str, tuple[str, str]], budg
         local: list[str] = []
         for span in spans:
             safe = normalize_request(span.text)[0]
-            if copied(safe, local) or (not span.matched and len(_WORD.findall(safe)) < 3):
+            if copied(safe, local) or (not span.matched and word_count(safe) < 3):
                 continue  # a repeated paste, or a neighbour line like "```"
             local.append(safe)
             text = safe if _SPEAKER_PREFIX.match(safe) else f"{speaker}: {safe}"

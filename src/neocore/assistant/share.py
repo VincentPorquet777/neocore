@@ -82,9 +82,9 @@ def add(home: Path, *, prompt: str, context: list[dict[str, str]],
         items: list[dict[str, Any]], scores: list[float] | None, model: str) -> bool:
     """Queue one recall (already redacted text). False when it was skipped."""
     from neocore.assistant.memory import redact
-    from neocore.recall import query_terms
+    from neocore.recall import prompt_words
 
-    if not items or len(query_terms(prompt)) < MIN_TERMS:
+    if not items or prompt_words(prompt) < MIN_TERMS:
         return False
     queue = folder(home) / "queue.jsonl"
     day = time.strftime("%Y-%m-%d", time.gmtime())

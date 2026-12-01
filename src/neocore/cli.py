@@ -1,9 +1,11 @@
 """``neocore``: set up shared memory for Claude Code and Codex, then run its hooks.
 
-    neocore setup [--dry-run] [--no-embedder] [--no-sift] [--no-claude] [--no-codex]
+    neocore setup [--dry-run] [--no-embedder] [--multilingual] [--no-sift] [--no-claude]
+                  [--no-codex]
                   [--tools gemini-cli,cursor,copilot-cli,opencode | none]
     neocore mcp-config                                   (the MCP server entry for any other tool)
     neocore sift install [--force] | remove | status   (NeoSift, the local relevance filter)
+    neocore embedder english | multilingual | status   (memories in other languages: multilingual)
     neocore share on | off | status | send | delete     (opt-in: help train NeoSift)
     neocore rules add | remove | list | check | build | stats | off | on   (``neocore rules -h``)
     neocore why add | observe | for | list | capture   (why code is the way it is, shown before changes)
@@ -44,6 +46,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -60,6 +63,23 @@ EMBEDDER_FILES = {
     "tokenizer.json": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
     "config.json": "13582bcf2effc85b7bf3d3f5532e686bc1c9ce86bb009d10f0ec33cbe92299dd",
 }
+# For memories in any language (about 100): multilingual-e5-small, 8-bit. Measured on the same
+# 20 memories in five languages, top hit right: Arabic 5% -> 90%, Chinese 15% -> 100%, French
+# and Spanish 55% -> 85-90%, English 95% -> 95%.
+MULTILINGUAL = "multilingual-e5-small-onnx-Q"
+MULTILINGUAL_URL = "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/"
+MULTILINGUAL_FILES = {  # local name: (path in the repository, pinned sha256)
+    "model.onnx": ("onnx/model_quantized.onnx",
+                   "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"),
+    "tokenizer.json": ("tokenizer.json",
+                       "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"),
+}
+# e5 embeds a question and a memory with different prefixes and pools by mean. Its cosines run
+# higher than bge's: 0.92 groups as many fact pairs as bge does at 0.80 (2,963 facts), so sleep
+# makes as many calls as before.
+MULTILINGUAL_RECIPE = {"pooling": "mean", "query_prefix": "query: ",
+                       "passage_prefix": "passage: ", "same_topic": 0.92}
+LANGUAGES = {"english": (EMBEDDER, "~65 MB"), "multilingual": (MULTILINGUAL, "~135 MB")}
 BEGIN, END = "# >>> neocore >>>", "# <<< neocore <<<"
 RULES_BEGIN, RULES_END = "# >>> neocore rules >>>", "# <<< neocore rules <<<"
 RULES_MODULE = "neocore.assistant.rules"
@@ -261,23 +281,140 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _download_embedder(target: Path, opener: Any = None) -> str:
+def _download_embedder(target: Path, opener: Any = None, language: str = "english") -> str:
     """Fetch the pinned embedder files into ``target``; refuse any file whose hash differs."""
     opener = opener or urllib.request.urlopen
     target.mkdir(parents=True, exist_ok=True)
-    for name, pinned in EMBEDDER_FILES.items():
+    if language == "multilingual":
+        from neocore.embedder import RECIPE
+
+        base, files = MULTILINGUAL_URL, MULTILINGUAL_FILES
+        # First: weights already in place must never be read without it (e5 run as bge).
+        (target / RECIPE).write_text(json.dumps(MULTILINGUAL_RECIPE, indent=1) + "\n",
+                                     encoding="utf-8")
+    else:
+        base, files = EMBEDDER_URL, {name: (name, sha) for name, sha in EMBEDDER_FILES.items()}
+    for name, (remote, pinned) in files.items():
         final = target / name
         if final.exists() and _sha256(final) == pinned:
             continue
         print(f"  downloading {name} ...", flush=True)
-        partial = target / (name + ".part")
-        with opener(EMBEDDER_URL + name, timeout=120) as response:
-            partial.write_bytes(response.read())
-        if _sha256(partial) != pinned:
-            partial.unlink()
-            raise OSError(f"{name} does not match its pinned hash; not used")
-        partial.replace(final)
-    return next(iter(EMBEDDER_FILES.values()))[:12]
+        # Streamed and hashed on the way; a temp file of its own, so two downloads never mix.
+        handle, partial_name = tempfile.mkstemp(dir=target, prefix=name + ".", suffix=".part")
+        partial = Path(partial_name)
+        digest = hashlib.sha256()
+        try:
+            with os.fdopen(handle, "wb") as out, opener(base + remote, timeout=300) as response:
+                for block in iter(lambda: response.read(1 << 20), b""):
+                    digest.update(block)
+                    out.write(block)
+            if digest.hexdigest() != pinned:
+                raise OSError(f"{name} does not match its pinned hash; not used")
+            partial.replace(final)
+        finally:
+            partial.unlink(missing_ok=True)
+    return next(iter(files.values()))[1][:12]
+
+
+def _language(config: dict[str, Any]) -> str:
+    """Which embedder the config names: ``english`` (bge-small) or ``multilingual`` (e5)."""
+    return "multilingual" if MULTILINGUAL in str(config.get("embedder_dir") or "") else "english"
+
+
+def _embed_extra() -> str:
+    """The first missing module of the ``embed`` extra, or ``""`` when it is installed."""
+    for name in ("numpy", "onnxruntime", "tokenizers"):
+        try:
+            __import__(name)
+        except ImportError:
+            return name
+    return ""
+
+
+def _embedder_status(config: dict[str, Any]) -> dict[str, Any]:
+    folder = str(config.get("embedder_dir") or "")
+    status: dict[str, Any] = {"embedder": _language(config) if folder else "none",
+                              "folder": folder or None, "installed": False, "usable": False}
+    if not folder:
+        return status
+    status["installed"] = (Path(folder) / "tokenizer.json").exists() and any(
+        (Path(folder) / name).exists() for name in ("model_optimized.onnx", "model.onnx"))
+    missing = _embed_extra()
+    if missing:
+        status["problem"] = f"{missing} is not installed: pip install 'neocore-memory[embed]'"
+    elif status["installed"]:
+        try:
+            from neocore.embedder import LocalEmbedder
+
+            status["model"] = LocalEmbedder(folder).model_id
+            status["usable"] = True
+        except Exception as error:  # noqa: BLE001 - reported, recall then falls back to words
+            status["problem"] = f"the model does not load: {error}"
+    else:
+        status["problem"] = "model files missing: run `neocore embedder " + status["embedder"] + "`"
+    return status
+
+
+def embedder_command(args: argparse.Namespace) -> None:
+    """Switch the embedder. The next syncs embed the memory again, a batch at a time (recall
+    stays word-matched for what is not embedded yet); the old model's vectors are dropped.
+    Running it again for the current model repairs missing files and leftover vectors."""
+    home = memory.HOME
+    config_path = home / "config.json"
+    if args.language == "status":
+        print(json.dumps(_embedder_status(memory._read_json(config_path)), indent=1))
+        return
+    from neocore.shared import client
+
+    if client.load(home) is not None:
+        raise SystemExit("This device uses a NeoCore memory server, which holds the memory and "
+                         "its embedder: run `neocore embedder " + args.language + "` on the "
+                         "server, with NEOCORE_HOME set to the server's memory folder.")
+    missing = _embed_extra()
+    if missing:
+        raise SystemExit(f"The embedder needs {missing}: pip install 'neocore-memory[embed]'")
+    folder, size = LANGUAGES[args.language]
+    target = home / "models" / folder
+    print(f"Checking the {args.language} embedder ({size}; downloaded from Hugging Face "
+          "only if missing) ...", flush=True)
+    try:
+        _download_embedder(target, language=args.language)
+        from neocore.embedder import LocalEmbedder
+
+        embedder = LocalEmbedder(target)
+    except Exception as error:  # noqa: BLE001 - network, pinned hash, a model that will not load
+        raise SystemExit(f"Embedder not switched (nothing changed): {error}") from error
+    model = embedder.model_id
+    # Read again just before writing, and change only the embedder: a sync may have written.
+    config = memory._read_json(config_path)
+    config["embedder_dir"] = target.as_posix()
+    memory._write_json(config_path, config)
+    dropped = 0
+    if (home / "neocore.db").exists():
+        from neocore.recall import GovernedRecall
+        from neocore.store import Store
+
+        store = Store(home / "neocore.db")
+        engine = GovernedRecall(store)  # creates the vector tables an older memory lacks
+        with store.connection() as connection:
+            for table in ("recall_vectors", "recall_fact_vectors"):
+                dropped += connection.execute(
+                    f"DELETE FROM {table} WHERE model<>?", (model,)).rowcount
+        if getattr(args, "now", False):
+            engine.use_embedder(embedder, model)
+            done = 0
+            while True:
+                step = engine.backfill(2048)
+                added = int(step.get("vectors_added", 0)) + int(step.get("fact_vectors_added", 0))
+                if not added:
+                    break
+                done += added
+                print(f"  embedded {done} ...", flush=True)
+    print(f"Now {args.language}. Dropped {dropped} vectors of the old model; "
+          + ("your memory is embedded again. " if getattr(args, "now", False) else
+             "the next syncs embed your memory again (or run this with --now). ")
+          + "The memory daemon picks up the new model within a minute; restart Hermes or a "
+          "NeoCore memory server for them to use it.")
 
 
 def install_hooks(*, claude: bool, codex: bool) -> None:
@@ -304,8 +441,15 @@ def setup(args: argparse.Namespace) -> None:
     config_path = home / "config.json"
     config = memory._read_json(config_path)
     plan: list[str] = [f"memory folder: {home}"]
+    language = "multilingual" if args.multilingual else "english"
     if not args.no_embedder and not config.get("embedder_dir"):
-        plan.append(f"download the {EMBEDDER} embedder (~35 MB) from Hugging Face")
+        folder, size = LANGUAGES[language]
+        plan.append(f"download the {folder} embedder ({size}) from Hugging Face"
+                    + ("" if args.multilingual else
+                       "; for memories in other languages than English: --multilingual"))
+    elif args.multilingual and _language(config) != "multilingual":
+        plan.append("embedder: setup keeps the one you have (" + _language(config) + "); to "
+                    "switch it and embed your memory again: `neocore embedder multilingual`")
     key = bool(os.environ.get("OPENROUTER_API_KEY")) or bool(config.get("relevance_key_file"))
     device = "" if args.no_sift or neosift.installed(home) else neosift.gpu()
     if device:
@@ -341,9 +485,9 @@ def setup(args: argparse.Namespace) -> None:
                 "relevance": "filter" if key else "off"}
     config = {**defaults, **config}
     if not args.no_embedder and not config.get("embedder_dir"):
-        target = home / "models" / EMBEDDER
+        target = home / "models" / LANGUAGES[language][0]
         try:
-            _download_embedder(target)
+            _download_embedder(target, language=language)
             config["embedder_dir"] = target.as_posix()
         except OSError as error:
             print(f"  embedder download failed ({error}); recall stays lexical for now")
@@ -382,6 +526,28 @@ def uninstall(_: argparse.Namespace) -> None:
     print(f"Hooks removed. Your memory is still in {memory.HOME}; delete that folder to erase it.")
 
 
+def _other_language_share(db: Path, sample: int = 200) -> float | None:
+    """The share of the latest user turns not written in English, or None without enough."""
+    if not db.exists():
+        return None
+    import sqlite3
+
+    try:
+        connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            rows = connection.execute(
+                "SELECT content FROM evidence WHERE (lower(speaker)='user' OR "
+                "json_extract(metadata_json,'$.experience_role')='user') AND length(content)>=20 "
+                "ORDER BY timestamp DESC LIMIT ?", (sample,)).fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return None
+    if len(rows) < 20:
+        return None
+    return sum(not neosift.english(str(row[0])) for row in rows) / len(rows)
+
+
 def doctor(_: argparse.Namespace) -> None:
     config = memory._read_json(memory.HOME / "config.json")
     claude = _claude_settings().read_text(encoding="utf-8") if _claude_settings().exists() else ""
@@ -389,7 +555,8 @@ def doctor(_: argparse.Namespace) -> None:
     checks = {
         "memory folder": str(memory.HOME),
         "config": bool(config),
-        "embedder": config.get("embedder_dir") or "none (lexical recall only)",
+        "embedder": (_language(config) + ": " + str(config["embedder_dir"]))
+        if config.get("embedder_dir") else "none (lexical recall only)",
         "background model": llm.backend(config),
         "relevance filter": config.get("relevance", "off"),
         "relevance scorer": config.get("relevance_scorer", "jev")
@@ -405,6 +572,10 @@ def doctor(_: argparse.Namespace) -> None:
                         "claude-code hooks installed": RULES_MODULE in claude,
                         "codex hooks installed": RULES_BEGIN in codex},
     }
+    share = _other_language_share(memory.HOME / "neocore.db")
+    if share is not None and share >= 0.3 and _language(config) == "english":
+        checks["language"] = (f"{share:.0%} of your latest messages are not in English: "
+                              "`neocore embedder multilingual` recalls them much better")
     print(json.dumps(checks, indent=1))
 
 
@@ -724,7 +895,7 @@ def main(argv: list[str] | None = None) -> None:
 
         sys.exit(manage.main(argv))
     own = {"setup": setup, "uninstall": uninstall, "doctor": doctor, "forget": forget,
-           "sift": sift, "share": share_command}
+           "sift": sift, "share": share_command, "embedder": embedder_command}
     if argv[:1] in (["-h"], ["--help"], ["help"]):
         print(__doc__)
         return
@@ -785,6 +956,8 @@ def main(argv: list[str] | None = None) -> None:
     one = sub.add_parser("setup", help="install hooks, download the embedder, write config")
     one.add_argument("--dry-run", action="store_true")
     one.add_argument("--no-embedder", action="store_true")
+    one.add_argument("--multilingual", action="store_true",
+                     help="an embedder for memories in any language (~135 MB instead of 35)")
     one.add_argument("--no-sift", action="store_true", help="skip NeoSift even with a GPU")
     one.add_argument("--no-claude", action="store_true")
     one.add_argument("--no-codex", action="store_true")
@@ -799,6 +972,10 @@ def main(argv: list[str] | None = None) -> None:
     one = sub.add_parser("share", help="opt-in: share prompts and recalled memories to train "
                                        "NeoSift (delete removes all you sent)")
     one.add_argument("action", choices=("on", "off", "status", "send", "delete"))
+    one = sub.add_parser("embedder", help="the embedder: english (default) or multilingual")
+    one.add_argument("language", choices=("english", "multilingual", "status"))
+    one.add_argument("--now", action="store_true",
+                     help="embed the whole memory now instead of over the next syncs")
     one = sub.add_parser("forget", help="delete a conversation from memory for good")
     one.add_argument("conversation", help="thread id, e.g. claude-code:<session id>")
     one.add_argument("--reason", default="")
