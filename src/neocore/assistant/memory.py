@@ -547,16 +547,14 @@ class DevMemory:
         home.mkdir(parents=True, exist_ok=True)
         self.config = _read_json(home / "config.json")
         self.store = Store(home / "neocore.db")
-        model_dir = str(self.config.get("embedder_dir") or "") if embedder is _LOAD else ""
+        # Only a memory that loaded its own embedder follows `neocore embedder` switches; a
+        # memory server shares one loaded embedder between its instances and restarts instead.
+        self._follows = embedder is _LOAD
+        self._model_dir = str(self.config.get("embedder_dir") or "") if self._follows else ""
+        self._config_seen = _mtime(home / "config.json")
+        self._embedder_lock = threading.Lock()
         if embedder is _LOAD:
-            embedder = None  # a memory server shares one loaded embedder between its instances
-        if model_dir:
-            try:
-                from neocore.embedder import LocalEmbedder
-
-                embedder = LocalEmbedder(model_dir, threads=int(self.config.get("threads") or 2))
-            except Exception:
-                embedder = None  # fail open to lexical recall
+            embedder = self._load_embedder(self._model_dir)
         self.recall_engine = GovernedRecall(
             self.store,
             embedder=embedder,
@@ -576,6 +574,41 @@ class DevMemory:
         # What each recall rendered, until its asker confirms delivery (``acknowledge``).
         self._deliveries: dict[str, dict[str, Any]] = {}
         self._delivery_lock = threading.RLock()
+
+    def _load_embedder(self, model_dir: str) -> Any:
+        if not model_dir:
+            return None
+        try:
+            from neocore.embedder import LocalEmbedder
+
+            return LocalEmbedder(model_dir, threads=int(self.config.get("threads") or 2))
+        except Exception:
+            return None  # fail open to lexical recall
+
+    def follow_embedder(self) -> bool:
+        """Load the embedder ``config.json`` names now, if `neocore embedder` switched it since
+        this memory loaded (a long-lived Hermes or MCP process would otherwise keep writing the
+        old model's vectors). One stat per call; nothing is read unless the file changed."""
+        if not self._follows:
+            return False
+        seen = _mtime(self.home / "config.json")
+        if seen == self._config_seen:
+            return False
+        with self._embedder_lock:
+            if seen == self._config_seen:
+                return False
+            self._config_seen = seen
+            config = _read_json(self.home / "config.json")
+            wanted = str(config.get("embedder_dir") or "")
+            if wanted == self._model_dir:
+                return False
+            self.config["embedder_dir"] = wanted
+            embedder = self._load_embedder(wanted)
+            self.recall_engine.use_embedder(embedder, embedder.model_id if embedder else "")
+            self._sleep_model = embedder.model_id if embedder else ""
+            self._sleep_tau = float(getattr(embedder, "same_topic", 0.80))
+            self._model_dir = wanted
+            return True
 
     # -- capture ---------------------------------------------------------------------------
 
@@ -608,6 +641,7 @@ class DevMemory:
     def ingest(self, keep: Callable[[], None] | None = None) -> dict[str, int]:
         """Capture the turns added to each transcript since ``offsets.json``. ``keep`` is called
         after each transcript (``sync`` renews its lock with it)."""
+        self.follow_embedder()
         state_path = self.home / "offsets.json"
         state = _read_json(state_path)
         counts: dict[str, int] = {"claude-code": 0, "codex": 0}
@@ -663,6 +697,7 @@ class DevMemory:
         allowed = set(scopes)
         if not allowed:
             raise PermissionError("recall requires at least one allowed scope")
+        self.follow_embedder()
         from neocore.assistant import render as dev_render
         from neocore.assistant import sleep as dev_sleep
         from neocore.assistant import validity as dev_validity
@@ -739,17 +774,18 @@ class DevMemory:
         budget = int(self.config.get("budget_bytes") or RECALL_BUDGET)
         pool: dict[str, Any] = {"budget_bytes": budget, "top_facts": 40}
         inquiry, expanded = query, False
-        if self.gate.wide:
+        scored = self.gate.wide and self.gate.reads(query)
+        if scored:
             # Only the best-scored items are injected, so recall wide from a query without
             # paths/URLs. A short follow-up ("ok do it") answers the assistant's last reply, so
             # it also searches with that reply's opening; judged on 129 real follow-ups this
             # beat adding the previous prompt (1.79 vs 1.21 useful items, 6% vs 13% off-topic).
             from neocore.assistant.filter import EXPAND_BELOW_TERMS, POOL, clean_query
-            from neocore.recall import query_terms
+            from neocore.recall import prompt_words, query_terms
 
             pool = dict(POOL)
             inquiry = clean_query(query)
-            if len(query_terms(inquiry)) < EXPAND_BELOW_TERMS:
+            if prompt_words(inquiry) < EXPAND_BELOW_TERMS:
                 reply = normalize(last.assistant) if last is not None else next(
                     (c["text"] for c in context if c["speaker"] != "User"), "")
                 lead = clean_query(reply)[:600]
@@ -1164,6 +1200,7 @@ class DevMemory:
         what the memory knows is listed in ``changes.jsonl`` and can be undone (``changes``)."""
         from neocore.assistant import changes
 
+        self.follow_embedder()
         with changes.run(self, "background pass", by="sync"):
             return self._maintain(keep, profile_scopes=profile_scopes)
 
@@ -1213,6 +1250,10 @@ class DevMemory:
             if self.config.get("sleep_enabled", True) and not _has_numpy():
                 # numpy is an optional dependency, like the embedder; recall stays lexical.
                 receipt["sleep"] = {"skipped": "numpy is not installed"}
+            elif self.config.get("sleep_enabled", True) and not self._topic_space()["model"]:
+                # Its topic line belongs to one embedder: guessing (0.80 on e5's vectors) would
+                # group unrelated facts and spend model calls on them.
+                receipt["sleep"] = {"skipped": "no embedder loaded"}
             elif self.config.get("sleep_enabled", True):
                 from neocore.assistant import sleep as dev_sleep
 
@@ -1333,6 +1374,22 @@ def _ask(config: dict[str, Any]) -> Any:
     from neocore import llm
 
     return llm.asker(config)
+
+
+def read_event() -> Any:
+    """The JSON a host sends a hook on stdin. Hosts send UTF-8; Windows Python would decode the
+    pipe with the system code page (cp1252), turning every accent and every Arabic or Chinese
+    character into mojibake before recall saw it."""
+    stream = getattr(sys.stdin, "buffer", None)
+    text = stream.read().decode("utf-8-sig", errors="replace") if stream else sys.stdin.read()
+    return json.loads(text or "{}")
+
+
+def _mtime(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -1903,13 +1960,13 @@ def recall_for_prompt(host: str, prompt: str, session: str, transcript: str, *,
     when the prompt asks for nothing (too short, a machine message) or no daemon answers yet.
     Shared by every host's prompt hook; each prints the answer in its own host's shape and then
     calls ``confirm_delivery``."""
-    from neocore.recall import query_terms
+    from neocore.recall import prompt_words
 
     # "continue", "make it live", "bro how many times????": the session already holds the
     # context, and recall on two words only adds noise. A chat's first message still asks:
     # it gets the user's briefing. No words at all: nothing to ask with.
     if not prompt or is_machine_prompt(prompt) or (
-            len(query_terms(prompt)) < MIN_PROMPT_TERMS
+            prompt_words(prompt) < MIN_PROMPT_TERMS
             and not _first_prompt(transcript, host)):
         return None
     from neocore.shared import client
@@ -1973,7 +2030,7 @@ def claude_prompt_hook(host: str = "claude-code") -> None:
     try:
         if os.environ.get("NEOCORE_DISABLED"):
             return
-        event = json.loads(sys.stdin.read() or "{}")
+        event = read_event()
         prompt, replaced = _repair(str(event.get("prompt") or ""))
         prompt = prompt.strip()
         if host == "codex":
@@ -2077,6 +2134,8 @@ def mcp_server() -> None:
     warm local daemon, which keeps the one loaded copy of the index for every chat."""
     from neocore.shared import client
 
+    if hasattr(sys.stdin, "reconfigure"):  # hosts write UTF-8; Windows would read cp1252
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     remote = client.load(HOME)
 
     def background() -> None:
@@ -2232,6 +2291,9 @@ def main(argv: list[str] | None = None) -> None:
         from neocore.assistant import sleep as dev_sleep
 
         memory = DevMemory()
+        if not memory._topic_space()["model"]:
+            raise SystemExit("No embedder loaded (`neocore embedder status`): sleep compares "
+                             "one embedder's vectors and has nothing to compare.")
         rows = memory.store.rows
         inactive = memory.recall_engine._inactive_evidence()
         receipt: dict[str, Any] = {"reopened": dev_sleep.reopen(rows, inactive, memory.home,

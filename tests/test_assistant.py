@@ -1290,6 +1290,8 @@ def test_a_long_sync_renews_its_lock_before_each_model_call(
     monkeypatch.setattr(dev_memory, "_fact_extractor", lambda ask: extract)
     monkeypatch.setattr(dev_memory, "_ask", lambda config: lambda *b: model_call() or {})
     monkeypatch.setattr(dev_sleep, "sleep", sleep)
+    monkeypatch.setattr(dev_memory.DevMemory, "_topic_space",
+                        lambda self: {"model": "onnx:m", "tau": 0.8})  # sleep needs an embedder
     receipt = dev_memory._sync(home)
     assert receipt["sleep"] == {"calls": 2} and len(ages) == 4  # 2 fact batches, 2 sleep calls
     assert max(ages) < 60  # each call found the lock just renewed, never an hour old

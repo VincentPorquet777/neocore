@@ -70,7 +70,7 @@ neocore setup
 
 `neocore setup` does four things:
 
-- downloads the bge-small embedder (~35 MB; for memories in other languages, `--multilingual`);
+- downloads the bge-small embedder (~65 MB; for memories in other languages, `--multilingual`);
 - adds a prompt hook and a stop hook to `~/.claude/settings.json` (merged, backup kept);
 - adds an MCP server and the same hooks to `~/.codex/config.toml` (inside marked lines);
 - writes `~/.neocore/config.json`;
@@ -107,8 +107,12 @@ evidence reached the recalled context for 72.3% with the multilingual embedder a
 with the English one (some of it: 88.7% against 91.5%).
 
 Switching drops the old model's vectors; the next syncs embed your memory again, a batch at a
-time, and recall stays word-matched for what is not embedded yet. NeoSift reads English, so
-prompts in other languages skip it and get unfiltered recall.
+time, and recall stays word-matched for what is not embedded yet (`--now` embeds it all at
+once). NeoSift reads English, so prompts in other languages skip it and get unfiltered recall.
+Which prompts count as English is a quick check, not a language detector: letters outside
+ASCII and common words of about ten other languages. On 2,767 real English prompts it took one
+(a pasted terminal log) for another language; a short prompt in a language it has no words for
+can still be read as English and filtered.
 
 ### Or as a plugin
 

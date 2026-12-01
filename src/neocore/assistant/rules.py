@@ -1048,7 +1048,9 @@ def main(argv: list[str] | None = None) -> None:
         home = rules_home()
         if (home / OFF_FILE).exists() or not ((home / RULES_FILE).exists() or _why_on(host)):
             return
-        event = json.loads(sys.stdin.read() or "{}")
+        from neocore.assistant.memory import read_event
+
+        event = read_event()
         out = hook(cmd, host, event if isinstance(event, dict) else {}, home)
         if out:
             print(json.dumps(out), flush=True)

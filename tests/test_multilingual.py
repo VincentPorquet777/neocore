@@ -154,11 +154,23 @@ def test_neosift_reads_english_only() -> None:
 
     for text in ("fix the failing test in src/neocore/recall.py", "git push origin main", "ok",
                  "def foo(x): return x + 1", "what did we decide about la base de données",
-                 "Mon, Wed, Fri", "its someone@example.com"):
+                 "Mon, Wed, Fri", "its someone@example.com",
+                 # words other languages share with English or code
+                 "the process will die if per user limits are hit",
+                 "pour the data into del and con files, et al.",
+                 "MIT license, non commercial use, see den/em/su folders",
+                 "var x = 1; read the ini file"):
         assert english(text), text
     for text in ("Quelle bibliothèque d'état a-t-on choisie pour l'application ?",
                  "¿Dónde está el servidor?", "Wie ist der Stand?",
-                 "ما هي قاعدة البيانات التي نستخدمها؟", "我们生产环境用的是什么数据库？"):
+                 "ما هي قاعدة البيانات التي نستخدمها؟", "我们生产环境用的是什么数据库？",
+                 "Warum ist der Server noch nicht online?",
+                 "Che database usiamo per questo progetto?",
+                 "Waarom werkt de server niet meer?",
+                 "Varför fungerar inte servern och vad ska jag göra?",
+                 "Dlaczego serwer nie jest online?",
+                 "Sunucu neden çalışmıyor ve bu nasıl düzelir?",
+                 "Kenapa server ini tidak bisa dengan database itu?"):
         assert not english(text), text
 
 
@@ -183,13 +195,11 @@ def test_doctor_suggests_the_multilingual_embedder(
     from neocore.store import Store as _Store
 
     store = _Store(tmp_path / "neocore.db")
-    with store.connection() as connection:
-        connection.executemany(
-            "INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?,?)",
-            [(f"e{i}", "turn", text, "user", f"2026-12-01T00:{i:02d}:00Z", "t", "internal",
-              f"h{i}", "{}", "2026-12-01") for i, text in enumerate(
-                ["ما هي قاعدة البيانات التي نستخدمها في الإنتاج؟"] * 15
-                + ["Which database do we use in production?"] * 10)])
+    for i, text in enumerate(["ما هي قاعدة البيانات التي نستخدمها في الإنتاج؟"] * 15
+                             + ["Which database do we use in production?"] * 10):
+        store.capture_turn(thread_id="claude-code:s", turn_id=f"t{i}", user=text,
+                           assistant="The production database is Postgres 16.",
+                           occurred_at=f"2026-12-01T00:{i:02d}:00Z")
     assert cli._other_language_share(tmp_path / "neocore.db") == 0.6
     monkeypatch.setattr(memory, "HOME", tmp_path)
     (tmp_path / "config.json").write_text(json.dumps(

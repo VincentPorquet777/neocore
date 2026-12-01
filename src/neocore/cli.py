@@ -46,6 +46,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -78,7 +79,7 @@ MULTILINGUAL_FILES = {  # local name: (path in the repository, pinned sha256)
 # makes as many calls as before.
 MULTILINGUAL_RECIPE = {"pooling": "mean", "query_prefix": "query: ",
                        "passage_prefix": "passage: ", "same_topic": 0.92}
-LANGUAGES = {"english": (EMBEDDER, "~35 MB"), "multilingual": (MULTILINGUAL, "~135 MB")}
+LANGUAGES = {"english": (EMBEDDER, "~65 MB"), "multilingual": (MULTILINGUAL, "~135 MB")}
 BEGIN, END = "# >>> neocore >>>", "# <<< neocore <<<"
 RULES_BEGIN, RULES_END = "# >>> neocore rules >>>", "# <<< neocore rules <<<"
 RULES_MODULE = "neocore.assistant.rules"
@@ -285,7 +286,12 @@ def _download_embedder(target: Path, opener: Any = None, language: str = "englis
     opener = opener or urllib.request.urlopen
     target.mkdir(parents=True, exist_ok=True)
     if language == "multilingual":
+        from neocore.embedder import RECIPE
+
         base, files = MULTILINGUAL_URL, MULTILINGUAL_FILES
+        # First: weights already in place must never be read without it (e5 run as bge).
+        (target / RECIPE).write_text(json.dumps(MULTILINGUAL_RECIPE, indent=1) + "\n",
+                                     encoding="utf-8")
     else:
         base, files = EMBEDDER_URL, {name: (name, sha) for name, sha in EMBEDDER_FILES.items()}
     for name, (remote, pinned) in files.items():
@@ -293,18 +299,20 @@ def _download_embedder(target: Path, opener: Any = None, language: str = "englis
         if final.exists() and _sha256(final) == pinned:
             continue
         print(f"  downloading {name} ...", flush=True)
-        partial = target / (name + ".part")
-        with opener(base + remote, timeout=300) as response:
-            partial.write_bytes(response.read())
-        if _sha256(partial) != pinned:
-            partial.unlink()
-            raise OSError(f"{name} does not match its pinned hash; not used")
-        partial.replace(final)
-    if language == "multilingual":
-        from neocore.embedder import RECIPE
-
-        (target / RECIPE).write_text(json.dumps(MULTILINGUAL_RECIPE, indent=1) + "\n",
-                                     encoding="utf-8")
+        # Streamed and hashed on the way; a temp file of its own, so two downloads never mix.
+        handle, partial_name = tempfile.mkstemp(dir=target, prefix=name + ".", suffix=".part")
+        partial = Path(partial_name)
+        digest = hashlib.sha256()
+        try:
+            with os.fdopen(handle, "wb") as out, opener(base + remote, timeout=300) as response:
+                for block in iter(lambda: response.read(1 << 20), b""):
+                    digest.update(block)
+                    out.write(block)
+            if digest.hexdigest() != pinned:
+                raise OSError(f"{name} does not match its pinned hash; not used")
+            partial.replace(final)
+        finally:
+            partial.unlink(missing_ok=True)
     return next(iter(files.values()))[1][:12]
 
 
@@ -313,39 +321,100 @@ def _language(config: dict[str, Any]) -> str:
     return "multilingual" if MULTILINGUAL in str(config.get("embedder_dir") or "") else "english"
 
 
+def _embed_extra() -> str:
+    """The first missing module of the ``embed`` extra, or ``""`` when it is installed."""
+    for name in ("numpy", "onnxruntime", "tokenizers"):
+        try:
+            __import__(name)
+        except ImportError:
+            return name
+    return ""
+
+
+def _embedder_status(config: dict[str, Any]) -> dict[str, Any]:
+    folder = str(config.get("embedder_dir") or "")
+    status: dict[str, Any] = {"embedder": _language(config) if folder else "none",
+                              "folder": folder or None, "installed": False, "usable": False}
+    if not folder:
+        return status
+    status["installed"] = (Path(folder) / "tokenizer.json").exists() and any(
+        (Path(folder) / name).exists() for name in ("model_optimized.onnx", "model.onnx"))
+    missing = _embed_extra()
+    if missing:
+        status["problem"] = f"{missing} is not installed: pip install 'neocore-memory[embed]'"
+    elif status["installed"]:
+        try:
+            from neocore.embedder import LocalEmbedder
+
+            status["model"] = LocalEmbedder(folder).model_id
+            status["usable"] = True
+        except Exception as error:  # noqa: BLE001 - reported, recall then falls back to words
+            status["problem"] = f"the model does not load: {error}"
+    else:
+        status["problem"] = "model files missing: run `neocore embedder " + status["embedder"] + "`"
+    return status
+
+
 def embedder_command(args: argparse.Namespace) -> None:
     """Switch the embedder. The next syncs embed the memory again, a batch at a time (recall
-    stays word-matched for what is not embedded yet); the old model's vectors are dropped."""
+    stays word-matched for what is not embedded yet); the old model's vectors are dropped.
+    Running it again for the current model repairs missing files and leftover vectors."""
     home = memory.HOME
     config_path = home / "config.json"
-    config = memory._read_json(config_path)
-    current = _language(config) if config.get("embedder_dir") else "none"
     if args.language == "status":
-        print(json.dumps({"embedder": current, "folder": config.get("embedder_dir") or None},
-                         indent=1))
+        print(json.dumps(_embedder_status(memory._read_json(config_path)), indent=1))
         return
-    if args.language == current:
-        print(f"Already {current}.")
-        return
+    from neocore.shared import client
+
+    if client.load(home) is not None:
+        raise SystemExit("This device uses a NeoCore memory server, which holds the memory and "
+                         "its embedder: run `neocore embedder " + args.language + "` on the "
+                         "server, with NEOCORE_HOME set to the server's memory folder.")
+    missing = _embed_extra()
+    if missing:
+        raise SystemExit(f"The embedder needs {missing}: pip install 'neocore-memory[embed]'")
     folder, size = LANGUAGES[args.language]
     target = home / "models" / folder
-    print(f"Downloading the {args.language} embedder ({size}) from Hugging Face ...")
-    _download_embedder(target, language=args.language)
-    from neocore.embedder import LocalEmbedder
-    from neocore.store import Store
+    print(f"Checking the {args.language} embedder ({size}; downloaded from Hugging Face "
+          "only if missing) ...", flush=True)
+    try:
+        _download_embedder(target, language=args.language)
+        from neocore.embedder import LocalEmbedder
 
-    model = LocalEmbedder(target).model_id
+        embedder = LocalEmbedder(target)
+    except Exception as error:  # noqa: BLE001 - network, pinned hash, a model that will not load
+        raise SystemExit(f"Embedder not switched (nothing changed): {error}") from error
+    model = embedder.model_id
+    # Read again just before writing, and change only the embedder: a sync may have written.
+    config = memory._read_json(config_path)
     config["embedder_dir"] = target.as_posix()
     memory._write_json(config_path, config)
     dropped = 0
     if (home / "neocore.db").exists():
+        from neocore.recall import GovernedRecall
+        from neocore.store import Store
+
         store = Store(home / "neocore.db")
+        engine = GovernedRecall(store)  # creates the vector tables an older memory lacks
         with store.connection() as connection:
             for table in ("recall_vectors", "recall_fact_vectors"):
                 dropped += connection.execute(
                     f"DELETE FROM {table} WHERE model<>?", (model,)).rowcount
-    print(f"Now {args.language}. Dropped {dropped} vectors of the old model; the next syncs "
-          "embed your memory again. The memory daemon picks up the new model within a minute.")
+        if getattr(args, "now", False):
+            engine.use_embedder(embedder, model)
+            done = 0
+            while True:
+                step = engine.backfill(2048)
+                added = int(step.get("vectors_added", 0)) + int(step.get("fact_vectors_added", 0))
+                if not added:
+                    break
+                done += added
+                print(f"  embedded {done} ...", flush=True)
+    print(f"Now {args.language}. Dropped {dropped} vectors of the old model; "
+          + ("your memory is embedded again. " if getattr(args, "now", False) else
+             "the next syncs embed your memory again (or run this with --now). ")
+          + "The memory daemon picks up the new model within a minute; restart Hermes or a "
+          "NeoCore memory server for them to use it.")
 
 
 def install_hooks(*, claude: bool, codex: bool) -> None:
@@ -378,6 +447,9 @@ def setup(args: argparse.Namespace) -> None:
         plan.append(f"download the {folder} embedder ({size}) from Hugging Face"
                     + ("" if args.multilingual else
                        "; for memories in other languages than English: --multilingual"))
+    elif args.multilingual and _language(config) != "multilingual":
+        plan.append("embedder: setup keeps the one you have (" + _language(config) + "); to "
+                    "switch it and embed your memory again: `neocore embedder multilingual`")
     key = bool(os.environ.get("OPENROUTER_API_KEY")) or bool(config.get("relevance_key_file"))
     device = "" if args.no_sift or neosift.installed(home) else neosift.gpu()
     if device:
@@ -461,10 +533,11 @@ def _other_language_share(db: Path, sample: int = 200) -> float | None:
     import sqlite3
 
     try:
-        connection = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
+        connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
         try:
             rows = connection.execute(
-                "SELECT content FROM evidence WHERE speaker='user' AND length(content)>=20 "
+                "SELECT content FROM evidence WHERE (lower(speaker)='user' OR "
+                "json_extract(metadata_json,'$.experience_role')='user') AND length(content)>=20 "
                 "ORDER BY timestamp DESC LIMIT ?", (sample,)).fetchall()
         finally:
             connection.close()
@@ -901,6 +974,8 @@ def main(argv: list[str] | None = None) -> None:
     one.add_argument("action", choices=("on", "off", "status", "send", "delete"))
     one = sub.add_parser("embedder", help="the embedder: english (default) or multilingual")
     one.add_argument("language", choices=("english", "multilingual", "status"))
+    one.add_argument("--now", action="store_true",
+                     help="embed the whole memory now instead of over the next syncs")
     one = sub.add_parser("forget", help="delete a conversation from memory for good")
     one.add_argument("conversation", help="thread id, e.g. claude-code:<session id>")
     one.add_argument("--reason", default="")

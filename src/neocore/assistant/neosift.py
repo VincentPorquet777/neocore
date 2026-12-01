@@ -54,13 +54,31 @@ CALIBRATION = (
 # NeoSift learned on English prompts. Measured on the same 20 facts asked and stored in five
 # languages, the right memory passes 0.4 for 18/20 in English but 8-9/20 in French, Spanish,
 # Arabic and Chinese, so prompts in other languages get unfiltered recall instead.
+# Words common in other languages and rare in English prompts. Left out because English or code
+# uses them too: die, per, con, non, mit, den, del, em, su, pour, et, comment, ne, mi, dan, ada.
 _ELSEWHERE = frozenset(
-    "le la les des du est et une pour dans que qui pas sur avec ce cette il elle nous vous je "
-    "tu mes sont au aux quel quelle quels où oui non comment pourquoi "
-    "el los las del es y una por para con qué cómo dónde está se su lo al usamos tenemos "
-    "der die das und ist nicht ein eine mit wie wo ich wir auf für den dem nach "
-    "di che è per della gli sono questo questa perché "
-    "não uma em são isso esta".split())
+    # French
+    "le la les des du est une pour dans que qui pas sur avec ce cette il elle nous vous je "
+    "tu mes sont au aux quel quelle quels où oui comment pourquoi "
+    # Spanish
+    "el los las es y una por para qué cómo dónde está se lo usamos tenemos "
+    # German
+    "der das und ist nicht ein eine wie wo ich wir auf für dem nach auch noch oder wenn bitte "
+    "warum haben wird "
+    # Italian
+    "di che è della gli sono questo questa perché anche cosa molto "
+    # Portuguese
+    "não uma são isso esta "
+    # Dutch
+    "het een niet ook maar zijn waarom hoe waar wij jij deze moet "
+    # Swedish
+    "och att det inte jag är som på vad hur varför ska "
+    # Polish
+    "nie jest się czy jak dlaczego gdzie tak ale który że "
+    # Turkish
+    "bir ve bu için ile nasıl neden değil yok "
+    # Indonesian
+    "yang tidak itu dengan untuk bagaimana kenapa saya kami bisa".split())
 _ENGLISH = frozenset(
     "the an is are was were be of to in for with and or but not what which who where when "
     "why how do does did we you it this that i my our can should would there have has".split())

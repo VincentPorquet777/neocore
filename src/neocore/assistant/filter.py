@@ -361,6 +361,15 @@ class Gate:
             health["failures"] = 0
         _save_health(self.home, health)
 
+    def reads(self, prompt: str) -> bool:
+        """Whether the scorer can judge ``prompt``: NeoSift reads English only, so a prompt in
+        another language gets the plain recall, unscored."""
+        if self.scorer != "neosift" or self._scorer is not None:
+            return True
+        from neocore.assistant import neosift
+
+        return neosift.english(prompt)
+
     @property
     def wide(self) -> bool:
         """Filter mode recalls a wider pool, since only the best-scored items are injected."""
@@ -459,12 +468,9 @@ class Gate:
         if self.mode not in ("shadow", "filter") or not items:
             record["kept"] = len(items)
             return None, record
-        if self.scorer == "neosift" and self._scorer is None:
-            from neocore.assistant import neosift
-
-            if not neosift.english(prompt):
-                record.update(status="skipped:language", kept=len(items))
-                return None, record  # NeoSift reads English only: unfiltered recall
+        if not self.reads(prompt):
+            record.update(status="skipped:language", kept=len(items))
+            return None, record  # NeoSift reads English only: unfiltered recall
         started = time.perf_counter()
         try:
             scores = self._score(prompt, context, [i["text"] for i in items],

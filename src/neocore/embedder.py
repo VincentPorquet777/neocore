@@ -9,7 +9,7 @@ Pooling matches the reference recipe of the model (CLS token for bge, mean for e
 L2-normalised), so vectors are interchangeable with ones computed offline by other runtimes for
 the same export. A ``neocore-embedder.json`` beside the model names that recipe:
 ``{"pooling": "mean", "query_prefix": "query: ", "passage_prefix": "passage: ",
-"same_topic": 0.9}``; without it the bge recipe applies (CLS, no prefixes, same topic at 0.80).
+"same_topic": 0.92}``; without it the bge recipe applies (CLS, no prefixes, same topic at 0.80).
 """
 
 from __future__ import annotations
@@ -62,6 +62,11 @@ class LocalEmbedder:
         digest = hashlib.sha256(model_path.read_bytes()).hexdigest()[:12]
         # Content-addressed: moving the model directory must not invalidate stored vectors.
         self.model_id = f"onnx:{model_path.name}:{digest}"
+        if recipe:
+            # The same weights pooled or prefixed differently give other vectors: a recipe that
+            # is added, lost or edited must not let old and new vectors be compared.
+            shape = json.dumps([self.pooling, self.query_prefix, self.passage_prefix])
+            self.model_id += ":" + hashlib.sha256(shape.encode()).hexdigest()[:8]
 
     def __call__(self, texts: Sequence[str]) -> list[list[float]]:
         """Vectors for stored text (memories, facts)."""

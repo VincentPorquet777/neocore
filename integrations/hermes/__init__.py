@@ -323,6 +323,8 @@ def _embedder_ready(model: Path) -> bool:
         return False
     if not (model / "tokenizer.json").exists():
         return False
+    if model.name == MULTILINGUAL and not (model / "neocore-embedder.json").exists():
+        return False  # without its recipe e5 would run as bge (CLS, no prefixes): fetch it again
     try:
         import numpy  # noqa: F401
         import onnxruntime  # noqa: F401
@@ -575,6 +577,8 @@ class NeoCoreMemoryProvider(MemoryProvider):
         from neocore.assistant.filter import Gate
         from neocore.recall import _render
 
+        if self._sift_scorer is None and not neosift.english(query):
+            return None  # NeoSift reads English only: the plain recall, done once
         with self._engine_lock:
             result = self._engine.recall(query, allowed_scopes={self._scope},
                                          exclude_evidence_ids=held, **SIFT_POOL)
@@ -846,11 +850,11 @@ class NeoCoreMemoryProvider(MemoryProvider):
              "minimum": 1000, "maximum": _SEARCH_LIMIT, "step": 1000,
              "description": "Most recalled text added before a turn, in bytes."},
             {"key": "dense_recall", "type": "boolean", "default": DEFAULTS["dense_recall"],
-             "description": "Also match meaning, not only words: downloads a 65 MB embedding "
-                            "model (bge-small, pinned by SHA-256) from Hugging Face once. Off: "
-                            "word matching only, no download."},
+             "description": "Also match meaning, not only words: downloads an embedding model "
+                            "once from Hugging Face, pinned by SHA-256 (see language for which "
+                            "one and its size). Off: word matching only, no download."},
             {"key": "language", "default": DEFAULTS["language"], "choices": list(LANGUAGES),
-             "description": "The language of your chats. english: the bge-small model above. "
+             "description": "The language of your chats. english: bge-small (~65 MB). "
                             "multilingual: multilingual-e5-small (~135 MB, about 100 "
                             "languages: Arabic, Chinese, French, Spanish...) instead."},
             {"key": "neosift", "default": DEFAULTS["neosift"], "choices": list(SIFT_MODES),

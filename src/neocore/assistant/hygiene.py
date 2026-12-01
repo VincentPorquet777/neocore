@@ -45,7 +45,8 @@ SHOWN = 50
 
 
 def _normal(text: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", _DATE_LEAD.sub("", text).lower()))
+    # Letters of any script: ASCII only, two Arabic facts sharing a number looked identical.
+    return " ".join(re.findall(r"[^\W_]+", _DATE_LEAD.sub("", text).casefold()))
 
 
 def _words(text: str) -> frozenset[str]:
