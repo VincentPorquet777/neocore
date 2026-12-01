@@ -102,6 +102,10 @@ within a 900-byte recall:
 | Arabic | 2/20 | 18/20 |
 | Chinese | 9/20 | 20/20 |
 
+Keep the English one if you write in English: on the 470 LongMemEval-S questions, all the
+evidence reached the recalled context for 72.3% with the multilingual embedder against 74.0%
+with the English one (some of it: 88.7% against 91.5%).
+
 Switching drops the old model's vectors; the next syncs embed your memory again, a batch at a
 time, and recall stays word-matched for what is not embedded yet. NeoSift reads English, so
 prompts in other languages skip it and get unfiltered recall.
