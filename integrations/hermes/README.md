@@ -69,11 +69,13 @@ In your own conversations Hermes gets the same tools as Claude Code and Codex:
 
 | Tool | What it does |
 |---|---|
+| `neocore_profile` | A short briefing on you: who you are, how you like to work, what you are working on. |
 | `neocore_search` | Searches everything you said and decided with any of your AIs. Dated hits with ids. |
 | `neocore_open` | Opens one memory in full, with the turns before and after it. |
 | `neocore_timeline` | What you worked on, in time order, for a date range, project or AI. |
 | `neocore_facts` | Current facts about your work, newest first. |
 | `neocore_remember` | Stores something you asked it to remember, for every AI sharing the memory. |
+| `neocore_feedback` | Records a correction you made ("don't do X, do Y"); repeated ones become standing rules. |
 
 In other people's conversations: `neocore_search` over that conversation's own memory, and
 `neocore_forget`, which deletes one message by id when the person asks (an audit record stays,
