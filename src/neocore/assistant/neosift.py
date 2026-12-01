@@ -51,6 +51,39 @@ CALIBRATION = (
     (0.003, 0.005), (0.019, 0.052), (0.035, 0.130), (0.057, 0.246), (0.083, 0.386),
     (0.131, 0.568), (0.168, 0.700), (0.264, 0.843), (0.397, 0.925), (0.642, 0.993),
 )
+# NeoSift learned on English prompts. Measured on the same 20 facts asked and stored in five
+# languages, the right memory passes 0.4 for 18/20 in English but 8-9/20 in French, Spanish,
+# Arabic and Chinese, so prompts in other languages get unfiltered recall instead.
+_ELSEWHERE = frozenset(
+    "le la les des du est et une pour dans que qui pas sur avec ce cette il elle nous vous je "
+    "tu mes sont au aux quel quelle quels où oui non comment pourquoi "
+    "el los las del es y una por para con qué cómo dónde está se su lo al usamos tenemos "
+    "der die das und ist nicht ein eine mit wie wo ich wir auf für den dem nach "
+    "di che è per della gli sono questo questa perché "
+    "não uma em são isso esta".split())
+_ENGLISH = frozenset(
+    "the an is are was were be of to in for with and or but not what which who where when "
+    "why how do does did we you it this that i my our can should would there have has".split())
+
+
+def english(text: str) -> bool:
+    """Whether ``text`` reads as English (or as code), the language NeoSift was trained on:
+    mostly ASCII letters, and no more function words of other languages than of English (far
+    fewer, next to accented letters)."""
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return True
+    plain = sum(c.isascii() for c in letters)
+    if plain < 0.85 * len(letters) or "¿" in text or "¡" in text:
+        return False
+    words = "".join(c.lower() if c.isalpha() else " " for c in text).split()
+    other = sum(w in _ELSEWHERE for w in words)
+    english_words = sum(w in _ENGLISH for w in words)
+    if other and plain < len(letters) and other * 3 > english_words:
+        return False
+    return other <= english_words
+
+
 # A refused connect to 127.0.0.1 takes ~2 s on Windows, so after one the next prompts skip
 # NeoSift (unfiltered recall, no network call) for this long; a started server loads in ~10 s.
 SKIP_FOR = 30.0

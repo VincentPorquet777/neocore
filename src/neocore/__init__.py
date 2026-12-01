@@ -29,10 +29,19 @@ __all__ = ["GovernedRecall", "Memory", "RecallResult", "Store", "__version__"]
 
 
 def default_embedder_dir() -> Path | None:
-    """The embedder ``neocore setup`` downloads, when it and the ``embed`` extra are present."""
+    """The embedder ``neocore setup`` downloads (or ``neocore embedder`` chose), when it and
+    the ``embed`` extra are present."""
+    import json
+
     home = Path(os.environ.get("NEOCORE_HOME") or Path.home() / ".neocore")
     folder = home / "models" / "bge-small-en-v1.5-onnx-Q"
-    if not (folder / "model_optimized.onnx").exists():
+    try:
+        chosen = json.loads((home / "config.json").read_text(encoding="utf-8")).get("embedder_dir")
+    except (OSError, ValueError, AttributeError):
+        chosen = None
+    if chosen:
+        folder = Path(chosen).expanduser()
+    if not any((folder / name).exists() for name in ("model_optimized.onnx", "model.onnx")):
         return None
     try:
         import numpy  # noqa: F401

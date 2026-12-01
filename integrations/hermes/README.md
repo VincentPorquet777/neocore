@@ -60,6 +60,7 @@ Hermes uses whatever that machine is set up with; nothing else to configure.
 | `scope` | `auto` | The memory of everyone else's conversations. `auto`: each messaging chat has its own. `profile`: one person uses this agent, so everything joins the shared memory. `chat`: always per chat. `user`: follows a person across chats (it can surface a private chat in a group they are in). |
 | `budget_chars` | `8000` | The most recalled text added before a turn in a chat's own memory, in bytes (the shared memory uses its own `budget_bytes`). |
 | `dense_recall` | `true` | Also match meaning, not only words. Downloads the embedding model once (see below). `false`: word matching only, no download. |
+| `language` | `english` | The language of your chats. `multilingual`: use multilingual-e5-small (~135 MB, about 100 languages) instead of the English model. On 20 test questions it found the right memory for 18 in Arabic (English model: 2) and 20 in Chinese (9). The shared memory keeps the model it has; switch it with `neocore embedder multilingual`. |
 | `neosift` | `auto` | NeoSift, the relevance model. `auto`: on a machine with an NVIDIA graphics card or Apple silicon, install it once in the background and filter every recall with it. `off`: never. |
 
 ## Tools
@@ -99,7 +100,9 @@ without the text).
   telemetry.
 - **Embedding model:** only when `dense_recall` is on and the model is missing. Three files from
   `huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q` in a background thread, each refused unless
-  its SHA-256 matches the hash pinned in `neocore-memory`. Until then, recall matches words only.
+  its SHA-256 matches the hash pinned in `neocore-memory` (with `language: multilingual`, two
+  files from `huggingface.co/Xenova/multilingual-e5-small`, pinned the same way). Until then,
+  recall matches words only.
 - **NeoSift:** only with `neosift: auto` on a machine with a graphics card, once: pip packages
   (torch from download.pytorch.org, transformers) and the model from this repository's GitHub
   release, refused unless its SHA-256 matches. NeoSift switches on only if a speed check

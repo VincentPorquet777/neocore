@@ -42,11 +42,14 @@ NAME = "neocore"
 LABEL = "NeoCore"
 DATA_DIR = "neocore"  # inside the profile's HERMES_HOME
 EMBEDDER = "bge-small-en-v1.5-onnx-Q"
+MULTILINGUAL = "multilingual-e5-small-onnx-Q"  # for chats in other languages than English
+LANGUAGES = ("english", "multilingual")
 SCOPES = ("auto", "profile", "chat", "user")
 SIFT_MODES = ("auto", "off")
 SHARE_MODES = ("auto", "off")
 DEFAULTS: dict[str, Any] = {"scope": "auto", "budget_chars": 8000, "dense_recall": True,
-                            "neosift": "auto", "shared": "auto", "owners": ""}
+                            "language": "english", "neosift": "auto", "shared": "auto",
+                            "owners": ""}
 HOST = "hermes"  # how the shared memory names Hermes's turns, next to claude-code and codex
 SPAWN_SYNC = True  # tests turn the detached background sync off
 # NeoSift scores a wide pool and keeps the best: recall this many excerpts for it to read.
@@ -131,6 +134,9 @@ def load_config(folder: Path) -> dict[str, Any]:
         config["budget_chars"] = DEFAULTS["budget_chars"]
     dense = config["dense_recall"]
     config["dense_recall"] = dense is True or str(dense).lower() in ("true", "1", "yes", "on")
+    config["language"] = str(config["language"]).lower()
+    if config["language"] not in LANGUAGES:
+        config["language"] = DEFAULTS["language"]
     config["neosift"] = str(config["neosift"]).lower()
     if config["neosift"] not in SIFT_MODES:
         config["neosift"] = DEFAULTS["neosift"]
@@ -308,12 +314,14 @@ def clean(text: Any) -> str:
     return _FENCED.sub("", str(text or "")).strip()
 
 
-def model_folder(folder: Path) -> Path:
-    return folder / "models" / EMBEDDER
+def model_folder(folder: Path, language: str = "english") -> Path:
+    return folder / "models" / (MULTILINGUAL if language == "multilingual" else EMBEDDER)
 
 
 def _embedder_ready(model: Path) -> bool:
-    if not (model / "model_optimized.onnx").exists() or not (model / "tokenizer.json").exists():
+    if not any((model / name).exists() for name in ("model_optimized.onnx", "model.onnx")):
+        return False
+    if not (model / "tokenizer.json").exists():
         return False
     try:
         import numpy  # noqa: F401
@@ -334,7 +342,7 @@ def shared_embedder(model: Path) -> Any:
         return _EMBEDDERS[key]
 
 
-def download_embedder(model: Path) -> None:
+def download_embedder(model: Path, language: str = "english") -> None:
     """Fetch the pinned model files once (each is refused unless its SHA-256 matches)."""
     key = str(model.resolve())
     with _EMBEDDERS_LOCK:
@@ -344,7 +352,7 @@ def download_embedder(model: Path) -> None:
     try:
         from neocore.cli import _download_embedder
 
-        _download_embedder(model)
+        _download_embedder(model, language=language)
         logger.info("NeoCore: embedding model ready; recall also matches meaning from next start")
     except Exception as error:  # noqa: BLE001 - recall keeps working by words; retried next start
         logger.warning("NeoCore: embedding model download failed (%s); word matching only", error)
@@ -419,12 +427,13 @@ class NeoCoreMemoryProvider(MemoryProvider):
             self._start_shared(session_id, kwargs)
             return
         embedder = None
-        model = model_folder(self._folder)
+        model = model_folder(self._folder, self._config["language"])
         if self._config["dense_recall"]:
             if _embedder_ready(model):
                 embedder = shared_embedder(model)
             else:
-                spawn_context_thread(download_embedder, name="neocore-model", args=(model,)).start()
+                spawn_context_thread(download_embedder, name="neocore-model",
+                                     args=(model, self._config["language"])).start()
         self._store = Store(self._folder / "memory.db")
         self._engine = GovernedRecall(
             self._store, embedder=embedder,
@@ -460,7 +469,9 @@ class NeoCoreMemoryProvider(MemoryProvider):
         from neocore.assistant import memory as dev
 
         config = dev._read_json(home / "config.json")
-        model = home / "models" / EMBEDDER
+        # The shared memory keeps the embedder it has (`neocore embedder` switches it); the
+        # language setting chooses only the first one.
+        model = model_folder(home, self._config["language"])
         if self._config["dense_recall"] and not config.get("embedder_dir"):
             if _embedder_ready(model):
                 dev._write_json(home / "config.json", {**config, "embedder_dir": model.as_posix()})
@@ -479,7 +490,7 @@ class NeoCoreMemoryProvider(MemoryProvider):
         spawn_context_thread(shared.memory, name="neocore-warm").start()
 
     def _fetch_shared_embedder(self, model: Path) -> None:
-        download_embedder(model)
+        download_embedder(model, self._config["language"])
         if self._shared is not None and _embedder_ready(model):
             from neocore.assistant import memory as dev
 
@@ -838,6 +849,10 @@ class NeoCoreMemoryProvider(MemoryProvider):
              "description": "Also match meaning, not only words: downloads a 65 MB embedding "
                             "model (bge-small, pinned by SHA-256) from Hugging Face once. Off: "
                             "word matching only, no download."},
+            {"key": "language", "default": DEFAULTS["language"], "choices": list(LANGUAGES),
+             "description": "The language of your chats. english: the bge-small model above. "
+                            "multilingual: multilingual-e5-small (~135 MB, about 100 "
+                            "languages: Arabic, Chinese, French, Spanish...) instead."},
             {"key": "neosift", "default": DEFAULTS["neosift"], "choices": list(SIFT_MODES),
              "description": "NeoSift, NeoCore's own relevance model: with a graphics card "
                             "(NVIDIA or Apple silicon) it reads each turn and the recalled "

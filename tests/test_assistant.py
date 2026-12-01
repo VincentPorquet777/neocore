@@ -1281,7 +1281,8 @@ def test_a_long_sync_renews_its_lock_before_each_model_call(
         model_call()
         return []
 
-    def sleep(rows: Any, inactive: Any, home: Path, judge: Any, max_calls: int) -> dict[str, int]:
+    def sleep(rows: Any, inactive: Any, home: Path, judge: Any, max_calls: int,
+              **space: Any) -> dict[str, int]:
         judge("prompt", {})
         judge("prompt", {})
         return {"calls": 2}

@@ -295,7 +295,7 @@ class GovernedRecall:
         # a foreground refresh would then only wait on that writer's lock.
         self.refresh_on_recall = refresh_on_recall
         self.embedder = embedder
-        self.query_embedder = query_embedder or embedder
+        self.query_embedder = query_embedder or getattr(embedder, "query", None) or embedder
         self.embedding_model = embedding_model
         # Measured on LoCoMo and LongMemEval-S: dense evidence outranks lexical 2:1 in the fusion.
         self.dense_weight = dense_weight
@@ -869,7 +869,8 @@ class GovernedRecall:
         active = self._permitted_evidence(scopes, set()) if scopes else set()
         return consolidation.consolidate(
             self.store.rows, self.consolidation, judge, active=active, max_calls=max_calls,
-            tau=consolidation.TAU if tau is None else tau, model=self.embedding_model)
+            tau=getattr(self.embedder, "same_topic", consolidation.TAU) if tau is None else tau,
+            model=self.embedding_model)
 
     def _nearest(
         self, cache: _VectorCache, query_vector: Any, allowed: set[str], limit: int

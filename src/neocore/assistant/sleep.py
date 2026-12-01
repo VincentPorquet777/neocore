@@ -22,7 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-TAU = 0.80  # cosine (bge-small) at which two facts are about the same topic
+TAU = 0.80  # cosine (bge-small) at which two facts are about the same topic; other models pass theirs
 NEIGHBOURS = 23  # a group is a new fact and at most this many facts on its topic
 PACK = 36  # facts per Codex call; several small groups share one call
 OFFERS = 2  # sleeps a fact can be left out of the answer before it counts as seen
@@ -101,7 +101,8 @@ def replacements(home: Path) -> dict[str, str]:
     return _load(home)[0]
 
 
-def reopen(rows: Callable[..., Any], inactive: set[str], home: Path) -> int:
+def reopen(rows: Callable[..., Any], inactive: set[str], home: Path, *, model: str = "",
+           tau: float = TAU) -> int:
     """Let sleep judge again the ``history`` facts that have a newer fact on their topic, so a
     verdict given before ``outdated`` existed can name what replaced them. Returns how many."""
     import numpy as np
@@ -110,14 +111,14 @@ def reopen(rows: Callable[..., Any], inactive: set[str], home: Path) -> int:
     state = _read(path)
     verdicts: dict[str, list[str]] = state.get("facts", {})
     seen: set[str] = set(state.get("seen", []))
-    facts, matrix = _facts(rows, inactive)
+    facts, matrix = _facts(rows, inactive, model)
     reopened = 0
     for index, fact in enumerate(facts):  # oldest first, so a later fact is newer
         if fact["id"] not in seen or (verdicts.get(fact["id"]) or [""])[0] != "history":
             continue
         later = matrix[index + 1:] @ matrix[index]
         later = later[[f["scope"] == fact["scope"] for f in facts[index + 1:]]]
-        if later.size and float(np.max(later)) >= TAU:
+        if later.size and float(np.max(later)) >= tau:
             seen.discard(fact["id"])
             reopened += 1
     state["seen"] = sorted(seen)
@@ -140,7 +141,11 @@ def _read(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _facts(rows: Callable[..., Any], inactive: set[str]) -> tuple[list[dict[str, str]], Any]:
+def _facts(rows: Callable[..., Any], inactive: set[str],
+           model: str = "") -> tuple[list[dict[str, str]], Any]:
+    """Facts with their vectors, oldest first. ``model`` keeps one embedder's vectors: after a
+    switch of embedder the store holds both until the old ones are dropped, and two models'
+    vectors are not comparable."""
     import numpy as np
 
     sources: dict[str, list[str]] = {}
@@ -151,8 +156,10 @@ def _facts(rows: Callable[..., Any], inactive: set[str]) -> tuple[list[dict[str,
         scopes.setdefault(str(row["fact_id"]), set()).add(str(row["sensitivity"] or ""))
     facts: list[dict[str, str]] = []
     vectors = []
-    for row in rows("SELECT f.fact_id,f.occurred_at,f.text,v.vector FROM recall_facts f "
-                    "JOIN recall_fact_vectors v ON v.fact_id=f.fact_id ORDER BY f.occurred_at"):
+    query = ("SELECT f.fact_id,f.occurred_at,f.text,v.vector FROM recall_facts f "
+             "JOIN recall_fact_vectors v ON v.fact_id=f.fact_id "
+             + ("WHERE v.model=? " if model else "") + "ORDER BY f.occurred_at")
+    for row in rows(query, (model,)) if model else rows(query):
         fact_sources = sources.get(str(row["fact_id"]), [])
         if fact_sources and all(e in inactive for e in fact_sources):
             continue  # every source was withdrawn
@@ -168,7 +175,7 @@ def _facts(rows: Callable[..., Any], inactive: set[str]) -> tuple[list[dict[str,
 
 
 def sleep(rows: Callable[..., Any], inactive: set[str], home: Path, judge: Judge,
-          max_calls: int = 3) -> dict[str, int]:
+          max_calls: int = 3, *, model: str = "", tau: float = TAU) -> dict[str, int]:
     """Judge the topic groups of facts not yet seen, at most ``max_calls`` Codex calls."""
     import numpy as np
 
@@ -179,7 +186,7 @@ def sleep(rows: Callable[..., Any], inactive: set[str], home: Path, judge: Judge
     # Facts offered but left out of the answer; seen after OFFERS tries, so a group the model
     # keeps skipping cannot take every sleep's calls.
     offered: dict[str, int] = state.setdefault("offered", {})
-    facts, matrix = _facts(rows, inactive)
+    facts, matrix = _facts(rows, inactive, model)
     counts = {"calls": 0, "judged": 0, "hidden": 0, "failed": 0}
     groups: list[list[int]] = []
     grouped: set[int] = set()
@@ -189,7 +196,7 @@ def sleep(rows: Callable[..., Any], inactive: set[str], home: Path, judge: Judge
         similarity = matrix @ matrix[index]
         similarity[[f["scope"] != fact["scope"] for f in facts]] = -1.0
         near = [int(i) for i in np.argsort(-similarity)[: NEIGHBOURS + 1]
-                if similarity[i] >= TAU and int(i) != index]
+                if similarity[i] >= tau and int(i) != index]
         if not near:
             seen.add(fact["id"])  # alone on its topic: nothing can supersede it yet
             continue

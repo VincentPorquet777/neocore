@@ -459,6 +459,12 @@ class Gate:
         if self.mode not in ("shadow", "filter") or not items:
             record["kept"] = len(items)
             return None, record
+        if self.scorer == "neosift" and self._scorer is None:
+            from neocore.assistant import neosift
+
+            if not neosift.english(prompt):
+                record.update(status="skipped:language", kept=len(items))
+                return None, record  # NeoSift reads English only: unfiltered recall
         started = time.perf_counter()
         try:
             scores = self._score(prompt, context, [i["text"] for i in items],

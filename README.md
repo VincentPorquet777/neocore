@@ -70,7 +70,7 @@ neocore setup
 
 `neocore setup` does four things:
 
-- downloads the bge-small embedder (~35 MB);
+- downloads the bge-small embedder (~35 MB; for memories in other languages, `--multilingual`);
 - adds a prompt hook and a stop hook to `~/.claude/settings.json` (merged, backup kept);
 - adds an MCP server and the same hooks to `~/.codex/config.toml` (inside marked lines);
 - writes `~/.neocore/config.json`;
@@ -80,6 +80,31 @@ neocore setup
 Codex will ask you to trust the new hooks the first time they run. `neocore uninstall` removes
 the hooks and keeps your memory. `neocore doctor` checks the install. Run
 `neocore setup --dry-run` to see the plan first.
+
+### Memories in another language
+
+The default embedder reads English. If you write to your assistant in French, Arabic, Chinese
+or any of about 100 other languages, use the multilingual one (multilingual-e5-small, ~135 MB):
+
+```bash
+neocore setup --multilingual          # on a new install
+neocore embedder multilingual         # later; `neocore embedder english` switches back
+```
+
+On the same 20 memories written and asked in five languages, the right memory came back
+within a 900-byte recall:
+
+| Language | English embedder | Multilingual embedder |
+| --- | --- | --- |
+| English | 20/20 | 20/20 |
+| French | 16/20 | 17/20 |
+| Spanish | 16/20 | 17/20 |
+| Arabic | 2/20 | 18/20 |
+| Chinese | 9/20 | 20/20 |
+
+Switching drops the old model's vectors; the next syncs embed your memory again, a batch at a
+time, and recall stays word-matched for what is not embedded yet. NeoSift reads English, so
+prompts in other languages skip it and get unfiltered recall.
 
 ### Or as a plugin
 
@@ -341,7 +366,9 @@ neocore sift remove
 
 It lives in `~/.neocore/sift`: its own Python environment (torch, transformers, ~2-3 GB), the
 pinned model (~120 MB, hash-checked) and a server on `127.0.0.1` that keeps nothing. If it ever
-cannot answer in time, that prompt gets unfiltered recall instead of none. NeoSift is
+cannot answer in time, that prompt gets unfiltered recall instead of none. It was trained on
+English prompts: in other languages it let only 8-9 of 20 needed memories through (English
+18), so a prompt that is not in English skips it and gets unfiltered recall. NeoSift is
 fine-tuned from [Ettin](https://huggingface.co/cross-encoder/ettin-reranker-32m-v1)
 (Apache-2.0); see [NOTICE](NOTICE).
 
@@ -579,6 +606,9 @@ NeoCore 0.3 is beta.
   production assistants. Scale tests on large corpora are still to come.
 - **NeoSift runs on a graphics card** (NVIDIA or Apple silicon). Other machines use the hosted
   scorer or unfiltered recall.
+- **NeoSift reads English.** Prompts in other languages get unfiltered recall; memories in
+  other languages need `neocore embedder multilingual`. Word matching does not split Chinese
+  or Japanese into words, so recall there rests on the embedder alone.
 - **NeoSift has learned mostly from one developer's coding prompts so far.** On two business
   assistants' prompts it agreed with its teacher less well (0.68 against 0.80, an earlier
   round). Opt-in sharing is how it learns everyone's.

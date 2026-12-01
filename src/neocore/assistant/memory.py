@@ -571,11 +571,17 @@ class DevMemory:
         from neocore.assistant.filter import Gate
 
         self.gate = Gate(home, self.config)
+        self._sleep_model = embedder.model_id if embedder else ""
+        self._sleep_tau = float(getattr(embedder, "same_topic", 0.80))
         # What each recall rendered, until its asker confirms delivery (``acknowledge``).
         self._deliveries: dict[str, dict[str, Any]] = {}
         self._delivery_lock = threading.RLock()
 
     # -- capture ---------------------------------------------------------------------------
+
+    def _topic_space(self) -> dict[str, Any]:
+        """The embedder whose vectors sleep compares, and its same-topic cosine."""
+        return {"model": self._sleep_model, "tau": self._sleep_tau}
 
     def capture(self, turn: Turn, scope: str = SCOPE) -> bool:
         return self.capture_status(turn, scope) == "captured"
@@ -1214,7 +1220,8 @@ class DevMemory:
                 receipt["sleep"] = dev_sleep.sleep(
                     self.store.rows,
                     self.recall_engine._inactive_evidence(), self.home, _renewing(ask, renew),
-                    max_calls=int(config.get("sleep_calls_per_sync") or 3))
+                    max_calls=int(config.get("sleep_calls_per_sync") or 3),
+                    **self._topic_space())
                 lesson_calls = int(config.get("lesson_calls_per_sync", 1))
                 if lesson_calls:
                     from neocore.assistant import lessons as dev_lessons
@@ -1710,13 +1717,19 @@ def _serve(token: str, socket: Any) -> None:
 
     from neocore import update
 
+    def _embedder_dir() -> str:
+        return str(_read_json(HOME / "config.json").get("embedder_dir") or "")
+
     running, looked = update.installed(), time.monotonic()
+    loaded = _embedder_dir()
     try:
         while time.monotonic() - activity[0] < IDLE_SECONDS:
             if time.monotonic() - looked > 60:
                 looked = time.monotonic()
                 if update.installed() != running:
                     break  # updated: the next prompt starts a daemon on the new code
+                if _embedder_dir() != loaded:
+                    break  # `neocore embedder` switched model: the next prompt loads it
             try:
                 connection, _ = listener.accept()
             except TimeoutError:
@@ -2221,11 +2234,12 @@ def main(argv: list[str] | None = None) -> None:
         memory = DevMemory()
         rows = memory.store.rows
         inactive = memory.recall_engine._inactive_evidence()
-        receipt: dict[str, Any] = {"reopened": dev_sleep.reopen(rows, inactive, memory.home)}
+        receipt: dict[str, Any] = {"reopened": dev_sleep.reopen(rows, inactive, memory.home,
+                                                                **memory._topic_space())}
         ask = _ask(memory.config)
         if args.calls and ask is not None:
             receipt["sleep"] = dev_sleep.sleep(rows, inactive, memory.home, ask,
-                                               max_calls=args.calls)
+                                               max_calls=args.calls, **memory._topic_space())
         print(json.dumps(receipt, indent=1))
     elif args.command == "lessons":
         from neocore.assistant import lessons as dev_lessons
