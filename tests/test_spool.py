@@ -51,3 +51,26 @@ def test_sync_reads_hook_written_turns_and_last_turn_finds_them(tmp_path: Path,
     dev = memory.DevMemory(tmp_path, embedder=None)
     assert dev.ingest()["gemini-cli"] == 1
     assert dev.ingest().get("gemini-cli", 0) == 0  # offsets kept: not captured twice
+
+
+def test_hook_turns_are_read_before_large_histories(tmp_path: Path, monkeypatch) -> None:
+    # Read last, a new Cursor turn waited behind the per-sync read budget that gigabytes of
+    # Claude Code and Codex history use up (about 36 syncs on one real PC).
+    monkeypatch.setattr(memory, "HOME", tmp_path)
+    spool.save_turn(tmp_path, "cursor", "c1", "ok", user="hi")
+    hosts = [host for host, _, _ in memory.transcript_sources()]
+    assert hosts[0] == "cursor" and hosts.index("cursor") < hosts.index("claude-code")
+
+
+def test_cursor_reply_keeps_the_prompts_workspace_without_the_drive_slash(
+        tmp_path: Path, monkeypatch, capsys) -> None:
+    from neocore.assistant import hosts
+
+    monkeypatch.setattr(memory, "HOME", tmp_path)
+    monkeypatch.setattr(memory, "claude_stop_hook", lambda: None)
+    hosts.prompt_hook("cursor", {"conversation_id": "c9", "prompt": "which model?",
+                                 "workspace_roots": ["/c:/Users/me/app"]})
+    assert hosts.reply_hook("cursor", {"conversation_id": "c9", "text": "Grok 4.7."})
+    path = spool.path_for(tmp_path, "cursor", "c9")
+    turns = [t for t, _ in spool.reader("cursor")(path, 0) if t]
+    assert [t.project for t in turns] == ["c:/Users/me/app"]  # not the hook's own cwd

@@ -26,6 +26,8 @@ dev = ["pytest>=8", "ruff>=0.5"]
 
 [project.scripts]
 neocore = "neocore.cli:main"
+# The same command under the package name, so `uvx neocore-memory mcp` works (MCP Registry).
+neocore-memory = "neocore.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/VincentPorquet777/neocore"
