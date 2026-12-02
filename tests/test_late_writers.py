@@ -1,7 +1,10 @@
 """Late writers (``neocore.store``, "Late writers"): a writer that read a message before a forget
 or a withdrawal and commits after it never brings it back. A sync never runs the job of a
 forget another process is running; a pass still running through a forget keeps no copy its
-undo restores; a fact, verdict, briefing or list formed meanwhile is never kept; the NeoSift row
+undo restores; an undo and a forget never run at once, and an undo restores nothing resting on
+a message no longer live; a refresh never indexes a message a forget withdrew while it read, so
+no word of it stays in the memory file; a fact, verdict, briefing or list formed meanwhile is
+never kept; the NeoSift row
 of a turn not stored yet is held back once that turn is withdrawn; a judge that cannot write
 counts nothing twice; a busy lock says what stopped. And the no-model guard outlives
 ``monkeypatch.undo()``. No model call."""
@@ -11,13 +14,14 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+from argparse import Namespace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from neocore import cli, llm
+from neocore import cli, llm, recall
 from neocore.assistant import (
     changes,
     copies,
@@ -157,6 +161,167 @@ def test_a_pass_running_through_a_forget_keeps_no_copy_its_undo_brings_back(
         dev.store.close()
     assert _token_facts(tmp_path) == 0
     assert TOKEN not in (tmp_path / "profile.json").read_text(encoding="utf-8")
+
+
+def _forget_in(out: dict[str, Any]) -> threading.Thread:
+    """``neocore forget claude-code:old1`` (in ``memory.HOME``) in a thread of its own; what it
+    raises goes in ``out["forget"]``."""
+    def forget() -> None:
+        try:
+            cli.forget(Namespace(conversation="claude-code:old1", reason="private",
+                                 dry_run=False))
+        except BaseException as error:  # the test reports it
+            out["forget"] = error
+
+    thread = threading.Thread(target=forget)
+    thread.start()
+    return thread
+
+
+def _replace(path: Path, data: Any) -> None:  # how every state file is written
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(data), encoding="utf-8")
+    temporary.replace(path)
+
+
+def test_an_undo_restoring_a_copy_holds_a_forget_off_until_it_is_done(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An undo holds the forget owner lock from start to end. A forget that starts after the
+    undo read a copy quoting what it forgets, and before it wrote it, waits for the undo: its
+    last pass then takes the restored briefing out of the live file (without the lock it ran
+    first, and the undo wrote the stale copy over the file it had scrubbed)."""
+    ids, fact = _vault(tmp_path)
+    profile._write(tmp_path, {"internal": {
+        "text": f"You keep the room 7 vault code {TOKEN}.", "scopes": ["internal"],
+        "inputs": [{"fact_id": fact, "sources": ids[:1]}]}})
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        with changes.run(dev, "profile"):  # its undo copy keeps the briefing quoting the token
+            profile._write(tmp_path, {"internal": {
+                "text": "Server logs rotate weekly.", "scopes": ["internal"], "inputs": []}})
+    finally:
+        dev.store.close()
+    [run] = changes.runs(tmp_path)
+    real = copies.replace
+    restoring, go = threading.Event(), threading.Event()
+
+    def replace(temporary: Path, path: Path, wait: float = copies.REPLACE_WAIT) -> None:
+        if temporary.name == "profile.json.undo-tmp":
+            restoring.set()  # the copy is read, not written yet
+            go.wait(30)
+        real(temporary, path, wait)
+
+    monkeypatch.setattr(copies, "replace", replace)
+    monkeypatch.setattr(memory, "HOME", tmp_path)
+    out: dict[str, Any] = {}
+
+    def undo() -> None:
+        dev = memory.DevMemory(tmp_path, embedder=None)
+        try:
+            out["undo"] = changes.undo(dev, run["run"])
+        finally:
+            dev.store.close()
+
+    first = threading.Thread(target=undo)
+    first.start()
+    try:
+        assert restoring.wait(30)
+        second = _forget_in(out)
+        second.join(2)
+        assert second.is_alive()  # waiting for the undo's owner lock
+    finally:
+        go.set()
+        first.join(30)
+    second.join(30)
+    assert "forget" not in out and out["undo"]["files_restored"] == ["profile.json"]
+    assert TOKEN not in (tmp_path / "profile.json").read_text(encoding="utf-8")
+    assert not list(tmp_path.glob("*.undo-tmp")) and _token_facts(tmp_path) == 0
+
+
+def test_an_undo_restores_nothing_resting_on_a_message_withdrawn_since(tmp_path: Path) -> None:
+    """A withdrawal edits no undo copy. An undo restoring a briefing, sleep's verdicts and a
+    fact's dates checks each fact and message they rest on as it writes, holding the copies
+    lock: what rests on the withdrawn message stays out, the rest comes back as it was."""
+    ids, fact = _vault(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        kept = dev.recall_engine.add_fact("Server logs rotate weekly.", ids[1:], former="test")
+        twin = dev.recall_engine.add_fact("Logs rotate every week.", ids[1:], former="test")
+        before = {
+            "profile.json": {
+                "internal": {"text": f"Vault code {TOKEN}.", "scopes": ["internal"],
+                             "inputs": [{"fact_id": fact, "sources": ids[:1]}]},
+                "work": {"text": "Logs rotate weekly.", "scopes": ["work"],
+                         "inputs": [{"fact_id": kept, "sources": ids[1:]}]}},
+            "sleep.json": {"facts": {fact: ["current", ""], kept: ["current", ""],
+                                     twin: ["duplicate", fact]}, "seen": [fact, kept]},
+            "validity.json": {"facts": {fact: {"until": "2026-12-31"},
+                                        kept: {"until": "2027-01-31"}}}}
+        for name, data in before.items():
+            _replace(tmp_path / name, data)
+        with changes.run(dev, "background pass"):
+            for name in before:
+                _replace(tmp_path / name, {})
+        [run] = changes.runs(tmp_path)
+        dev.store.revoke(ids[0], reason="withdrawn")
+        changes.undo(dev, run["run"])
+    finally:
+        dev.store.close()
+    after = {name: json.loads((tmp_path / name).read_text(encoding="utf-8")) for name in before}
+    assert after["profile.json"] == {"work": before["profile.json"]["work"]}
+    assert after["sleep.json"] == {"facts": {kept: ["current", ""]}, "seen": [fact, kept]}
+    assert after["validity.json"] == {"facts": {kept: {"until": "2027-01-31"}}}
+    assert not list(tmp_path.glob("*.undo-tmp"))
+
+
+def _raw(home: Path, word: str) -> int:
+    """How often ``word`` is in the memory file's bytes, its log included, in any case: what a
+    copy or a backup of the file would carry. Its last six letters: a full-text segment keeps a
+    word without the start it shares with the word before it ("the", "tokv00007x")."""
+    return sum(path.read_bytes().lower().count(word[-6:].lower().encode())
+               for path in home.glob("neocore.db*"))
+
+
+def test_a_refresh_running_through_a_forget_leaves_no_word_in_the_memory_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refresh reads the messages not indexed yet and splits them (time passes) while a
+    forget of one starts. It indexes only what is live once it holds the write lock, which the
+    forget's withdrawal waits for: the forget then purges what it indexed and merges the index,
+    and not one forgotten word stays in the file (without the lock the refresh indexed it after
+    the forget's merge, and a full-text 'delete' left its words in a segment)."""
+    _vault(tmp_path, fact=False)
+    real = recall.split_spans
+    splitting, go = threading.Event(), threading.Event()
+
+    def split(text: str) -> Any:
+        if TOKEN in text and not splitting.is_set():
+            splitting.set()
+            go.wait(30)
+        return real(text)
+
+    monkeypatch.setattr(recall, "split_spans", split)
+    monkeypatch.setattr(memory, "HOME", tmp_path)
+    out: dict[str, Any] = {}
+
+    def refresh() -> None:
+        dev = memory.DevMemory(tmp_path, embedder=None)
+        try:
+            out["refresh"] = dev.recall_engine.refresh()
+        finally:
+            dev.store.close()
+
+    first = threading.Thread(target=refresh)
+    first.start()
+    try:
+        assert splitting.wait(30)
+        second = _forget_in(out)
+        second.join(2)
+    finally:
+        go.set()
+        first.join(30)
+    second.join(30)
+    assert "forget" not in out and out["refresh"]["spans_added"] >= 1
+    assert _raw(tmp_path, TOKEN) == 0
 
 
 # -- facts -----------------------------------------------------------------------------------

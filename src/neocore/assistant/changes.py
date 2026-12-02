@@ -14,7 +14,9 @@ they were before it, from the copies kept in ``undo/RUN/``. A message a correcti
 of the undo copies whatever would bring the forgotten text back (``forget_in_undo``): the facts
 an undo would put back, a forgotten message to restore, briefings resting on it and learnt-rule
 quotes of it. Every other undo stays. Runs are undone newest first: a run whose files a later
-run also changed waits for that later run's undo.
+run also changed waits for that later run's undo. An undo and a forget never run at once (the
+undo holds the forget's owner lock), and a restored file keeps no briefing, verdict or date on
+a fact or message no longer live.
 
 A pass can still be running while a forget runs: its copies are kept from its start, its
 ``run.json`` is written when it ends. The forget edits the copies of such a run too, and first
@@ -316,13 +318,22 @@ def runs(home: Path) -> list[dict[str, Any]]:
 
 
 def undo(memory: Any, run_id: str) -> dict[str, Any]:
-    """Take ``run_id`` back. Raises ``KeyError`` (no such run) or ``ValueError`` (a later run
-    changed the same files; undo that first)."""
-    from neocore.assistant import inspector
+    """Take ``run_id`` back. Raises ``KeyError`` (no such run), ``ValueError`` (a later run
+    changed the same files; undo that first) or ``TimeoutError`` (a forget is running)."""
+    from neocore.assistant import copies, inspector
 
     home: Path = memory.home
-    # A forget that stopped part way finishes first: an undo never restores what it withdrew.
-    inspector.finish_forget(memory)
+    # A forget's owner lock, held to the end: a forget never runs between an undo's steps (it
+    # would take out of the live files and the undo copies what the undo then puts back).
+    with copies.owner(home):
+        # A forget that stopped part way finishes first: an undo never restores what it
+        # withdrew. This thread holds the owner lock already, so it goes straight in.
+        inspector.finish_forget(memory)
+        return _undo(memory, run_id)
+
+
+def _undo(memory: Any, run_id: str) -> dict[str, Any]:
+    home: Path = memory.home
     pending = runs(home)
     target = next((r for r in pending if r["run"] == run_id), None)
     if target is None:
@@ -344,14 +355,7 @@ def undo(memory: Any, run_id: str) -> dict[str, Any]:
         # Its facts are back already: no background pass forms them again.
         cited = {s for fact in target.get("facts_back") or [] for s in fact["sources"]}
         memory.recall_engine._mark_formed([e for e in withdrawn if e in cited], "formed")
-    for name in target["files"]:
-        if name in target.get("absent", []):
-            (home / name).unlink(missing_ok=True)
-        elif (folder / name).exists():
-            # Replaced whole, like every writer does: a later run's link keeps its own copy.
-            temporary = home / (name + ".undo-tmp")
-            shutil.copy2(folder / name, temporary)
-            os.replace(temporary, home / name)
+    _restore_files(memory, folder, target)
     shutil.rmtree(folder, ignore_errors=True)
     result = {"what": "undo", "run": run_id, "facts_deleted": deleted,
               "files_restored": target["files"]}
@@ -361,3 +365,66 @@ def undo(memory: Any, run_id: str) -> dict[str, Any]:
         result.update(facts_restored=back)
     log(home, result)
     return result
+
+
+def _restore_files(memory: Any, folder: Path, target: dict[str, Any]) -> None:
+    """Put the run's state files back from its copies, holding the copies lock every writer of
+    them holds (store.py, "Late writers"): each copy is read there, so what a forget's pass took
+    out of it stays out, and nothing resting on a fact or message no longer live is written."""
+    from neocore.assistant import copies
+
+    home: Path = memory.home
+    with copies.held(home):
+        for name in target["files"]:
+            if name in target.get("absent", []):
+                (home / name).unlink(missing_ok=True)
+            elif (folder / name).exists():
+                data = (folder / name).read_bytes()
+                try:
+                    state = json.loads(data)
+                except ValueError:
+                    state = None
+                if isinstance(state, dict) and _drop_not_live(memory, name, state):
+                    data = json.dumps(state, indent=1).encode("utf-8")
+                # Replaced whole, like every writer does: a later run's link keeps its own copy.
+                temporary = home / (name + ".undo-tmp")
+                try:
+                    temporary.write_bytes(data)
+                    copies.replace(temporary, home / name)
+                finally:
+                    temporary.unlink(missing_ok=True)
+
+
+def _drop_not_live(memory: Any, name: str, state: dict[str, Any]) -> bool:
+    """Take out of a state file's data, read from an undo copy, what rests on a fact or
+    message no longer live: briefings (``profile.json``), sleep's verdicts and a fact's dates.
+    Says whether it changed anything."""
+    from neocore.store import live_facts
+
+    if name == "profile.json":
+        inputs = {key: [i for i in entry.get("inputs") or [] if isinstance(i, dict)]
+                  for key, entry in state.items() if isinstance(entry, dict)}
+        facts = {str(i.get("fact_id")) for each in inputs.values() for i in each}
+        sources = {str(s) for each in inputs.values() for i in each
+                   for s in i.get("sources") or []}
+        live = live_facts(memory.store.rows, facts)
+        dead = memory.store.not_live(sources) if sources else set()
+        drop = [key for key, each in inputs.items() if any(
+            str(i.get("fact_id")) not in live or dead & {str(s) for s in i.get("sources") or []}
+            for i in each)]
+        entries: Any = state
+    elif name in ("sleep.json", "validity.json"):
+        entries = state.get("facts")
+        if not isinstance(entries, dict):
+            return False
+        # A verdict names its fact and maybe the one replacing it; a date names its fact.
+        named = {key: {key} | ({str(v[1])} if name == "sleep.json" and isinstance(v, list)
+                               and len(v) > 1 and v[1] else set())
+                 for key, v in entries.items()}
+        live = live_facts(memory.store.rows, {f for each in named.values() for f in each})
+        drop = [key for key, each in named.items() if each - live]
+    else:
+        return False
+    for key in drop:
+        entries.pop(key)
+    return bool(drop)

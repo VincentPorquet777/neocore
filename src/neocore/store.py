@@ -34,7 +34,8 @@ Every writer of message-derived text or ids, and where it commits:
 
 - ``Store.capture``: ``evidence``; ``evidence_no_recapture`` refuses a forgotten message.
 - ``recall.refresh``: ``recall_spans``, their full-text rows, ``recall_indexed``; one
-  transaction, which purges what it indexed from a message no longer live before it commits.
+  transaction, which takes the write lock and drops the messages no longer live before it
+  indexes any (a full-text 'delete' would leave their words in a segment until a merge).
 - ``recall._embed_missing``: vectors, only for a span or fact still there (``EXISTS``).
 - ``recall.form_facts``, ``recall.add_fact`` (lessons, corrections, ``neocore_remember``),
   ``recall.put_facts`` (undo): ``recall_facts`` and ``recall_fact_sources``; ``not_live`` in
@@ -62,6 +63,10 @@ Every writer of message-derived text or ids, and where it commits:
   with no ``run.json``, again in its last pass under the lock), and writes the ids it erased
   to ``erased.jsonl`` first; a pass that ends later takes them out of its own record
   (``changes._settle``, from ``_end`` holding the lock).
+- ``changes.undo``: holds the forget owner lock (``copies.owner``) from start to end, so no
+  forget runs between its steps; its facts go back through ``put_facts``, and the state files
+  are restored under the copies lock, each copy read there, with the briefings, verdicts and
+  dates on a fact or message no longer live (``live_facts``, ``not_live``) taken out.
 - Imports go through ``Store.capture`` and ``add_fact``.
 """
 

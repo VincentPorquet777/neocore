@@ -382,6 +382,14 @@ class GovernedRecall:
                 # An index on turn identity must not reorder the bounded embedding backlog.
                 " ORDER BY e.rowid"
             ).fetchall()
+            if rows:
+                # The write lock first, then the check (store.py, "Late writers"): a message a
+                # forget withdrew or deleted since the read above is never indexed. Indexed
+                # and purged, its words would stay in a full-text segment (a 'delete' leaves
+                # them there until a merge, and the forget's merge has run).
+                begin_write(connection)
+                late = not_live(connection, [str(r["evidence_id"]) for r in rows])
+                rows = [r for r in rows if str(r["evidence_id"]) not in late]
             for row in rows:
                 evidence_id = str(row["evidence_id"])
                 content = str(row["content"])
@@ -417,11 +425,6 @@ class GovernedRecall:
                     "ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1) != 'active'"
                 )
             ]
-            if rows:
-                # The rows were read before this transaction took the write lock: one a forget
-                # withdrew or deleted meanwhile leaves nothing behind (store.py, "Late writers").
-                late = not_live(connection, [str(r["evidence_id"]) for r in rows])
-                revoked += sorted(late - set(revoked))
             for evidence_id in revoked:
                 for rowid, text in connection.execute(
                     "SELECT rowid,anchored_text FROM recall_spans WHERE evidence_id=?",

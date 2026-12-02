@@ -298,9 +298,11 @@ neocore undo RUN          # delete the facts that pass added and restore the fil
 Undo never touches what you said (the turns themselves); `neocore forget` deletes those for good.
 The undo runs are kept: forget takes out of them only what would bring the forgotten text back
 (facts an undo would put back, a forgotten message to restore, briefings and learnt-rule quotes
-resting on it), and every other undo still works. Passes are undone newest first when they
-changed the same files. The copies cost no disk space until a file changes (hard links), and the
-last 30 passes are kept.
+resting on it), and every other undo still works. An undo waits for a forget that is running
+(and a forget for an undo), and puts back no briefing, verdict or date resting on a message or
+fact withdrawn or deleted since. Passes are undone newest first when they changed the same
+files. The copies cost no disk space until a file changes (hard links), and the last 30 passes
+are kept.
 
 ## Hygiene and corrections
 
