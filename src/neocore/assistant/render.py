@@ -181,10 +181,11 @@ def project_name(cwd: str) -> str:
     return name or "no project"
 
 
-# Evidence whose latest access decision is not "active" (revoked or forgotten).
+# Evidence whose latest access decision is not "active" (revoked or forgotten). The order
+# written (rowid) breaks a tie on the clock.
 WITHDRAWN = ("SELECT d.evidence_id FROM evidence_access d WHERE d.state<>'active' "
-             "AND d.created_at=(SELECT max(x.created_at) FROM evidence_access x "
-             "WHERE x.evidence_id=d.evidence_id)")
+             "AND d.rowid=(SELECT x.rowid FROM evidence_access x "
+             "WHERE x.evidence_id=d.evidence_id ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)")
 
 
 def unreadable_source(marks: str, fact: str) -> str:

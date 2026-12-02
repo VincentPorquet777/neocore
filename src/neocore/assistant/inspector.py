@@ -176,7 +176,7 @@ def _states(memory: Any, ids: Iterable[str]) -> dict[str, str]:
         return {}
     latest: dict[str, str] = {}
     for r in _rows(memory, "SELECT evidence_id,state FROM evidence_access WHERE evidence_id IN "
-                           "(SELECT value FROM json_each(?)) ORDER BY created_at,disposition_id",
+                           "(SELECT value FROM json_each(?)) ORDER BY created_at,rowid",
                    (_json_list(ids),)):
         latest[str(r["evidence_id"])] = str(r["state"])
     present = {str(r["evidence_id"]) for r in _rows(
