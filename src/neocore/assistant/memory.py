@@ -518,20 +518,23 @@ class ReadGuard:
 
 
 def transcript_sources() -> list[tuple[str, Path, Callable[[Path, int], Iterator[tuple[Turn | None, int]]]]]:
-    """Where each host keeps its transcripts, and how to read them."""
+    """Where each host keeps its transcripts, and how to read them. The turn files NeoCore's own
+    hooks write (Gemini CLI, Cursor, Copilot CLI, opencode ...) come first: they are small, and
+    read after a large Claude Code or Codex history they would wait many syncs behind the
+    per-sync read budget."""
     from neocore.assistant import spool
 
+    sources = []
+    turns = HOME / spool.FOLDER
+    if turns.is_dir():
+        sources += [(f.name, f, spool.reader(f.name)) for f in sorted(turns.iterdir()) if f.is_dir()]
     codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    sources = [
+    return [
+        *sources,
         ("claude-code", Path.home() / ".claude" / "projects", claude_turns),
         ("codex", codex / "sessions", codex_turns),
         ("codex", codex / "archived_sessions", codex_turns),
     ]
-    # Gemini CLI, Cursor, Copilot CLI, opencode ...: turns their NeoCore hooks wrote.
-    turns = HOME / spool.FOLDER
-    if turns.is_dir():
-        sources += [(f.name, f, spool.reader(f.name)) for f in sorted(turns.iterdir()) if f.is_dir()]
-    return sources
 
 
 _LOAD = object()  # DevMemory(embedder=...): load the one config.json names

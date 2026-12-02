@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.VincentPorquet777/neocore",
+  "title": "NeoCore",
+  "description": "One local memory shared by Claude Code, Codex, Cursor and Hermes. Zero model calls at recall.",
+  "version": "0.3.14",
+  "repository": {
+    "url": "https://github.com/VincentPorquet777/neocore",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "neocore-memory",
+      "version": "0.3.14",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}
