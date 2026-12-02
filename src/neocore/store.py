@@ -95,6 +95,16 @@ def _id(prefix: str, *parts: str) -> str:
     return prefix + hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:20]
 
 
+def evidence_id_for(thread_id: str, *, branch_id: str, turn_id: str, revision: str,
+                    role: str) -> str:
+    """The id ``Store.capture`` gives a message: the same message always gets the same id, so a
+    second capture of it (an import run twice) adds nothing."""
+    # Same id stem for both sides of a turn, user first: a reply stored with its prompt's
+    # time then reads after the prompt.
+    side = str(list(SPEAKERS).index(role))
+    return _id("ev_", thread_id, branch_id, turn_id, revision) + side
+
+
 def revision_thread_bucket(thread: str) -> int:
     """A coarse partition lets recall skip unrelated threads after an erasure."""
     return hashlib.sha256(thread.encode()).digest()[0]
@@ -210,10 +220,8 @@ class Store:
             return None
         branch = branch_id or f"{thread_id}:main"
         turn = turn_id or hashlib.sha256(content.encode()).hexdigest()[:16]
-        # Same id stem for both sides of a turn, user first: a reply stored with its prompt's
-        # time then reads after the prompt.
-        side = str(list(SPEAKERS).index(role))
-        evidence_id = _id("ev_", thread_id, branch, turn, revision) + side
+        evidence_id = evidence_id_for(thread_id, branch_id=branch, turn_id=turn,
+                                      revision=revision, role=role)
         meta = {**(metadata or {}), "experience_role": role, "conversation_branch_id": branch,
                 "turn_id": turn, "turn_revision_id": revision}
         with self.connection() as connection:

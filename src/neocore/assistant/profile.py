@@ -119,7 +119,7 @@ def _bound_inputs(
             continue
         newest = max(group, key=lambda row: (str(row["timestamp"]), str(row["evidence_id"])))
         project = dev_render.metadata_project(newest["metadata_json"])
-        host = str(newest["thread_id"] or "").split(":", 1)[0]
+        host = dev_render.host_of(str(newest["thread_id"] or ""))
         origin = dev_render.HOSTS.get(host, host)
         day = str(newest["occurred_at"])[:10]
         content = " ".join(str(newest["text"]).split())

@@ -118,7 +118,7 @@ def markdown(home: Path, out: Path, scope: str = "internal") -> dict[str, int]:
     index_rows: list[tuple[str, str, str]] = []
     for thread, rows in conversations.items():
         meta = json.loads(rows[0]["metadata_json"] or "{}")
-        host = thread.split(":", 1)[0] or "unknown"
+        host = render.host_of(thread) or "unknown"
         first_user = next((str(r["content"]) for r in rows if r["speaker"] == "User"), thread)
         name = (f"Conversations/{_safe(host, 20)}/{_day(str(rows[0]['timestamp']))} "
                 f"{_safe(first_user)} {hashlib.sha256(thread.encode()).hexdigest()[:6]}")

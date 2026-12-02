@@ -341,6 +341,63 @@ neocore restore ~/neocore-2026-11-19.zip [--force]
   daemon, and moves the files it replaces aside instead of deleting them.
 - A backup is your own file: `neocore forget` cannot reach into backups made before it.
 
+## Bring your past conversations: `neocore import`
+
+Your old chats can come into NeoCore. Then Claude Code, Codex, Hermes or any other assistant
+that shares the memory can quote them back, with the date they were said.
+
+```bash
+neocore import chatgpt ~/Downloads/chatgpt-export.zip --list   # what is in it
+neocore import chatgpt ~/Downloads/chatgpt-export.zip          # preview: nothing is written
+neocore import chatgpt ~/Downloads/chatgpt-export.zip --yes    # import it
+neocore import claude ~/Downloads/claude-export.zip --only "bike repair" --yes
+neocore import claude-mem --since 2025-01-01 --yes             # reads ~/.claude-mem
+```
+
+- **Sources.** A ChatGPT data export, a Claude.ai data export (the ZIP, the unpacked folder, or
+  its `conversations.json`), and the claude-mem plugin's store (`~/.claude-mem/claude-mem.db`,
+  or `CLAUDE_MEM_DATA_DIR`).
+- **Choose.** `--list` shows each conversation with its id, dates and message count.
+  `--only` takes an id or words from a title, and can be repeated. `--since` and `--until`
+  take dates.
+- **Preview first.** Without `--yes` nothing is written, not even a new memory file. You see the
+  counts, the date range and a few sample lines.
+- **Safe to run again.** Each message keeps its id from the export, so a second run adds
+  nothing. A newer export adds only what is new.
+- **What comes in.** The words you and the assistant said, with the original times. For
+  ChatGPT, only the branch the chat showed (an edited message leaves the old branch out). Images,
+  files, tool calls and their output, and hidden reasoning are skipped and counted. Secrets are
+  scrubbed as for live capture.
+- **claude-mem.** Opened read-only. Your prompts come in as yours. Its observations and session
+  summaries come in as notes from claude-mem, labelled `[claude-mem observation]` and
+  `[claude-mem session summary]`. A prompt NeoCore already captured from Claude Code, word
+  for word, is not stored twice. The reader follows claude-mem's `SessionStore` tables (`sdk_sessions`,
+  `user_prompts`, `observations`, `session_summaries`, old and new column names). It looks the
+  columns up and skips what it cannot find.
+- **Governed like the rest.** Each conversation is stored as `import:chatgpt:<id>` (or
+  `import:claude-ai:`, `import:claude-mem:`), in the `internal` scope (`--scope` to change).
+  Recall labels it, for example `ChatGPT (imported)`. Revoke or forget it like any
+  conversation; `neocore forget 'import:chatgpt:*'` removes a whole import, and forgotten
+  messages stay forgotten if you import again.
+- **No model, no network.** The import and recall make no model calls and no network calls.
+  Big exports are read one conversation at a time; attachments are never opened (a 205 MB test
+  export previewed in 10 s using under 40 MB of memory). If background facts are on, later syncs
+  form facts from these messages a few batches at a time with your model. `--no-facts` keeps an
+  import out of that.
+
+### Check it stays local: `neocore doctor --network`
+
+```bash
+neocore doctor --network
+```
+
+It makes a throwaway memory with your settings. Then it captures a turn, imports a small sample
+export and recalls a dated quote from it. Meanwhile every network call and every program start
+that Python makes in that process is blocked and counted. You should see `0 outbound connections`. If your
+relevance filter uses the hosted scorer, the check says so, because that scorer is online by
+design. This tests NeoCore's own code paths. It does not audit the whole machine or other
+programs.
+
 ## NeoSift: the local relevance filter
 
 Recall finds candidates by words and meaning, but many of them only share words with the

@@ -11,9 +11,11 @@
     neocore why add | observe | for | list | capture   (why code is the way it is, shown before changes)
     neocore update [status | auto on|off]   install the newest release now (checked daily)
     neocore uninstall
-    neocore doctor
+    neocore doctor [--network]      (--network: prove capture, import and recall stay local)
     neocore recall "QUERY" | status | stats | sync ...  (memory commands: ``neocore memory -h``)
-    neocore forget CONVERSATION
+    neocore import chatgpt|claude|claude-mem [PATH] [--list] [--only X] [--since D] [--until D]
+                   [--yes] [--no-facts]   past conversations into memory (a preview without --yes)
+    neocore forget CONVERSATION     (``'import:chatgpt:*'``: every conversation of one import)
     neocore prefs list [--all] | add TOPIC RULE | pin|unpin|reject ID | log   (learnt rules)
     neocore changes [--limit N]     what changed the memory, newest last
     neocore export DIR              the memory as Markdown notes (opens as an Obsidian vault)
@@ -49,6 +51,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -548,7 +551,16 @@ def _other_language_share(db: Path, sample: int = 200) -> float | None:
     return sum(not neosift.english(str(row[0])) for row in rows) / len(rows)
 
 
-def doctor(_: argparse.Namespace) -> None:
+def doctor(args: argparse.Namespace) -> None:
+    if getattr(args, "network", False):
+        from neocore.assistant import netcheck
+
+        result = netcheck.check(memory.HOME)
+        sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]  # Windows console
+        print("\n".join(netcheck.report(result)))
+        if result["outbound"] or result["programs"] or not result["recalled_quote"]:
+            sys.exit(1)
+        return
     config = memory._read_json(memory.HOME / "config.json")
     claude = _claude_settings().read_text(encoding="utf-8") if _claude_settings().exists() else ""
     codex = _codex_config().read_text(encoding="utf-8") if _codex_config().exists() else ""
@@ -715,7 +727,16 @@ def sift(args: argparse.Namespace) -> None:
 
 def forget(args: argparse.Namespace) -> None:
     store = memory.DevMemory().store
-    rows = store.rows("SELECT evidence_id FROM evidence WHERE thread_id=?", (args.conversation,))
+    if args.conversation.endswith("*"):
+        # Every conversation starting so, e.g. 'import:chatgpt:*'; a host at least.
+        prefix = args.conversation[:-1]
+        if ":" not in prefix:
+            sys.exit("a wildcard needs a host or source first, e.g. 'import:chatgpt:*'")
+        rows = store.rows("SELECT evidence_id FROM evidence WHERE substr(thread_id,1,?)=?",
+                          (len(prefix), prefix))
+    else:
+        rows = store.rows("SELECT evidence_id FROM evidence WHERE thread_id=?",
+                          (args.conversation,))
     for row in rows:
         store.forget(str(row["evidence_id"]), reason=args.reason or "forgotten by the user")
     memory.DevMemory().recall_engine.refresh()
@@ -875,6 +896,57 @@ def valid_command(argv: list[str]) -> None:
     print(json.dumps(span[args.fact], indent=1))
 
 
+def import_command(argv: list[str]) -> None:
+    """``neocore import SOURCE [PATH]``: past conversations into memory (``neocore.assistant
+    .importer``). A preview unless ``--yes``; no model or network calls."""
+    from neocore.assistant import importer
+
+    parser = argparse.ArgumentParser(
+        prog="neocore import",
+        description="Bring past conversations into memory. Without --yes it only shows what "
+                    "would be added. No model calls, no network calls.")
+    parser.add_argument("source", help="chatgpt | claude (Claude.ai export) | claude-mem")
+    parser.add_argument("path", nargs="?", help="the export (ZIP, folder or conversations.json); "
+                        "claude-mem: its folder or claude-mem.db (default ~/.claude-mem)")
+    parser.add_argument("--list", action="store_true", help="list conversations, import nothing")
+    parser.add_argument("--only", action="append", default=[], metavar="ID-OR-TITLE",
+                        help="only this conversation: its id, or words in its title (repeat it)")
+    parser.add_argument("--since", default="", metavar="YYYY-MM-DD")
+    parser.add_argument("--until", default="", metavar="YYYY-MM-DD", help="included")
+    parser.add_argument("--yes", action="store_true", help="import (default: preview only)")
+    parser.add_argument("--scope", default=memory.SCOPE, help="who may recall them")
+    parser.add_argument("--no-facts", action="store_true",
+                        help="never form facts from these (background syncs spend no model "
+                             "calls on them)")
+    args = parser.parse_args(argv)
+    source = importer.ALIASES.get(args.source.lower())
+    if source is None:
+        sys.exit(f"unknown source {args.source}: chatgpt, claude or claude-mem")
+    for name in ("since", "until"):
+        value = getattr(args, name)
+        if value and not (len(value) == 10 and value[4] == value[7] == "-"
+                          and value.replace("-", "").isdigit()):
+            sys.exit(f"--{name} takes a date like 2024-05-31")
+    path = Path(args.path).expanduser() if args.path else None
+    if path is not None and not path.exists():
+        sys.exit(f"{path} does not exist")
+    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]  # Windows console
+    try:
+        if args.list:
+            importer.listing(source, path)
+            return
+        from neocore.shared import client
+
+        if args.yes and client.load(memory.HOME) is not None:
+            print("Note: this machine is connected to a shared memory server; the import goes "
+                  f"into the local memory in {memory.HOME}.")
+        importer.run(source, path, memory.HOME, only=args.only, since=args.since,
+                     until=args.until, apply=args.yes, scope=args.scope,
+                     facts=not args.no_facts)
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
+        sys.exit(f"import failed: {error}")
+
+
 def _set_up_by_hand(command: str) -> bool:
     """Whether ``neocore setup`` already put this hook in the host's own settings: the Claude
     Code and Codex plugins then stay quiet, so a machine set up both ways recalls once."""
@@ -906,6 +978,9 @@ def main(argv: list[str] | None = None) -> None:
         from neocore.assistant import hosts
 
         hosts.main(argv[1:])
+        return
+    if argv[:1] == ["import"]:
+        import_command(argv[1:] or ["-h"])
         return
     if argv[:1] == ["changes"]:
         changes_command(argv[1:])
@@ -965,7 +1040,9 @@ def main(argv: list[str] | None = None) -> None:
                      help="other AI tools to set up: a comma list of " + ", ".join(tools.TOOLS)
                           + ", or none (default: every one found on this machine)")
     sub.add_parser("uninstall", help="remove the hooks (keeps your memory)")
-    sub.add_parser("doctor", help="check the installation")
+    sub.add_parser("doctor", help="check the installation").add_argument(
+        "--network", action="store_true",
+        help="prove capture, import and recall make no outbound connections (temp memory)")
     one = sub.add_parser("sift", help="NeoSift, the local relevance filter (graphics card)")
     one.add_argument("action", choices=("install", "remove", "status"))
     one.add_argument("--force", action="store_true", help="install even if it is too slow")
@@ -977,7 +1054,8 @@ def main(argv: list[str] | None = None) -> None:
     one.add_argument("--now", action="store_true",
                      help="embed the whole memory now instead of over the next syncs")
     one = sub.add_parser("forget", help="delete a conversation from memory for good")
-    one.add_argument("conversation", help="thread id, e.g. claude-code:<session id>")
+    one.add_argument("conversation", help="thread id, e.g. claude-code:<session id>, or "
+                                          "'import:chatgpt:*' for a whole import")
     one.add_argument("--reason", default="")
     args = parser.parse_args(argv)
     own[args.command](args)
