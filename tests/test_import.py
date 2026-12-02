@@ -775,3 +775,116 @@ def test_a_shown_turn_left_out_by_the_dates_is_never_set_aside(tmp_path: Path) -
     assert "900 euros" in _recall(home, "What rent did we agree?")
     assert importer.run("chatgpt", export, home, apply=True, out=_quiet()[1])["new"] == 1
     assert "1,050 euros" in _recall(home, "What rent did we agree?")
+
+
+# -- review fixes before 0.3.15, round 3 ---------------------------------------------------
+
+WITHDRAWN = "withdrawn earlier (stay withdrawn)"
+
+
+def _porto(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A chat imported three times: its first branch, after the rent prompt was edited, and
+    switched back to the first branch."""
+    t = MAY_1_2024
+    first = [("u1", None, "user", "We signed the lease on the flat in Porto today.", t),
+             ("a1", "u1", "assistant", "Congratulations on Porto!", t + 10),
+             ("u2a", "a1", "user", "The rent is 900 euros a month.", t + 20),
+             ("a2a", "u2a", "assistant", "Noted: 900 euros.", t + 30)]
+    both = first + [("u2b", "a1", "user", "The rent is 950 euros a month.", t + 86400),
+                    ("a2b", "u2b", "assistant", "Noted: 950 euros.", t + 86400 + 10)]
+    return (_export(tmp_path / "one.json", _chat("c-porto", first, "a2a")),
+            _export(tmp_path / "two.json", _chat("c-porto", both, "a2b")),
+            _export(tmp_path / "three.json", _chat("c-porto", both, "a2a")))
+
+
+def _with_model(home: Path) -> Path:
+    home.mkdir()
+    (home / "config.json").write_text(json.dumps({"llm": "claude"}), encoding="utf-8")
+    return home
+
+
+def _offered(home: Path) -> list[str]:
+    """What the next background sync would send to the model to form facts from."""
+    dev = memory.DevMemory(home, embedder=None)
+    asked: list[str] = []
+    try:
+        dev.recall_engine.refresh()
+        dev.recall_engine.form_facts(
+            lambda request: asked.extend(e["text"] for e in request["evidence"]) or [],
+            former="test", roles=("user", "assistant"))
+    finally:
+        dev.store.close()
+    return sorted(asked)
+
+
+@pytest.mark.parametrize("edit_facts", [True, False])
+def test_no_facts_stays_with_a_turn_that_is_set_aside_and_comes_back(
+        tmp_path: Path, edit_facts: bool) -> None:
+    home = _with_model(tmp_path / "mem")
+    one, edited, switched = _porto(tmp_path)
+    importer.run("chatgpt", one, home, apply=True, facts=False, out=_quiet()[1])
+    importer.run("chatgpt", edited, home, apply=True, facts=edit_facts, out=_quiet()[1])
+    for apply in (False, True):  # the chat switched back, previewed then imported, facts on
+        lines, out = _quiet()
+        done = importer.run("chatgpt", switched, home, apply=apply, out=out)
+        assert done["new"] == 0 and done[BACK] == 2 and done[ASIDE] == 2
+        assert not any(line.startswith("Facts:") for line in lines)
+    assert "900 euros" in _recall(home, "How much is the rent?")
+    assert _offered(home) == []  # no model call for anything imported with --no-facts
+    # Withdrawn by hand, a --no-facts message keeps its mark for when it is restored.
+    kept = _rows(home, "SELECT evidence_id FROM evidence WHERE content LIKE 'We signed%'")
+    dev = memory.DevMemory(home, embedder=None)
+    dev.store.revoke(kept[0]["evidence_id"], reason="test")
+    dev.recall_engine.refresh()
+    dev.store.close()
+    assert _rows(home, "SELECT status FROM recall_fact_formed WHERE evidence_id=?",
+                 (kept[0]["evidence_id"],))[0]["status"] == "skipped"
+
+
+def test_facts_of_a_turn_that_comes_back_are_formed_again_and_the_import_says_so(
+        tmp_path: Path) -> None:
+    home = _with_model(tmp_path / "mem")
+    one, edited, switched = _porto(tmp_path)
+    importer.run("chatgpt", one, home, apply=True, out=_quiet()[1])
+    assert len(_offered(home)) == 4  # a background sync formed its facts
+    importer.run("chatgpt", edited, home, apply=True, out=_quiet()[1])
+    assert _offered(home) == ["Noted: 950 euros.", "The rent is 950 euros a month."]
+    lines, out = _quiet()
+    done = importer.run("chatgpt", switched, home, apply=True, out=out)
+    assert done["new"] == 0 and done[BACK] == 2
+    facts = [line for line in lines if line.startswith("Facts:")]
+    assert len(facts) == 1 and "messages back in recall with claude" in facts[0]
+    # Its facts went when it was set aside: the next sync forms them again, as it said.
+    assert _offered(home) == ["Noted: 900 euros.", "The rent is 900 euros a month."]
+
+
+def test_a_withdrawn_reply_stays_withdrawn_when_the_chat_shows_it_again(tmp_path: Path) -> None:
+    t, home = MAY_1_2024, tmp_path / "mem"
+    question = "What rent did we agree for the Porto flat?"
+    asked = [("u", None, "user", question, t),
+             ("a1", "u", "assistant", "You agreed 900 euros a month.", t + 10)]
+    importer.run("chatgpt", _export(tmp_path / "one.json", _chat("c-rent", asked, "a1")), home,
+                 apply=True, out=_quiet()[1])
+    both = asked + [("a2", "u", "assistant", "You agreed 1,050 euros a month.", t + 60)]
+    regenerated = _export(tmp_path / "two.json", _chat("c-rent", both, "a2"))
+    assert importer.run("chatgpt", regenerated, home, apply=True, out=_quiet()[1])["new"] == 1
+    # The user withdraws the first reply; then the chat is switched back to it.
+    first = _rows(home, "SELECT evidence_id FROM evidence WHERE content LIKE '%900%'")
+    dev = memory.DevMemory(home, embedder=None)
+    dev.store.revoke(first[0]["evidence_id"], reason="test", by="user")
+    dev.store.close()
+    switched = _export(tmp_path / "three.json", _chat("c-rent", both, "a1"))
+    for apply in (False, True):
+        done = importer.run("chatgpt", switched, home, apply=apply, out=_quiet()[1])
+        assert done["new"] == 0 and done[WITHDRAWN] == 1 and done[ASIDE] == 1
+        assert done["already in memory"] == 1  # the question
+    assert _rows(home, "SELECT count(*) n FROM evidence")[0]["n"] == 3  # no copy of it
+    answer = _recall(home, question)
+    assert "900 euros" not in answer and "1,050 euros" not in answer
+    again = importer.run("chatgpt", switched, home, apply=True, out=_quiet()[1])
+    assert again["new"] == 0 and ASIDE not in again and BACK not in again
+    # The regenerated reply shown again comes back; the withdrawn one stays out.
+    back = importer.run("chatgpt", regenerated, home, apply=True, out=_quiet()[1])
+    assert back["new"] == 0 and back[BACK] == 1
+    answer = _recall(home, question)
+    assert "1,050 euros" in answer and "900 euros" not in answer

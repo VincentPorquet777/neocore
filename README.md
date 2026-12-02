@@ -425,7 +425,8 @@ neocore import claude-mem --since 2025-01-01 --yes             # reads ~/.claude
   old one in recall. When you edited a prompt since, the turns of the old branch are set aside
   (kept, but out of recall); they come back if a later export shows that branch again. Dates
   given with `--since` or `--until` never set aside a turn the chat still shows. A message you
-  forgot never comes back, whatever export, branch or dates you import.
+  forgot never comes back, and one you withdrew stays withdrawn, whatever export, branch or
+  dates you import.
 - **What comes in.** The words you and the assistant said, with the original times. For
   ChatGPT, only the branch the chat showed (an edited message leaves the old branch out), and
   voice-mode transcripts as text. Images, files, tool calls and their output, and hidden
@@ -452,7 +453,8 @@ neocore import claude-mem --since 2025-01-01 --yes             # reads ~/.claude
   Big exports are read one conversation at a time; attachments are never opened (a 205 MB test
   export previewed in 10 s using under 40 MB of memory). If background facts are on, later syncs
   form facts from these messages a few batches at a time with your model. `--no-facts` keeps an
-  import out of that.
+  import out of that, for good. A turn that is set aside loses its facts; if it comes back, they
+  are formed again (the import says so), unless it came in with `--no-facts`.
 
 ### Check it stays local: `neocore doctor --network`
 

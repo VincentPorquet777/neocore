@@ -18,11 +18,11 @@ but nothing is stored for the prompt itself. Each conversation is stored as
 ``import:<source>:<conversation id>``, so it is recalled, scoped, revoked and forgotten like any
 other conversation (``neocore forget 'import:chatgpt:*'`` removes a whole source). Message ids
 come from the source and a turn is always imported whole (``--since``/``--until`` included), so
-importing the same export twice adds nothing, and a message you forgot stays forgotten whatever
-is imported later. A reply regenerated since the last import becomes the newer revision of its
-turn: recall serves it in place of the old one. A turn the chat no longer shows (its prompt was
-edited, so it is on another branch now) is set aside: recall stops serving it, and an export
-that shows it again brings it back.
+importing the same export twice adds nothing, and a message you forgot stays forgotten (one you
+withdrew stays withdrawn) whatever is imported later. A reply regenerated since the last import
+becomes the newer revision of its turn: recall serves it in place of the old one. A turn the
+chat no longer shows (its prompt was edited, so it is on another branch now) is set aside:
+recall stops serving it, and an export that shows it again brings it back.
 
 Import makes no model calls and no network calls. Large exports are read one conversation at a
 time and attachments are never opened. Nothing is written without ``--yes``. A device connected
@@ -707,14 +707,17 @@ class _Existing:
 
     def place(self, stored: list[Record]) -> list[str]:
         """Each record's state: "new", "present" (already in memory), "aside" (in memory, set
-        aside by an earlier import while the chat showed another branch: it comes back) or
-        "forgotten". The turn's latest stored revision decides. Made from other export messages
-        (the reply was regenerated, so the chat now shows another), the record becomes the next
-        revision and recall serves it in place of the old one. A forgotten latest revision stays
-        forgotten, and so does anything said in its place. Words forgotten in any earlier
-        revision of the turn stay forgotten too, whichever branch shows them again."""
+        aside by an earlier import while the chat showed another branch: it comes back),
+        "withdrawn" (someone withdrew it: it stays withdrawn) or "forgotten". The turn's latest
+        stored revision decides. Made from other export messages (the reply was regenerated, so
+        the chat now shows another), the record becomes the next revision and recall serves it
+        in place of the old one. A forgotten latest revision stays forgotten, and so does
+        anything said in its place. Words forgotten in any earlier revision of the turn stay
+        forgotten too, and the messages of a withdrawn earlier revision stay withdrawn,
+        whichever branch shows them again."""
         latest: dict[int, tuple[str, list[str] | None, int]] = {}
         gone: dict[int, set[str]] = {}  # each record's forgotten revisions, by their words
+        withdrawn: dict[int, list[list[str]]] = {}  # its withdrawn ones, by their messages
         waiting, revision = list(range(len(stored))), 1
         while waiting:  # revision 1, then 2, ... until each record's turn has no more
             ids = {i: stored[i].id_at(revision) for i in waiting}
@@ -725,9 +728,11 @@ class _Existing:
                 if ident in forgotten:
                     latest[i] = ("forgotten", None, revision)
                     gone.setdefault(i, set()).add(forgotten[ident])
-                else:
-                    held = "aside" if decided.get(ident) == ("revoked", IMPORT) else "present"
-                    latest[i] = (held, present[ident], revision)
+                    continue
+                held, sources = _held(decided.get(ident)), present[ident]
+                if held == "withdrawn" and sources is not None:
+                    withdrawn.setdefault(i, []).append(sources)
+                latest[i] = (held, sources, revision)
             revision += 1
         states = []
         for i, record in enumerate(stored):
@@ -736,6 +741,8 @@ class _Existing:
                 state = "new"  # regenerated since: the next revision, served in its place
             if state == "new" and _sha(record.text) in gone.get(i, ()):
                 state = "forgotten"  # an older revision, forgotten: it never comes back
+            if state == "new" and record.source_ids in withdrawn.get(i, ()):
+                state = "withdrawn"  # an older revision, withdrawn: no import brings it back
             record.revision = at + 1 if state == "new" else at
             states.append(state)
         return states
@@ -771,7 +778,9 @@ class _Existing:
         if self.db is None or not conversation.elsewhere:
             return []
         thread = conversation.thread_id
-        replaced = {(r.turn, r.role) for r, s in zip(stored, states) if s != "forgotten"}
+        # A side the chat shows, but forgotten or withdrawn, is replaced by nothing.
+        replaced = {(r.turn, r.role) for r, s in zip(stored, states)
+                    if s not in ("forgotten", "withdrawn")}
         newer: dict[str, str] = {}  # candidate id -> the id its next revision would have
         for (turn, role), (revision, ident, sources) in self.sides(thread).items():
             if (turn, role) in replaced or turn in left_out or not sources:
@@ -794,9 +803,34 @@ class _Existing:
         except sqlite3.Error:
             return set()
 
+    def unformed(self, ids: list[str]) -> list[str]:
+        """Of ``ids``, those background syncs would form facts from: none formed from them yet,
+        and not kept out of fact formation (``--no-facts``)."""
+        if self.db is None:
+            return list(ids)
+        settled: set[str] = set()
+        try:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                settled |= {str(r[0]) for r in self.db.execute(
+                    "SELECT evidence_id FROM recall_fact_formed WHERE status IN "
+                    f"('formed','skipped') AND evidence_id IN ({','.join('?' * len(batch))})",
+                    batch)}
+        except sqlite3.Error:
+            pass  # no facts formed yet
+        return [i for i in ids if i not in settled]
+
     def close(self) -> None:
         if self.db is not None:
             self.db.close()
+
+
+def _held(decision: tuple[str, str] | None) -> str:
+    """A stored message's state from its latest access decision: set aside by an import
+    ("aside"), withdrawn by anyone else ("withdrawn"), or recalled ("present")."""
+    if decision is None or decision[0] != "revoked":
+        return "present"
+    return "aside" if decision[1] == IMPORT else "withdrawn"
 
 
 def _meta(meta: Any) -> dict[str, Any]:
@@ -882,12 +916,14 @@ def _follow_branch(existing: _Existing, dev: Any, conversation: Conversation,
                    moved: dict[str, list[str]]) -> None:
     """Recall follows the branch the chat shows now, as it does for a regenerated reply: what
     the chat no longer shows is set aside (kept, but no longer recalled; facts formed from it
-    go), and what an export shows again comes back. Only an import's own decisions are undone:
-    a message someone withdrew stays withdrawn. ``moved`` collects the ids."""
+    go), and what an export shows again comes back (background syncs form its facts again,
+    unless it came in with ``--no-facts``). Only an import's own decisions are undone: a
+    message someone withdrew stays withdrawn. ``moved`` collects the ids."""
     aside = existing.no_longer_shown(conversation, stored, states, left_out)
     back = [r.evidence_id for r, state in zip(stored, states) if state == "aside"]
     moved["aside"] += aside
     moved["back"] += back
+    moved["unformed"] += existing.unformed(back)
     if dev is None:
         return
     for evidence_id in aside:
@@ -930,7 +966,7 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
     first, last = "", ""
     samples: list[str] = []
     added_ids: list[str] = []
-    moved: dict[str, list[str]] = {"aside": [], "back": []}
+    moved: dict[str, list[str]] = {"aside": [], "back": [], "unformed": []}
     try:
         for conversation in conversations(source, path):
             totals["conversations seen"] += 1
@@ -948,6 +984,9 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
                 totals["messages"] += 1
                 if state == "forgotten":
                     totals["forgotten earlier (stay forgotten)"] += 1
+                    continue
+                if state == "withdrawn":
+                    totals["withdrawn earlier (stay withdrawn)"] += 1
                     continue
                 if state in ("present", "aside"):
                     totals["already in memory"] += 1
@@ -997,7 +1036,8 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
     out(f"{'Added' if apply else 'Would add'}: {totals['new']:,} messages."
         + "".join(f" {what.capitalize()}: {totals[what]:,}." for what in (
             "already in memory", "already captured from Claude Code",
-            "forgotten earlier (stay forgotten)", _BACK, _ASIDE) if totals[what]))
+            "forgotten earlier (stay forgotten)", "withdrawn earlier (stay withdrawn)", _BACK,
+            _ASIDE) if totals[what]))
     out(f"Skipped (not text): {_counts(skipped)}.")
     if samples:
         out("Sample:")
@@ -1005,11 +1045,16 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
             out(line)
     out(f"Stored as import:{source}:<conversation id>, scope {scope}. "
         f"`neocore forget 'import:{source}:*'` removes them all again.")
-    model = _fact_model(home) if facts and totals["new"] else ""
+    # What background syncs will form facts from: the new messages, and those back in recall
+    # that did not come in with --no-facts (facts formed before went when they were set aside).
+    forming = [what for what, count in (("new messages", totals["new"]),
+                                        ("messages back in recall", len(moved["unformed"])))
+               if count]
+    model = _fact_model(home) if facts and forming else ""
     if model:
-        out(f"Facts: later background syncs form facts from new messages with {model}, a few "
-            "batches per sync (model calls, none during the import). --no-facts keeps these "
-            "out of that.")
+        out(f"Facts: later background syncs form facts from {' and '.join(forming)} with "
+            f"{model}, a few batches per sync (model calls, none during the import). "
+            "--no-facts keeps these out of that.")
     if not apply:
         out("Nothing was written (a preview). Add --yes to import.")
         return {**totals, "skipped": dict(+skipped)}
