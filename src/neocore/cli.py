@@ -774,12 +774,21 @@ def forget(args: argparse.Namespace) -> None:
         done = inspector.forget_for_good(
             dev, ids, why=args.reason or "forgotten by the user", what="forget", by="cli",
             conversations=conversations, log={"conversation": args.conversation})
+    except (TimeoutError, PermissionError):
+        sys.exit(FORGET_BUSY)
     finally:
         dev.store.close()
     print(f"forgot {len(ids)} messages of {args.conversation}"
           + (f" and {len(done['facts'])} facts built on them" if done["facts"] else ""))
     _same_claim_lines(done["same_claim"], undo=done["undo"])
     _file_clean_line(done)
+
+
+# A forget that could not take the local copies (another NeoCore process held them too long, or
+# Windows kept a file open) stops with its messages withdrawn and its job written down: the
+# next forget, correction or background sync finishes it.
+FORGET_BUSY = ("another NeoCore process is busy with the local copies, so the forget stopped part "
+               "way: run the same command again in a moment to finish it")
 
 
 def _file_clean_line(done: dict[str, Any]) -> None:
@@ -1087,6 +1096,10 @@ def inspect_command(argv: list[str], *, viewer: bool = False) -> None:
                  "(`neocore inspect --list` shows recent answers)")
     except ValueError as error:
         sys.exit(str(error))
+    except (TimeoutError, PermissionError):
+        if not (ident and args.apply):
+            raise
+        sys.exit(FORGET_BUSY)  # the change finishes a stopped forget first, or is one
     finally:
         dev.store.close()
     if args.json:

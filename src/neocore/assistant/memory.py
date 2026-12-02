@@ -220,6 +220,17 @@ class Turn:
     actions: tuple[str, ...] = ()
 
 
+def _turn_ids(turn: Turn) -> list[str]:
+    """The ids ``DevMemory.capture`` gives ``turn``'s messages (the user's, then the reply),
+    whether it stored them yet or not."""
+    from neocore.store import evidence_id_for
+
+    conversation = f"{turn.host}:{turn.session_id}"
+    return [evidence_id_for(conversation, branch_id=f"{conversation}:{BRANCH}",
+                            turn_id=turn.turn_id, revision="1", role=role)
+            for role in ("user", "assistant")]
+
+
 # What a turn did that only its tool output records: the final reply named the commit in 37% of
 # 142 committing turns, and where a deploy went live in 60% of 139 deploying turns.
 _COMMIT_OUT = re.compile(r"\[([\w./-]+)(?: \(root-commit\))? ([0-9a-f]{7,40})\] ([^\n\\]+)")
@@ -1002,7 +1013,8 @@ class DevMemory:
             # Opt-in only: the prompt, what recall offered and the scores, to train NeoSift.
             self._share(query, context, items, record.get("scores"), allowed, excluded,
                         conversation=f"{host}:{exclude_session}" if exclude_session else "",
-                        context_ids=context_ids)
+                        context_ids=context_ids,
+                        turn_before=_turn_ids(last) if last is not None else [])
         sources = self.gate.hop_sources(items, record) if keep is not None else []
         pool_items = list(items)
         hop_allowance = float(self.config.get("hop_allowance_seconds", 0.75 + HOP["timeout"]))
@@ -1098,12 +1110,14 @@ class DevMemory:
 
     def _share(self, query: str, context: list[dict[str, str]], items: list[dict[str, Any]],
                scores: list[float] | None, allowed: set[str], excluded: list[str], *,
-               conversation: str, context_ids: set[str]) -> None:
+               conversation: str, context_ids: set[str], turn_before: list[str]) -> None:
         """Queue this recall for NeoSift. Its items were read before scoring, which can take
         seconds: a forget meanwhile withdrew them and scrubbed the queue. So they are read again
         while the copies lock is held, which the forget's scrub holds too: the row lands before
         the scrub, which takes it out, or quotes only what recall can still read. A row whose
-        chat lost its earlier turns meanwhile is not queued."""
+        chat lost its earlier turns meanwhile is not queued, nor one whose turn before (read from
+        the host's transcript: ``turn_before``, its ids) was withdrawn or forgotten, then or
+        since; the row quotes that turn's ids, so a send drops it if it is withdrawn later."""
         from neocore.assistant import copies
         from neocore.assistant import share as dev_share
 
@@ -1114,14 +1128,27 @@ class DevMemory:
                 if context_ids and self.recall_engine.authorized_support(
                         sorted(context_ids), (), allowed)[0] != context_ids:
                     return
+                stored = self._stored_turn(turn_before)
+                if stored is None:
+                    return
                 kept = [k for k, item in enumerate(items) if item["id"] in still]
                 dev_share.add(self.home, prompt=query, context=context,
                               items=[items[k] for k in kept],
                               scores=[scores[k] for k in kept] if scores else None,
                               model=self.gate.scorer if scores else "none",
-                              conversation=conversation, context_ids=sorted(context_ids))
+                              conversation=conversation,
+                              context_ids=sorted(context_ids | stored))
         except (OSError, ValueError):
             pass
+
+    def _stored_turn(self, ids: list[str]) -> set[str] | None:
+        """Of a turn's message ids (``_turn_ids``), those memory holds now; None when one was
+        withdrawn or forgotten (a forgotten message is deleted, its decision stays)."""
+        if any(self.store.state(i) != "active" for i in ids):
+            return None
+        return {str(r["evidence_id"]) for r in self.store.rows(
+            "SELECT evidence_id FROM evidence WHERE evidence_id IN (SELECT value FROM "
+            "json_each(?))", (json.dumps(ids),))} if ids else set()
 
     # -- what each chat already holds -----------------------------------------------------
 
@@ -1245,10 +1272,23 @@ class DevMemory:
         steps and before each model call (``sync`` renews its lock with it). A pass that changes
         what the memory knows is listed in ``changes.jsonl`` and can be undone (``changes``)."""
         from neocore.assistant import changes
+        from neocore.assistant import inspector as dev_inspector
 
         self.follow_embedder()
+        # A forget that stopped part way (stopped, or its scrub waited too long for the copies)
+        # left its messages withdrawn and maybe quoted in local copies: it finishes before this
+        # pass sends any copy out (outcome checks to the scorer, NeoSift rows), and outside the
+        # pass's own undo run. Should it fail again, judge and send still skip what it withdrew.
+        try:
+            finished = dev_inspector.finish_forget(self)
+        except OSError as error:
+            finished = {"error": type(error).__name__}
         with changes.run(self, "background pass", by="sync"):
-            return self._maintain(keep, profile_scopes=profile_scopes)
+            receipt = self._maintain(keep, profile_scopes=profile_scopes)
+        if finished:
+            receipt["forget_finished"] = ({"error": finished["error"]} if "error" in finished
+                                          else {"messages": len(finished["messages"])})
+        return receipt
 
     def _maintain(self, keep: Callable[[], None] | None = None, *,
                   profile_scopes: list[frozenset[str]] | None = None) -> dict[str, Any]:

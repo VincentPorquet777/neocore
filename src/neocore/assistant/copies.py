@@ -23,6 +23,7 @@ from typing import IO
 FILE = "copies.lock"
 WAIT = 30.0  # a scrub, a send or a judge waits this long; writers hold it for a read and a write
 RECALL_WAIT = 1.0  # a recall's own copies: never hold its answer up for long
+REPLACE_WAIT = 2.0  # a reader holds a copy open for milliseconds
 
 _GUARD = threading.Lock()
 _THREADS: dict[str, threading.Lock] = {}  # the file lock is per process: threads queue here
@@ -45,6 +46,21 @@ def held(home: Path, wait: float = WAIT) -> Iterator[None]:
             _release(handle)
     finally:
         mine.release()
+
+
+def replace(temporary: Path, path: Path, wait: float = REPLACE_WAIT) -> None:
+    """``temporary.replace(path)``. Windows refuses it while another process has ``path`` open
+    (one reading a copy without this lock, or appending to a log), so it is tried again until
+    ``wait`` seconds have passed: a scrub never stops part way for a reader."""
+    end = time.monotonic() + wait
+    while True:
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.01)
 
 
 def _take(path: Path, end: float) -> IO[bytes]:

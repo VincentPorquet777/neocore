@@ -864,10 +864,12 @@ def _rewrite_lines(path: Path, keep: Any) -> int:
                 line = json.dumps(new)
         out.append(line)
     if changed:
+        from neocore.assistant import copies
+
         temporary = path.with_suffix(path.suffix + ".tmp")
         temporary.write_bytes("".join(line + "\n" for line in out).encode(
             "utf-8", "surrogateescape"))
-        temporary.replace(path)
+        copies.replace(temporary, path)  # a reader may have it open for a moment (Windows)
     return changed
 
 

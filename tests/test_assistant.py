@@ -1043,9 +1043,11 @@ def test_replies_teach_which_memories_help(tmp_path: Path) -> None:
     items = [{"kind": "fact", "id": "noise", "text": "Orbit ledger animation", "score": 0.9},
              {"kind": "fact", "id": "acme", "text": "Acme CRM Xero sync runs at 2am", "score": 0.8}]
     evidence = [
-        {"thread_id": "claude-code:s", "speaker": "User", "timestamp": "2026-09-28T10:00:00.100Z",
+        {"evidence_id": "ev_u", "thread_id": "claude-code:s", "speaker": "User",
+         "timestamp": "2026-09-28T10:00:00.100Z",
          "content": "when does it run?", "metadata_json": json.dumps({"turn_id": "t1"})},
-        {"thread_id": "claude-code:s", "speaker": "Assistant", "timestamp": "2026-09-28T10:00:00.100Z",
+        {"evidence_id": "ev_a", "thread_id": "claude-code:s", "speaker": "Assistant",
+         "timestamp": "2026-09-28T10:00:00.100Z",
          "content": "It runs at 2am.", "metadata_json": json.dumps({"turn_id": "t1"})},
     ]
 
@@ -1059,11 +1061,14 @@ def test_replies_teach_which_memories_help(tmp_path: Path) -> None:
         asked.append(reply)
         return [0.0 if "Orbit" in text else 0.95 for text in texts]
 
+    def readable(ids: set[str]) -> set[str]:
+        return ids  # no memory file here: everything is readable
+
     now = datetime(2026, 9, 28, 10, 5, tzinfo=timezone.utc)
     for _ in range(4):
         dev_outcomes.remember(tmp_path, host="claude-code", session="s", prompt="when?",
                               items=items, at="2026-09-28T10:00:01Z")
-        assert dev_outcomes.judge(tmp_path, rows, ask, now=now)["judged"] == 1
+        assert dev_outcomes.judge(tmp_path, rows, ask, now=now, readable=readable)["judged"] == 1
     assert asked == ["It runs at 2am."] * 4
     history = dev_outcomes.usage(tmp_path)
     assert history["noise"] == [4, 0.0] and history["acme"] == [4, 3.8]

@@ -104,24 +104,25 @@ def remember(home: Path, *, host: str, session: str, prompt: str, items: list[di
         "via": [str(i.get("via") or "") for i in items]})
 
 
-def _reply(rows: Any, thread: str, at: datetime) -> str | None:
-    """The stored reply to the prompt recalled at ``at``: that turn is stamped with the prompt's
-    own time, a second or so before its recall."""
-    best: tuple[float, str] | None = None
-    for row in rows("SELECT timestamp, metadata_json FROM evidence WHERE thread_id=? AND "
-                    "speaker='User'", (thread,)):
+def _reply(rows: Any, thread: str, at: datetime) -> tuple[str, list[str]] | None:
+    """The stored reply to the prompt recalled at ``at``, with the ids of that turn's prompt and
+    reply: that turn is stamped with the prompt's own time, a second or so before its recall."""
+    best: tuple[float, str, str] | None = None
+    for row in rows("SELECT evidence_id, timestamp, metadata_json FROM evidence WHERE "
+                    "thread_id=? AND speaker='User'", (thread,)):
         when = _at(str(row["timestamp"]))
         if when is None:
             continue
         gap = (at - when).total_seconds()
         if -5 <= gap <= 120 and (best is None or abs(gap) < best[0]):
-            best = (abs(gap), json.loads(row["metadata_json"]).get("turn_id"))
+            best = (abs(gap), json.loads(row["metadata_json"]).get("turn_id"),
+                    str(row["evidence_id"]))
     if best is None:
         return None
-    for row in rows("SELECT content, metadata_json FROM evidence WHERE thread_id=? AND "
-                    "speaker!='User'", (thread,)):
+    for row in rows("SELECT evidence_id, content, metadata_json FROM evidence WHERE "
+                    "thread_id=? AND speaker!='User'", (thread,)):
         if json.loads(row["metadata_json"]).get("turn_id") == best[1]:
-            return str(row["content"])
+            return str(row["content"]), [best[2], str(row["evidence_id"])]
     return None
 
 
@@ -130,28 +131,49 @@ def _key(record: dict[str, Any]) -> str:
 
 
 def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
-          max_turns: int = 20) -> dict[str, int]:
+          max_turns: int = 20, readable: Any = None) -> dict[str, int]:
     """Judge pending recalls whose reply is stored. ``ask(prompt, reply, texts) -> [P(needed)]``.
     Each ask takes seconds, and a forget meanwhile scrubs ``pending.jsonl``: a record it took
-    out is never asked about after that, and never written back."""
-    from neocore.assistant import copies
+    out is never asked about after that, and never written back. Nothing withdrawn or forgotten
+    is ever asked about: a forget that stopped after withdrawing (or whose scrub waited too long
+    for the copies) has not taken its records out yet, so a record whose memories, prompt or
+    reply recall can no longer read (``readable(ids) -> ids``; default ``share._readable``)
+    leaves the file unasked."""
+    from neocore.assistant import copies, share
 
     now = now or datetime.now().astimezone()
     path = home / "pending.jsonl"
     pending = _lines(path)
     if not pending:
         return {"judged": 0, "waiting": 0}
+    readable = readable or (lambda ids: share._readable(home, ids))
     history = usage(home)
-    done: list[dict[str, Any]] = []  # judged, or too old: they leave the file
-    judged = failed = 0
+    done: list[dict[str, Any]] = []  # judged, withdrawn or too old: they leave the file
+    judged = failed = withdrawn = 0
     for record in pending:
         at = _at(str(record.get("at") or ""))
         if at is None or now - at > timedelta(hours=PENDING_HOURS):
             done.append(record)
             continue
-        reply = _reply(rows, f"{record['host']}:{record['session']}", at) \
+        found = _reply(rows, f"{record['host']}:{record['session']}", at) \
             if judged + failed < max_turns else None
-        if reply is None or record not in _lines(path):  # gone: a forget took it out
+        if found is None:
+            continue
+        reply, turn = found
+        quoted = {str(i) for i in record.get("ids") or []} | set(turn)
+        try:
+            # Read holding the lock a forget's scrub holds: the file as the scrub left it (and
+            # on Windows a read meanwhile would make the scrub's replace fail).
+            with copies.held(home):
+                there = record in _lines(path)
+            live = readable(quoted) if there else set()
+        except OSError:
+            break  # another process holds the copies, or memory is busy: the next sync
+        if not there:
+            continue  # gone: a forget took it out
+        if not quoted <= live:
+            withdrawn += 1  # withdrawn or forgotten since it was noted: never sent
+            done.append(record)
             continue
         try:
             needed = [float(x) for x in ask(record["prompt"], reply, record["texts"])]
@@ -172,6 +194,9 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
             "scores": record["scores"], "needed": [round(x, 3) for x in needed],
             "learned_drop": record.get("learned_drop") or [False] * len(needed),
             "via": record.get("via") or [""] * len(needed)})
+    counts = {"judged": judged, "failed": failed, **({"withdrawn": withdrawn} if withdrawn else {})}
+    if not done:  # nothing leaves the file: it stays as it is
+        return {**counts, "waiting": len(pending)}
     temporary = home / "usage.tmp"
     temporary.write_text(json.dumps(history), encoding="utf-8")
     temporary.replace(home / "usage.json")
@@ -186,7 +211,7 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
         temporary = home / "pending.tmp"
         temporary.write_text("".join(json.dumps(r) + "\n" for r in keep), encoding="utf-8")
         temporary.replace(path)
-    return {"judged": judged, "failed": failed, "waiting": len(keep)}
+    return {**counts, "waiting": len(keep)}
 
 
 def jev_needed(key: str, timeout: float = 30.0) -> Any:
