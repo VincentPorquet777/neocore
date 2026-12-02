@@ -415,7 +415,8 @@ class Tools:
             from neocore.assistant import changes
 
             if start or end:
-                dev_validity.set_range(self.writer.home, fact, start=start, until=end, by=device)
+                dev_validity.set_range(self.writer.home, fact, start=start, until=end, by=device,
+                                       rows=self.writer.store.rows)
             changes.log(self.writer.home, {"what": "remember", "by": device, "fact": fact,
                                            "scope": write_scope,
                                            **({"from": start} if start else {}),

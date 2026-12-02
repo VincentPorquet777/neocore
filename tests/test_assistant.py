@@ -571,6 +571,7 @@ def test_codex_backend_runs_isolated_and_reads_the_schema_answer(
         Path(answer).write_text(json.dumps(facts))
 
     monkeypatch.setattr(llm.subprocess, "run", run)
+    monkeypatch.delenv(llm.NO_MODEL)  # this test only: `run` is stubbed above
     ask = llm.asker({"llm": "codex", "codex_path": "codex.exe"})
     assert ask is not None
     extract = dev_memory._fact_extractor(ask)
@@ -871,6 +872,8 @@ def test_reopen_lets_sleep_judge_again_history_that_has_newer_neighbours(tmp_pat
     ]
 
     def rows(sql: str, *args: Any) -> list[dict[str, Any]]:
+        if "AND NOT EXISTS" in sql:  # store.live_facts: every fact is still live
+            return facts
         return [] if "recall_fact_sources" in sql else facts
 
     verdicts = {"old": ["history", "", ""], "new": ["history", "", ""],
@@ -1005,6 +1008,7 @@ def test_a_daemon_that_keeps_missing_prompts_warns_but_one_still_starting_does_n
 ) -> None:
     from neocore.assistant.filter import count_miss
 
+    real_ask_daemon = dev_memory._ask_daemon
     monkeypatch.setattr(dev_memory, "HOME", tmp_path)
     monkeypatch.setattr(dev_memory, "_detached", lambda *a: None)
     event = json.dumps({"prompt": "when does the Acme CRM Xero sync run?", "session_id": "s"})
@@ -1025,9 +1029,9 @@ def test_a_daemon_that_keeps_missing_prompts_warns_but_one_still_starting_does_n
     assert prompt("TimeoutError") == ""  # at most hourly
     count_miss(tmp_path, missed=False)  # the daemon answered one
     assert json.loads((tmp_path / "health.json").read_text())["daemon_misses"] == 0
-    # warming up: the lock's holder is alive but the port is not published yet
-    monkeypatch.undo()
-    monkeypatch.setattr(dev_memory, "HOME", tmp_path)
+    # warming up: the lock's holder is alive but the port is not published yet. Not
+    # monkeypatch.undo(): that would undo the conftest guard too.
+    monkeypatch.setattr(dev_memory, "_ask_daemon", real_ask_daemon)
     (tmp_path / "serve.lock").write_text(str(os.getpid()))
     assert dev_memory._ask_daemon("q", "s", "claude-code")["error"] == "starting"
     (tmp_path / "serve.lock").unlink()
@@ -1347,9 +1351,9 @@ def test_sleep_offers_again_a_fact_its_answer_left_out(tmp_path: Path) -> None:
     ]
 
     def rows(sql: str, *args: Any) -> list[dict[str, Any]]:
-        if "recall_fact_sources" in sql:
+        if "recall_fact_sources" in sql and "AND NOT EXISTS" not in sql:
             return []
-        return facts
+        return facts  # store.live_facts too: every fact is still live
 
     answers = [{"facts": [{"id": "f1", "status": "current", "by": ""}]},  # f0 left out
                {"facts": [{"id": "f0", "status": "superseded", "by": "f1"}]}]

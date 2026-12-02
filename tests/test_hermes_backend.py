@@ -29,6 +29,8 @@ def test_order_is_hermes_then_codex_then_claude(
 ) -> None:
     monkeypatch.setattr(llm.shutil, "which", found(*installed))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))  # no bundled Codex app here
+    assert REAL_BACKEND({}) == "none"  # the session's NEOCORE_NO_MODEL: nothing found
+    monkeypatch.delenv(llm.NO_MODEL)  # this test only: `which` is stubbed, nothing runs
     assert REAL_BACKEND({}) == chosen
     assert REAL_BACKEND({"llm": "openai"}) == "openai"  # an explicit choice always wins
 
@@ -46,6 +48,7 @@ def test_hermes_call_is_isolated_and_reads_json(monkeypatch: pytest.MonkeyPatch)
             stderr="")
 
     monkeypatch.setattr(llm.subprocess, "run", run)
+    monkeypatch.delenv(llm.NO_MODEL)  # this test only: `run` is stubbed above
     ask = llm.asker({"llm": "hermes", "hermes_path": "hermes", "llm_model": "m"})
     assert ask is not None
     assert ask("Write facts.", {"type": "object"}) == {"facts": []}

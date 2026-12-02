@@ -14,6 +14,7 @@ day; a fact whose set end has passed shows as ended and leaves the current-facts
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
@@ -51,25 +52,34 @@ def load(home: Path) -> dict[str, dict[str, str]]:
 
 
 def set_range(home: Path, fact_id: str, *, start: str | None = None, until: str | None = None,
-              clear: bool = False, by: str = "user") -> dict[str, str]:
+              clear: bool = False, by: str = "user",
+              rows: Callable[..., Any] | None = None) -> dict[str, str]:
     """Set (or with ``clear`` remove) the dates ``fact_id`` holds between. Written whole, the
-    way every state file is, so the change log's copies stay intact."""
+    way every state file is, so the change log's copies stay intact, holding the copies lock a
+    forget's last pass holds. ``rows`` (``Store.rows``): dates are set only on a fact still held
+    with every source live then (``store.live_facts``); ValueError otherwise."""
+    from neocore.assistant import copies
+    from neocore.store import live_facts
+
     start, until = day(start, "from"), day(until, "until")
     if start and until and until < start:
         raise ValueError("until is before from")
-    facts = load(home)
-    if clear:
-        facts.pop(fact_id, None)
-        entry: dict[str, str] = {}
-    else:
-        entry = {**facts.get(fact_id, {})}
-        entry.update({k: v for k, v in (("from", start), ("until", until)) if v})
-        entry.update(by=by, at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-        facts[fact_id] = entry
     home.mkdir(parents=True, exist_ok=True)
-    temporary = home / (FILE + ".tmp")
-    temporary.write_text(json.dumps({"facts": facts}, indent=1), encoding="utf-8")
-    temporary.replace(home / FILE)
+    with copies.held(home):
+        if rows is not None and not clear and not live_facts(rows, [fact_id]):
+            raise ValueError(f"no fact {fact_id} in this memory any more")
+        facts = load(home)
+        if clear:
+            facts.pop(fact_id, None)
+            entry: dict[str, str] = {}
+        else:
+            entry = {**facts.get(fact_id, {})}
+            entry.update({k: v for k, v in (("from", start), ("until", until)) if v})
+            entry.update(by=by, at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            facts[fact_id] = entry
+        temporary = home / f"{FILE}.{os.getpid()}.tmp"
+        temporary.write_text(json.dumps({"facts": facts}, indent=1), encoding="utf-8")
+        copies.replace(temporary, home / FILE)  # a reader may have it open (Windows)
     return entry
 
 

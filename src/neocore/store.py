@@ -13,6 +13,56 @@ One SQLite file holds:
   message forks a conversation; the old branch stops counting). No entry means current.
 
 Recall (``neocore.recall``) adds its own index tables to the same file.
+
+Late writers
+------------
+A writer can read a message, spend seconds or minutes on it (a model call, a scorer, a
+background pass) and write what it made from it after a forget or a withdrawal. One rule closes
+that for every writer: nothing made from a message (its text, a piece of it, a fact or briefing
+built on it, its id) is committed unless, inside the same commit, every message and fact it
+rests on is still live: held, and its latest access decision active. ``forget`` withdraws its
+messages first (``revoke_many``), so from then on a writer's check fails, and its later passes
+remove whatever was committed before. In the memory file the check (``not_live``) runs inside
+the writer's own write transaction, after ``begin_write`` took the write lock. For the files
+beside it the writer holds the copies lock (``neocore.assistant.copies``), which a forget's
+scrub holds too, and checks with a fresh read: ``live_facts`` for facts (held, no source dead,
+``dead_source``), ``Store.not_live`` for messages. It re-reads the file there too, so what a
+scrub took out meanwhile stays out, and writes through ``copies.replace``. A writer that cannot
+take the lock in time (TimeoutError) writes nothing and says ``busy`` in its receipt.
+
+Every writer of message-derived text or ids, and where it commits:
+
+- ``Store.capture``: ``evidence``; ``evidence_no_recapture`` refuses a forgotten message.
+- ``recall.refresh``: ``recall_spans``, their full-text rows, ``recall_indexed``; one
+  transaction, which purges what it indexed from a message no longer live before it commits.
+- ``recall._embed_missing``: vectors, only for a span or fact still there (``EXISTS``).
+- ``recall.form_facts``, ``recall.add_fact`` (lessons, corrections, ``neocore_remember``),
+  ``recall.put_facts`` (undo): ``recall_facts`` and ``recall_fact_sources``; ``not_live`` in
+  the insert's transaction, so a fact with a source not live is never inserted.
+  ``recall._mark_formed``: ids, live ones only.
+- ``Store.move``: re-points facts to the row that stays (one transaction).
+- Files, each under the copies lock:
+  - pending outcome checks: ``outcomes.remember`` (from ``DevMemory._commit``, reading the
+    items again through ``authorized_items``) and ``outcomes.judge``'s final write
+    (``_write_judged`` keeps what a judged check taught only when every item it quotes is
+    still readable, then ``_write_pending`` re-reads the file less the checks done);
+  - the NeoSift queue: ``share.add`` from ``DevMemory._share`` (``_turn_live``: every turn id,
+    stored or not yet, still live); ``share.send`` re-reads each batch under the lock;
+  - briefings: ``profile._commit`` (its facts and sources read again: unchanged, or nothing
+    is written);
+  - lessons' list of facts seen: ``lessons._save`` (``live_facts``); ``lessons.backfill``
+    reads only facts with no ``dead_source``, and ``add_fact`` checks again;
+  - sleep verdicts: ``sleep._save`` (from ``sleep`` and its reopen pass, and
+    ``hygiene._verdicts``), ``live_facts`` on every fact a verdict names;
+  - dates a fact holds between: ``validity.set_range`` (``live_facts``; ValueError);
+  - learnt rules: ``prefs.record``, ``settle``, ``set_flag`` read, add and write under the
+    lock; a quote is the caller's own text, scrubbed by wording.
+- ``changes.run``: undo copies are linked when a pass starts, ``run.json`` is written when it
+  ends. A forget edits the copies of passes still running too (``forget_in_undo`` on a run
+  with no ``run.json``, again in its last pass under the lock), and writes the ids it erased
+  to ``erased.jsonl`` first; a pass that ends later takes them out of its own record
+  (``changes._settle``, from ``_end`` holding the lock).
+- Imports go through ``Store.capture`` and ``add_fact``.
 """
 
 from __future__ import annotations
@@ -23,7 +73,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -158,6 +208,63 @@ def _forget_one(db: sqlite3.Connection, evidence_id: str, reason: str, by: str) 
             (revision_family_key(family), "" if revision is None else str(revision)),
         )
     db.execute("DELETE FROM evidence WHERE evidence_id=?", (evidence_id,))
+
+
+NOT_ACTIVE = ("SELECT d.evidence_id FROM evidence_access d WHERE d.state<>'active' "
+              "AND d.rowid=(SELECT x.rowid FROM evidence_access x "
+              "WHERE x.evidence_id=d.evidence_id ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)")
+
+
+def dead_source(fact: str) -> str:
+    """SQL: the fact ``fact`` (a column or ``?``) rests on a message that is not live: gone
+    (forgotten or moved messages are deleted) or withdrawn."""
+    return ("EXISTS (SELECT 1 FROM recall_fact_sources s LEFT JOIN evidence e "
+            f"ON e.evidence_id=s.evidence_id WHERE s.fact_id={fact} AND (e.evidence_id IS NULL "
+            f"OR e.evidence_id IN ({NOT_ACTIVE})))")
+
+
+def begin_write(db: sqlite3.Connection) -> None:
+    """Take the write lock now, so no forget commits between a liveness check and the write it
+    guards (a deferred transaction would read an older snapshot)."""
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+
+
+def live_facts(rows: Any, ids: Iterable[str]) -> set[str]:
+    """Of these fact ids, those still held with every source live, read fresh through ``rows``
+    (``Store.rows``). For a writer of the files beside the memory (verdicts, lists of facts
+    seen): call it holding the copies lock, just before the write it guards."""
+    wanted = sorted({str(i) for i in ids if i})
+    if not wanted:
+        return set()
+    return {str(r["fact_id"]) for r in rows(
+        "SELECT f.fact_id FROM recall_facts f WHERE f.fact_id IN (SELECT value FROM "
+        f"json_each(?)) AND NOT {dead_source('f.fact_id')}", (json.dumps(wanted),))}
+
+
+def not_live(db: sqlite3.Connection, ids: Iterable[str], *, unstored: bool = False) -> set[str]:
+    """Of these message ids, those that are not live: withdrawn, forgotten, moved, or not held.
+    ``unstored``: an id memory never held (no row, no decision) counts as live, for a turn the
+    store has not caught up with yet. Call it inside the write transaction it guards, after
+    ``begin_write``: see "Late writers" above."""
+    wanted = list(dict.fromkeys(str(i) for i in ids if i))
+    dead: set[str] = set()
+    for start in range(0, len(wanted), 500):
+        part = json.dumps(wanted[start:start + 500])
+        held = {str(r[0]) for r in db.execute(
+            "SELECT evidence_id FROM evidence WHERE evidence_id IN (SELECT value FROM "
+            "json_each(?))", (part,))}
+        latest = {str(r[0]): str(r[1]) for r in db.execute(
+            "SELECT d.evidence_id,d.state FROM evidence_access d WHERE d.evidence_id IN (SELECT "
+            "value FROM json_each(?)) AND d.rowid=(SELECT x.rowid FROM evidence_access x WHERE "
+            "x.evidence_id=d.evidence_id ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)",
+            (part,))}
+        for evidence_id in json.loads(part):
+            if latest.get(evidence_id, "active") != "active":
+                dead.add(evidence_id)
+            elif evidence_id not in held and not (unstored and evidence_id not in latest):
+                dead.add(evidence_id)
+    return dead
 
 
 def erasure_pending(path: str | Path) -> bool:
@@ -434,6 +541,12 @@ class Store:
         finally:
             db.execute("PRAGMA busy_timeout=30000")
         return not busy
+
+    def not_live(self, evidence_ids: Iterable[str], *, unstored: bool = False) -> set[str]:
+        """``not_live`` on what is committed now, for a writer outside this file that checks
+        holding the copies lock (see "Late writers")."""
+        with self._lock:
+            return not_live(self._connection, evidence_ids, unstored=unstored)
 
     def state(self, evidence_id: str) -> str:
         found = self.rows(

@@ -72,11 +72,16 @@ def _read(home: Path) -> dict[str, Any]:
 
 
 def _write(home: Path, state: dict[str, Any]) -> None:
+    from neocore.assistant import copies
+
     home.mkdir(parents=True, exist_ok=True)
     handle, temp = tempfile.mkstemp(dir=home, prefix=".profile-", suffix=".json")
     with os.fdopen(handle, "w", encoding="utf-8") as out:
         json.dump(state, out, indent=1)
-    os.replace(temp, home / FILE)
+    try:
+        copies.replace(Path(temp), home / FILE)  # a reader may have it open (Windows)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 def _digest(value: Any) -> str:
@@ -226,16 +231,35 @@ def build(rows: Rows, home: Path, ask: Ask, scopes: Iterable[str], *,
     if not text:
         return {"scopes": scope_key(scopes), "error": "empty answer"}
     text = redact(text)[: PROFILE_CHARACTERS + 200]
-    # The model may have been running while a source was corrected or withdrawn.
-    bound_ids = [item["fact_id"] for item in inputs]
-    current, _ = _bound_inputs(rows, home, scopes, bound_ids, fact_support)
-    if current != inputs:
-        return {"scopes": scope_key(scopes), "skipped": "inputs changed"}
-    state = _read(home)
-    state[scope_key(scopes)] = {
+    entry = {
         "scopes": scopes, "inputs": inputs, "binding_sha256": _digest([scopes, inputs, text]),
         "text": text, "built": time.time(), "newest": newest, "facts": len(inputs),
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
-    _write(home, state)
+    try:
+        written = _commit(rows, home, scopes, entry, fact_support)
+    except TimeoutError:  # a forget holds the copies: the next sync builds it again
+        return {"scopes": scope_key(scopes), "skipped": "busy"}
+    if not written:
+        return {"scopes": scope_key(scopes), "skipped": "inputs changed"}
     return {"scopes": scope_key(scopes), "built": len(text), "facts": len(inputs)}
+
+
+def _commit(rows: Rows, home: Path, scopes: list[str], entry: dict[str, Any],
+            fact_support: FactSupport) -> bool:
+    """Write a built briefing if its inputs are what they were. The model may have been running
+    while a source was corrected, withdrawn or forgotten: they are read again holding the copies
+    lock a forget's last pass over the briefings holds, so a briefing on a source it erased is
+    either dropped by that pass or never written. False when they changed."""
+    from neocore.assistant import copies
+
+    inputs = entry["inputs"]
+    with copies.held(home):
+        current, _ = _bound_inputs(rows, home, scopes, [i["fact_id"] for i in inputs],
+                                   fact_support)
+        if current != inputs:
+            return False
+        state = _read(home)
+        state[scope_key(scopes)] = entry
+        _write(home, state)
+    return True

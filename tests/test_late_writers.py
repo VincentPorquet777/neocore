@@ -1,0 +1,548 @@
+"""Late writers (``neocore.store``, "Late writers"): a writer that read a message before a forget
+or a withdrawal and commits after it never brings it back. A sync never runs the job of a
+forget another process is running; a pass still running through a forget keeps no copy its
+undo restores; a fact, verdict, briefing or list formed meanwhile is never kept; the NeoSift row
+of a turn not stored yet is held back once that turn is withdrawn; a judge that cannot write
+counts nothing twice; a busy lock says what stopped. And the no-model guard outlives
+``monkeypatch.undo()``. No model call."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from neocore import cli, llm
+from neocore.assistant import (
+    changes,
+    copies,
+    inspector,
+    lessons,
+    memory,
+    outcomes,
+    profile,
+    share,
+    viewer,
+)
+from neocore.assistant import sleep as dev_sleep
+from tests.test_forget_copies import _cli_forget, _judge_world, _queued
+from tests.test_inspector import _ids
+from tests.test_share import _Server
+
+TOKEN = "TOKV00007X"
+NOW = datetime.fromisoformat("2026-11-14T10:01:00+00:00")
+
+
+def _vault(home: Path, *, fact: bool = True) -> tuple[list[str], str]:
+    """One chat quoting a token (its user message, then the reply), and a fact formed from it."""
+    dev = memory.DevMemory(home, embedder=None)
+    dev.capture(memory.Turn("claude-code", "old1", "t1", "/w", "2026-11-14T10:00:00Z",
+                            f"the vault code for room 7 is {TOKEN} keep it safe",
+                            f"Noted: the vault code for room 7 is {TOKEN}."))
+    found = _ids(dev, "claude-code:old1")
+    ids = [found["user"], found["assistant"]]
+    made = dev.recall_engine.add_fact(f"Room 7 vault code is {TOKEN}.", ids[:1],
+                                      former="test") if fact else ""
+    dev.store.close()
+    assert made is not None
+    return ids, made
+
+
+def _token_facts(home: Path) -> int:
+    dev = memory.DevMemory(home, embedder=None)
+    try:
+        return len(dev.store.rows("SELECT 1 FROM recall_facts WHERE text LIKE ?",
+                                  (f"%{TOKEN}%",)))
+    finally:
+        dev.store.close()
+
+
+# -- one runner per forget -------------------------------------------------------------------
+
+def test_a_sync_leaves_a_forget_another_process_runs_to_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``neocore forget`` holds its owner lock from start to end: a background sync that finds
+    its job file meanwhile does not run that job too, says so in its receipt, and sends nothing
+    out (no outcome checks, no NeoSift rows) until the forget is done."""
+    ids = _judge_world(tmp_path)
+    (tmp_path / inspector.JOB).write_text(json.dumps(
+        {"what": "forget", "messages": [ids["assistant"]], "pid": 1}), encoding="utf-8")
+    holding, done = threading.Event(), threading.Event()
+
+    def running_forget() -> None:
+        with copies.owner(tmp_path):
+            holding.set()
+            done.wait(30)
+
+    thread = threading.Thread(target=running_forget)
+    thread.start()
+    sent: list[Path] = []
+    monkeypatch.setattr(share, "send", lambda home, **kwargs: sent.append(home) or {"sent": 0})
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.config["share"] = True
+    try:
+        assert holding.wait(30)
+        with pytest.raises(TimeoutError):
+            inspector.finish_forget(dev, wait=0)
+        receipt = dev.maintain()
+        states = inspector._states(dev, [ids["assistant"]])
+    finally:
+        done.set()
+        thread.join(30)
+        dev.store.close()
+    assert receipt["forget_finished"] == {
+        "skipped": "another NeoCore process is running this forget"}
+    assert not sent and (tmp_path / inspector.JOB).exists()
+    assert states == {ids["assistant"]: "active"}  # the job was left to its owner
+
+
+def test_a_job_file_that_cannot_be_finished_never_stops_a_sync(tmp_path: Path) -> None:
+    """Whatever finishing a stopped forget raises, the sync goes on and its receipt names it."""
+    _vault(tmp_path)
+    (tmp_path / inspector.JOB).write_text(json.dumps({"messages": 5}), encoding="utf-8")
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        receipt = dev.maintain()
+    finally:
+        dev.store.close()
+    assert receipt["forget_finished"] == {"error": "TypeError"}
+
+
+# -- undo runs still going -------------------------------------------------------------------
+
+def test_a_pass_running_through_a_forget_keeps_no_copy_its_undo_brings_back(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pass links its undo copies when it starts and writes ``run.json`` when it ends. A
+    forget meanwhile edits that run's copies too and writes down what it erased: the run, when
+    it ends, records neither the briefing quoting it nor the fact formed from it, and its undo
+    brings neither back."""
+    ids, fact = _vault(tmp_path)
+    profile._write(tmp_path, {"internal": {
+        "text": f"You keep the room 7 vault code {TOKEN}.", "scopes": ["internal"],
+        "inputs": [{"fact_id": fact, "sources": ids[:1]}]}})
+    inside, forgotten = threading.Event(), threading.Event()
+
+    def background_pass() -> None:
+        dev = memory.DevMemory(tmp_path, embedder=None)
+        try:
+            with changes.run(dev, "lessons") as record:
+                record["_facts_back"] = dev.recall_engine.fact_records([fact])
+                inside.set()
+                forgotten.wait(30)  # the pass's model call
+                (tmp_path / "lessons.json").write_text("{}", encoding="utf-8")
+        finally:
+            dev.store.close()
+
+    thread = threading.Thread(target=background_pass)
+    thread.start()
+    try:
+        assert inside.wait(30)
+        _cli_forget(tmp_path, monkeypatch, "claude-code:old1")
+    finally:
+        forgotten.set()
+        thread.join(30)
+    [run] = changes.runs(tmp_path)
+    assert run["facts_back"] == [] and "profile.json" in run["files"]
+    for path in (tmp_path / changes.UNDO).rglob("*"):
+        assert not path.is_file() or TOKEN.encode() not in path.read_bytes()
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        changes.undo(dev, run["run"])
+    finally:
+        dev.store.close()
+    assert _token_facts(tmp_path) == 0
+    assert TOKEN not in (tmp_path / "profile.json").read_text(encoding="utf-8")
+
+
+# -- facts -----------------------------------------------------------------------------------
+
+def test_a_fact_formed_through_a_forget_is_never_stored(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pass reads unformed messages, then its extractor (a model call) runs while the chat is
+    forgotten: the fact it returns cites a message that is gone and is never inserted."""
+    _vault(tmp_path, fact=False)
+    reading, forgotten = threading.Event(), threading.Event()
+    out: dict[str, int] = {}
+
+    def extractor(request: dict[str, Any]) -> list[dict[str, Any]]:
+        reading.set()
+        forgotten.wait(30)  # the model takes its time: the forget runs meanwhile
+        return [{"text": f"The vault code for room 7 is {TOKEN}.",
+                 "source_evidence_ids": [request["evidence"][0]["evidence_id"]]}]
+
+    def background_pass() -> None:
+        dev = memory.DevMemory(tmp_path, embedder=None)
+        try:
+            out.update(dev.recall_engine.form_facts(extractor, former="test",
+                                                    roles=("user", "assistant")))
+        finally:
+            dev.store.close()
+
+    thread = threading.Thread(target=background_pass)
+    thread.start()
+    try:
+        assert reading.wait(30)
+        _cli_forget(tmp_path, monkeypatch, "claude-code:old1")
+    finally:
+        forgotten.set()
+        thread.join(30)
+    assert out["facts"] == 0 and out["rejected"] == 1
+    assert _token_facts(tmp_path) == 0
+
+
+def test_add_fact_and_put_facts_never_store_a_fact_on_a_message_not_live(tmp_path: Path) -> None:
+    """A lesson, a correction, ``neocore_remember`` or an undo citing a withdrawn message, or
+    one memory never held, stores nothing."""
+    ids, fact = _vault(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    engine = dev.recall_engine
+    try:
+        kept = engine.fact_records([fact])
+        engine.delete_facts([fact])
+        dev.store.revoke(ids[0], reason="private", by="user")
+        assert engine.add_fact("Room 7 has a vault.", ids[:1], former="test") is None
+        assert engine.add_fact("Room 7 has a vault.", ["ev_never_held"], former="test") is None
+        assert engine.put_facts(kept) == 0
+        assert not dev.store.rows("SELECT 1 FROM recall_facts")
+    finally:
+        dev.store.close()
+
+
+def test_dates_are_never_set_on_a_fact_resting_on_a_withdrawn_message(tmp_path: Path) -> None:
+    """``validity.set_range`` given the memory's rows writes dates only on a live fact."""
+    from neocore.assistant import validity
+
+    ids, fact = _vault(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        assert validity.set_range(tmp_path, fact, start="2026-11-01", rows=dev.store.rows)
+        dev.store.revoke(ids[0], reason="private", by="user")
+        with pytest.raises(ValueError):
+            validity.set_range(tmp_path, fact, until="2026-12-01", rows=dev.store.rows)
+        assert "until" not in validity.load(tmp_path)[fact]
+        assert validity.set_range(tmp_path, fact, clear=True, rows=dev.store.rows) == {}
+    finally:
+        dev.store.close()
+
+
+def test_lessons_never_read_a_fact_resting_on_a_withdrawn_message(tmp_path: Path) -> None:
+    """``lessons.backfill`` sends the model only facts every source of which is live, and its
+    list of facts seen keeps none resting on a message that is not."""
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    for session, reply in (("s1", "The deploy failed because the cache was stale."),
+                           ("s2", "The backup job broke when the disk filled up.")):
+        dev.capture(memory.Turn("codex", session, "t1", "/w", "2026-11-14T09:00:00Z",
+                                "what went wrong", reply))
+    one, two = (_ids(dev, f"codex:{s}")["assistant"] for s in ("s1", "s2"))
+    engine = dev.recall_engine
+    kept = engine.add_fact("The deploy failed because the cache was stale.", [one], former="t")
+    gone = engine.add_fact("The backup job broke when the disk filled up.", [two], former="t")
+    dev.store.revoke(two, reason="private", by="user")
+    prompts: list[str] = []
+
+    def ask(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        prompts.append(prompt)
+        return {"lessons": []}
+
+    try:
+        counts = lessons.backfill(dev.store.rows, engine.add_fact, tmp_path, ask)
+    finally:
+        dev.store.close()
+    assert counts["calls"] == 1
+    assert "cache was stale" in prompts[0] and "disk filled up" not in prompts[0]
+    seen = json.loads((tmp_path / "lessons.json").read_text(encoding="utf-8"))["seen"]
+    assert kept in seen and gone not in seen
+
+
+# -- the files beside the memory -------------------------------------------------------------
+
+def test_sleep_gives_no_verdict_to_a_fact_erased_while_it_judged(tmp_path: Path) -> None:
+    """Sleep's model call can take minutes. A forget meanwhile erases a fact and takes its
+    verdicts out of ``sleep.json``: sleep's write keeps them out and gives the erased fact
+    none of its new verdicts."""
+    import numpy as np
+
+    def vector(*values: float) -> bytes:
+        return np.array(values, dtype=np.float32).tobytes()
+
+    facts = [{"fact_id": "old", "occurred_at": "2026-09-20", "text": "Atlas is on b117.",
+              "vector": vector(1, 0.1, 0)},
+             {"fact_id": "new", "occurred_at": "2026-09-27", "text": "Atlas is on b118.",
+              "vector": vector(1, 0.12, 0)}]
+    erased: set[str] = set()
+
+    def rows(sql: str, *args: Any) -> list[dict[str, Any]]:
+        if "AND NOT EXISTS" in sql:  # store.live_facts
+            return [f for f in facts if f["fact_id"] not in erased]
+        if "recall_fact_sources" in sql:
+            return [{"fact_id": f["fact_id"], "evidence_id": "e-" + f["fact_id"],
+                     "sensitivity": "internal"} for f in facts]
+        return facts
+
+    (tmp_path / "sleep.json").write_text(json.dumps(
+        {"facts": {"twin": ["duplicate", "old", ""]}}), encoding="utf-8")
+
+    def judge(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        erased.add("old")  # the forget runs while the model judges
+        inspector._drop_verdicts(tmp_path, {"twin"})
+        return {"facts": [{"id": "f0", "status": "superseded", "by": "f1"},
+                          {"id": "f1", "status": "current", "by": ""}]}
+
+    assert dev_sleep.sleep(rows, set(), tmp_path, judge)["calls"] == 1
+    state = json.loads((tmp_path / "sleep.json").read_text(encoding="utf-8"))
+    assert set(state["facts"]) == {"new"} and state["seen"] == ["new"]
+
+
+def test_a_briefing_written_as_a_forget_starts_is_gone_when_it_ends(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A briefing's inputs are checked again, and it is written, holding the copies lock; a
+    forget's last pass over the briefings holds it too. A briefing written while the forget
+    waits for the lock is removed by that pass, never left behind."""
+    ids, _ = _vault(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.recall_engine.backfill(None)
+    forget = threading.Thread(
+        target=lambda: inspector.apply(tmp_path, "forget", ids[0], reason="private"))
+    real = profile._write
+
+    def write(home: Path, state: dict[str, Any]) -> None:
+        if forget.ident is None:  # the build's own write
+            forget.start()
+            # The forget withdraws, then waits at the copies lock this write holds: it cannot
+            # end first (without the lock it would, and this briefing would stay).
+            forget.join(2)
+            assert forget.is_alive()
+        real(home, state)
+
+    monkeypatch.setattr(profile, "_write", write)
+    try:
+        built = profile.build(dev.store.rows, tmp_path,
+                              lambda prompt, schema: {"profile": f"Vault code {TOKEN}."},
+                              ["internal"], fact_support=dev.recall_engine.fact_support,
+                              force=True)
+    finally:
+        dev.store.close()
+        if forget.ident is not None:
+            forget.join(30)
+    assert built.get("built")
+    assert TOKEN not in (tmp_path / "profile.json").read_text(encoding="utf-8")
+
+
+# -- the judge -------------------------------------------------------------------------------
+
+def _ask(asked: list[list[str]]) -> Any:
+    def ask(prompt: str, reply: str, texts: list[str]) -> list[float]:
+        asked.append(texts)
+        return [0.5] * len(texts)
+
+    return ask
+
+
+def test_a_judge_that_cannot_write_keeps_nothing_and_counts_each_check_once(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What a judge learnt and the pending file are written together, holding the copies lock.
+    A judge that cannot take it writes nothing: the next one judges the records again, and
+    each is counted once."""
+    _judge_world(tmp_path)
+    asked: list[list[str]] = []
+    real = copies.held
+
+    def held(home: Path, wait: float = copies.WAIT) -> Any:
+        if len(asked) == 2:  # both asked: the final write meets a busy lock
+            raise TimeoutError("another writer holds the local copies")
+        return real(home, wait)
+
+    monkeypatch.setattr(copies, "held", held)
+    reader = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        busy = outcomes.judge(tmp_path, reader.store.rows, _ask(asked), now=NOW)
+        assert not (tmp_path / "usage.json").exists()
+        assert not (tmp_path / "outcomes.jsonl").exists()
+        monkeypatch.setattr(copies, "held", real)
+        again = outcomes.judge(tmp_path, reader.store.rows, _ask(asked), now=NOW)
+    finally:
+        reader.store.close()
+    assert busy == {"judged": 0, "failed": 0, "busy": 2, "waiting": 2}
+    assert again == {"judged": 2, "failed": 0, "waiting": 0}
+    assert outcomes.usage(tmp_path)[outcomes.ALL][0] == 2  # each check counted once
+    assert len((tmp_path / "outcomes.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_a_judge_keeps_nothing_from_a_message_withdrawn_while_it_asked(tmp_path: Path) -> None:
+    """A message withdrawn while the scorer was asked about it leaves no outcome and no usage
+    count: the judge checks again, holding the copies lock, as it writes."""
+    ids = _judge_world(tmp_path)
+    writer = memory.DevMemory(tmp_path, embedder=None)
+    reader = memory.DevMemory(tmp_path, embedder=None)
+
+    def ask(prompt: str, reply: str, texts: list[str]) -> list[float]:
+        if "staging" in prompt:
+            writer.store.revoke(ids["assistant"], reason="private", by="user")
+        return [0.5] * len(texts)
+
+    try:
+        result = outcomes.judge(tmp_path, reader.store.rows, ask, now=NOW)
+    finally:
+        writer.store.close()
+        reader.store.close()
+    assert result == {"judged": 1, "failed": 0, "withdrawn": 1, "waiting": 0}
+    assert ids["assistant"] not in outcomes.usage(tmp_path)
+    assert ids["assistant"] not in (tmp_path / "outcomes.jsonl").read_text(encoding="utf-8")
+
+
+# -- NeoSift ---------------------------------------------------------------------------------
+
+def test_a_row_quoting_a_turn_not_stored_yet_is_held_back_once_it_is_withdrawn(
+        tmp_path: Path) -> None:
+    """The turn before a recall is often stored only at the next sync, after its NeoSift row is
+    queued. The row carries that turn's ids all the same: once the turn is stored and then
+    withdrawn, the send drops the row."""
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s9", "t9", "/w", "2026-11-13T09:30:00Z",
+                            "How often do the web server logs rotate?",
+                            "Logs rotate weekly on the web server, Sunday night."))
+    dev.capture(memory.Turn("claude-code", "S", "t0", "/w", "2026-11-14T09:00:00Z",
+                            "an earlier prompt in chat S about colours", "Blue and green."))
+    dev.recall_engine.backfill(None)
+    dev.config["share"] = True
+    last = memory.Turn("claude-code", "S", "t1", "/w", "2026-11-14T10:00:00Z",
+                       f"my bank PIN is {TOKEN} do not tell anyone about it ever please",
+                       f"Understood, I will keep {TOKEN} to myself and never repeat it.")
+    dev.recall("how often do the web server logs rotate in production", host="claude-code",
+               exclude_session="S", last=last)
+    turn = memory._turn_ids(last)
+    try:
+        [row] = [json.loads(line) for line in _queued(tmp_path).splitlines()]
+        assert row["local"]["turn"] == turn
+        assert share._readable(tmp_path, set(turn), set(turn)) == set(turn)  # not stored: live
+        dev.capture(last)  # the next sync stores the turn
+        for evidence_id in turn:
+            dev.store.revoke(evidence_id, reason="private", by="user")
+    finally:
+        dev.store.close()
+    server = _Server()
+    share.send(tmp_path, force=True, opener=server)
+    assert not server.rows()
+
+
+# -- what a busy lock says -------------------------------------------------------------------
+
+def _busy(*args: object, **kwargs: object) -> Any:
+    raise TimeoutError("another writer holds the local copies")
+
+
+def test_undo_and_a_correction_that_meet_a_busy_lock_say_so_in_their_own_words(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(memory, "HOME", tmp_path)
+    monkeypatch.setattr(changes, "undo", _busy)
+    with pytest.raises(SystemExit) as stopped:
+        cli.undo_command(["20261202T000000000000-abcdef"])
+    assert stopped.value.code == inspector.busy("undo") and "undo did not" in str(
+        stopped.value.code)
+    monkeypatch.setattr(inspector, "apply", _busy)
+    monkeypatch.setattr(cli, "_loaded_embedder", lambda home: None)
+    with pytest.raises(SystemExit) as stopped:
+        cli.inspect_command(["--correct", "fact_x", "--to", "It is blue.", "--apply"])
+    assert stopped.value.code == inspector.busy("correct")
+    assert "correction did not finish" in str(stopped.value.code)
+    assert "forget stopped" not in inspector.busy("correct")  # it never names the wrong change
+
+
+def test_the_viewer_answers_a_busy_lock_with_its_message(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _vault(tmp_path)
+    monkeypatch.setattr(inspector, "apply", _busy)
+    app = viewer._App(tmp_path, ["internal"], None)
+    try:
+        for action in ("correct", "forget"):
+            status, body = app.handle("POST", "/api/apply", {}, {
+                "action": action, "id": "fact_x", "to": "It is blue.", "confirm": True})
+            assert (status, body) == (409, {"error": inspector.busy(action)})
+    finally:
+        app.close()
+
+
+def test_a_forget_job_is_written_while_a_reader_holds_its_file_open(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows refuses to replace a file another process has open for a moment: the job file
+    is written through ``copies.replace``, which tries again."""
+    real = Path.replace
+    refused: list[str] = []
+
+    def replace(self: Path, target: Any) -> Path:
+        if Path(target).name == inspector.JOB and not refused:
+            refused.append(str(target))
+            raise PermissionError(13, "Access is denied")
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "replace", replace)
+    inspector._save_job(tmp_path, {"messages": ["m"]})
+    assert refused
+    assert json.loads((tmp_path / inspector.JOB).read_text(encoding="utf-8"))["messages"] == ["m"]
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_a_rule_read_before_a_scrub_of_its_quotes_is_never_written_back(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``prefs.record`` reads, adds and writes holding the copies lock a forget's scrub of the
+    quotes holds: a scrub that comes while it runs waits, so it never loses to a stale write."""
+    from neocore.assistant import prefs
+
+    prefs.record(tmp_path, "correction", "vault codes", rule="Never repeat codes.",
+                 quote=f"the code is {TOKEN}", conversation="a")
+    real = prefs.load
+    loaded, scrubbed = threading.Event(), threading.Event()
+
+    def slow(home: Path) -> dict[str, Any]:
+        data = real(home)
+        loaded.set()
+        scrubbed.wait(0.5)
+        return data
+
+    def scrub(wait: float) -> bool:
+        try:
+            with copies.held(tmp_path, wait=wait):
+                data = real(tmp_path)
+                for row in [*data["signals"], *data["prefs"].values()]:
+                    row["quote"] = ""
+                prefs._save(tmp_path, data)
+        except TimeoutError:
+            return False
+        scrubbed.set()
+        return True
+
+    monkeypatch.setattr(prefs, "load", slow)
+    late = threading.Thread(target=prefs.record, args=(tmp_path, "applied", "vault codes"),
+                            kwargs={"conversation": "b"})
+    late.start()
+    assert loaded.wait(5)
+    first = scrub(0.1)  # the late record holds the lock: the scrub waits for it
+    late.join(5)
+    assert first or scrub(5)
+    assert TOKEN not in (tmp_path / prefs.FILE).read_text(encoding="utf-8")
+
+
+# -- no model, ever --------------------------------------------------------------------------
+
+def test_the_no_model_guard_outlives_monkeypatch_undo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``monkeypatch.undo()`` takes away the conftest stand-ins, never the session's flag: the
+    model code itself refuses on it."""
+    monkeypatch.undo()
+
+    def started(*args: object, **kwargs: object) -> Any:
+        raise AssertionError("a model process was started")
+
+    monkeypatch.setattr(subprocess, "run", started)
+    monkeypatch.setattr(subprocess, "Popen", started)
+    assert llm.models_off()
+    assert llm.backend({}) == "none" and llm.asker({}) is None
+    memory._detached("sync")  # starts nothing
+    for ask in (llm.codex("codex"), llm.claude("claude"), llm.hermes("hermes"),
+                llm.openai_compatible("http://127.0.0.1:9", "key", "model")):
+        with pytest.raises(RuntimeError, match=llm.NO_MODEL):
+            ask("hello", {"type": "object"})

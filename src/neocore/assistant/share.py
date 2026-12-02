@@ -9,7 +9,9 @@ conversations are never shared. A background sync sends the queue at most once e
 compressed, over HTTPS, in small batches. Each queued row also notes, for this computer only,
 its conversation and the ids of what it quotes, so ``neocore forget`` can remove it before it
 is sent, and a send drops a row quoting what was forgotten or withdrawn since it was queued;
-that note is stripped from every row sent.
+that note is stripped from every row sent. The turn before may not be stored yet when its row is
+queued: its ids are noted all the same (``turn``), and a send lets them through only while each
+is live or still not stored at all.
 
 On our side the rows are stored encrypted, graded by an AI model, and used only to train
 NeoSift. NeoSift outputs one number per memory and cannot reproduce text. Rows are kept so
@@ -29,6 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -85,10 +88,12 @@ def _save_state(home: Path, state: dict[str, Any]) -> None:
 
 def add(home: Path, *, prompt: str, context: list[dict[str, str]],
         items: list[dict[str, Any]], scores: list[float] | None, model: str,
-        conversation: str = "", context_ids: list[str] | tuple[str, ...] = ()) -> bool:
+        conversation: str = "", context_ids: list[str] | tuple[str, ...] = (),
+        turn_ids: list[str] | tuple[str, ...] = ()) -> bool:
     """Queue one recall (already redacted text). False when it was skipped. ``local`` (the
     conversation and the ids of the messages and facts the row quotes) stays on this
-    computer: ``forget`` finds the row by it, and ``send`` strips it."""
+    computer: ``forget`` finds the row by it, and ``send`` strips it. ``turn_ids``: the turn
+    before's message ids, which may not be stored yet."""
     from neocore.assistant.memory import redact
     from neocore.recall import prompt_words
 
@@ -115,7 +120,8 @@ def add(home: Path, *, prompt: str, context: list[dict[str, str]],
                   for k, i in enumerate(items[:MAX_ITEMS])],
         "local": {"conversation": conversation,
                   "ids": [str(i["id"]) for i in items[:MAX_ITEMS] if i.get("id")]
-                  + [str(i) for i in context_ids]},
+                  + [str(i) for i in context_ids] + [str(i) for i in turn_ids],
+                  **({"turn": [str(i) for i in turn_ids]} if turn_ids else {})},
     }
     queue.parent.mkdir(parents=True, exist_ok=True)
     with queue.open("a", encoding="utf-8") as handle:
@@ -138,10 +144,12 @@ def _post(path: str, body: bytes, headers: dict[str, str], opener: Any) -> dict[
 Line = tuple[bytes, bytes]  # a queued row as kept on this computer, and as sent
 
 
-def _readable(home: Path, ids: set[str]) -> set[str]:
+def _readable(home: Path, ids: set[str], unstored: Collection[str] = ()) -> set[str]:
     """Of ``ids`` (what queued rows quote: messages and facts), those recall can still read: a
     message whose latest access decision is active, or a fact none of whose sources is withdrawn
-    or gone. A forgotten message is deleted, and so are the facts formed from it."""
+    or gone. A forgotten message is deleted, and so are the facts formed from it. ``unstored``:
+    message ids that also count while memory has never held them (no row and no decision: the
+    turn before a recall, not stored yet)."""
     from neocore.assistant.render import WITHDRAWN
 
     path = home / "neocore.db"
@@ -161,6 +169,11 @@ def _readable(home: Path, ids: set[str]) -> set[str]:
                 "json_each(?)) AND NOT EXISTS (SELECT 1 FROM recall_fact_sources s LEFT JOIN "
                 "evidence e ON e.evidence_id=s.evidence_id WHERE s.fact_id=f.fact_id AND "
                 f"(e.evidence_id IS NULL OR e.evidence_id IN ({WITHDRAWN})))", (wanted,))}
+        if unstored:
+            found |= {str(r[0]) for r in db.execute(
+                "SELECT value FROM json_each(?) WHERE value NOT IN (SELECT evidence_id FROM "
+                "evidence) AND value NOT IN (SELECT evidence_id FROM evidence_access)",
+                (json.dumps(sorted(unstored)),))}
         return found
     except sqlite3.Error as error:  # tried again at the next sync
         raise OSError(f"memory could not be read ({error})") from error
@@ -168,11 +181,12 @@ def _readable(home: Path, ids: set[str]) -> set[str]:
         db.close()
 
 
-def _quoted(row: Any) -> set[str]:
+def _quoted(row: Any, key: str = "ids") -> set[str]:
     """The ids of the messages and facts a queued row quotes (none for a row queued before rows
-    carried them: forget finds those by their wording)."""
+    carried them: forget finds those by their wording). ``key="turn"``: those of the turn
+    before, which may not be stored yet."""
     local = row.get("local") if isinstance(row, dict) else None
-    return {str(i) for i in local.get("ids") or []} if isinstance(local, dict) else set()
+    return {str(i) for i in local.get(key) or []} if isinstance(local, dict) else set()
 
 
 def _next_batch(home: Path, sending: Path) -> list[Line]:
@@ -201,7 +215,8 @@ def _next_batch(home: Path, sending: Path) -> list[Line]:
                 dropped.add(end)
             end += 1
         start = end
-        live = _readable(home, set().union(*map(_quoted, rows.values())))
+        live = _readable(home, set().union(*map(_quoted, rows.values())),
+                         set().union(*(_quoted(row, "turn") for row in rows.values())))
         for k, row in rows.items():
             if not _quoted(row) <= live:
                 dropped.add(k)

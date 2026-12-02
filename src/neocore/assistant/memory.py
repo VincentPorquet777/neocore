@@ -1117,7 +1117,9 @@ class DevMemory:
         the scrub, which takes it out, or quotes only what recall can still read. A row whose
         chat lost its earlier turns meanwhile is not queued, nor one whose turn before (read from
         the host's transcript: ``turn_before``, its ids) was withdrawn or forgotten, then or
-        since; the row quotes that turn's ids, so a send drops it if it is withdrawn later."""
+        since. The row always carries that turn's ids, stored yet or not (the store often
+        catches up only at the next sync), so a forget finds the row by them and a send drops it
+        once the turn is withdrawn, forgotten or moved, whenever that happens."""
         from neocore.assistant import copies
         from neocore.assistant import share as dev_share
 
@@ -1128,8 +1130,7 @@ class DevMemory:
                 if context_ids and self.recall_engine.authorized_support(
                         sorted(context_ids), (), allowed)[0] != context_ids:
                     return
-                stored = self._stored_turn(turn_before)
-                if stored is None:
+                if not self._turn_live(turn_before):
                     return
                 kept = [k for k, item in enumerate(items) if item["id"] in still]
                 dev_share.add(self.home, prompt=query, context=context,
@@ -1137,18 +1138,15 @@ class DevMemory:
                               scores=[scores[k] for k in kept] if scores else None,
                               model=self.gate.scorer if scores else "none",
                               conversation=conversation,
-                              context_ids=sorted(context_ids | stored))
+                              context_ids=sorted(context_ids), turn_ids=turn_before)
         except (OSError, ValueError):
             pass
 
-    def _stored_turn(self, ids: list[str]) -> set[str] | None:
-        """Of a turn's message ids (``_turn_ids``), those memory holds now; None when one was
-        withdrawn or forgotten (a forgotten message is deleted, its decision stays)."""
-        if any(self.store.state(i) != "active" for i in ids):
-            return None
-        return {str(r["evidence_id"]) for r in self.store.rows(
-            "SELECT evidence_id FROM evidence WHERE evidence_id IN (SELECT value FROM "
-            "json_each(?))", (json.dumps(ids),))} if ids else set()
+    def _turn_live(self, ids: list[str]) -> bool:
+        """A turn's message ids (``_turn_ids``) are each live or not stored yet. Any decision
+        but active (withdrawn, forgotten, moved, set aside) keeps the row back: a moved or set
+        aside turn may still be read elsewhere, and a NeoSift row is never worth the doubt."""
+        return not self.store.not_live(ids, unstored=True)
 
     # -- what each chat already holds -----------------------------------------------------
 
@@ -1278,20 +1276,30 @@ class DevMemory:
         # A forget that stopped part way (stopped, or its scrub waited too long for the copies)
         # left its messages withdrawn and maybe quoted in local copies: it finishes before this
         # pass sends any copy out (outcome checks to the scorer, NeoSift rows), and outside the
-        # pass's own undo run. Should it fail again, judge and send still skip what it withdrew.
+        # pass's own undo run. A forget another process is still running is left to it (its
+        # owner lock is held): this pass then sends nothing out at all. Should finishing fail,
+        # the sync goes on; judge and send still skip what it withdrew.
+        finished: dict[str, Any] | None
         try:
-            finished = dev_inspector.finish_forget(self)
-        except OSError as error:
+            finished = dev_inspector.finish_forget(self, wait=0)
+        except TimeoutError:
+            finished = {"skipped": "another NeoCore process is running this forget"}
+        except Exception as error:  # noqa: BLE001 - a bad job file never stops every sync
             finished = {"error": type(error).__name__}
         with changes.run(self, "background pass", by="sync"):
-            receipt = self._maintain(keep, profile_scopes=profile_scopes)
+            busy = {"send": False} if finished and "skipped" in finished else {}
+            receipt = self._maintain(keep, profile_scopes=profile_scopes, **busy)
         if finished:
-            receipt["forget_finished"] = ({"error": finished["error"]} if "error" in finished
-                                          else {"messages": len(finished["messages"])})
+            receipt["forget_finished"] = (
+                {k: finished[k] for k in ("error", "skipped") if k in finished}
+                or {"messages": len(finished["messages"])})
         return receipt
 
     def _maintain(self, keep: Callable[[], None] | None = None, *,
-                  profile_scopes: list[frozenset[str]] | None = None) -> dict[str, Any]:
+                  profile_scopes: list[frozenset[str]] | None = None,
+                  send: bool = True) -> dict[str, Any]:
+        """``send``: False while another process runs a forget: no outcome checks go to the
+        scorer and no NeoSift rows are sent until it is done."""
         renew = keep or (lambda: None)
         receipt: dict[str, Any] = {"index": self.recall_engine.backfill(2048)}
         renew()
@@ -1299,20 +1307,23 @@ class DevMemory:
             from neocore.assistant import prefs as dev_prefs
 
             # Learnt rules nobody used expire on dates alone; no model call.
-            dev_prefs.settle(self.home)
+            try:
+                dev_prefs.settle(self.home)
+            except TimeoutError:  # a forget holds the copies: the next sync settles them
+                receipt["prefs"] = "busy"
         if self.gate.mode == "filter":
             from neocore.assistant import filter as dev_relevance
             from neocore.assistant import outcomes as dev_outcomes
 
             key = dev_relevance.read_key(self.gate.key_file)
-            if key and self.gate.learning != "off":
+            if key and self.gate.learning != "off" and send:
                 receipt["outcomes"] = dev_outcomes.judge(
                     self.home, self.store.rows,
                     dev_outcomes.jev_needed(key))
             receipt["credit"] = dev_relevance.refresh_credit(self.home, self.gate.key_file).get(
                 "credit")
             renew()
-        if self.config.get("share") is True:
+        if self.config.get("share") is True and send:
             from neocore.assistant import share as dev_share
 
             try:
@@ -1920,6 +1931,8 @@ def _background_python() -> str:
 def _detached(*args: str) -> None:
     from neocore import llm
 
+    if llm.models_off():
+        return  # a background sync or serve would run the model passes in a process of its own
     flags = _NO_WINDOW | 0x00000200 if os.name == "nt" else 0  # NO_WINDOW | NEW_PROCESS_GROUP
     subprocess.Popen(  # noqa: S603
         [_background_python(), "-m", "neocore.assistant.memory", *args],

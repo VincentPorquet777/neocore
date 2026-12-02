@@ -18,6 +18,7 @@ ones. ``learning`` in ``config.json``: ``shadow`` (default) logs what the nudge 
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections import Counter
 from datetime import datetime, timedelta
@@ -138,7 +139,10 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
     is ever asked about: a forget that stopped after withdrawing (or whose scrub waited too long
     for the copies) has not taken its records out yet, so a record whose memories, prompt or
     reply recall can no longer read (``readable(ids) -> ids``; default ``share._readable``)
-    leaves the file unasked."""
+    leaves the file unasked. What it learnt (``outcomes.jsonl``, ``usage.json``) and the file
+    less what it judged are written together at the end, holding the copies lock, for records
+    still readable then; a judge that cannot take the lock writes nothing (``busy``) and the
+    next sync judges those records again, so nothing is ever counted twice."""
     from neocore.assistant import copies, share
 
     now = now or datetime.now().astimezone()
@@ -147,8 +151,8 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
     if not pending:
         return {"judged": 0, "waiting": 0}
     readable = readable or (lambda ids: share._readable(home, ids))
-    history = usage(home)
     done: list[dict[str, Any]] = []  # judged, withdrawn or too old: they leave the file
+    learnt: list[tuple[dict[str, Any], set[str], list[float]]] = []
     judged = failed = withdrawn = 0
     for record in pending:
         at = _at(str(record.get("at") or ""))
@@ -166,7 +170,7 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
             # on Windows a read meanwhile would make the scrub's replace fail).
             with copies.held(home):
                 there = record in _lines(path)
-            live = readable(quoted) if there else set()
+                live = readable(quoted) if there else set()
         except OSError:
             break  # another process holds the copies, or memory is busy: the next sync
         if not there:
@@ -184,6 +188,34 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
             continue
         judged += 1
         done.append(record)
+        learnt.append((record, quoted, needed))
+    counts = {"judged": judged, "failed": failed, **({"withdrawn": withdrawn} if withdrawn else {})}
+    if not done:  # nothing leaves the file: it stays as it is
+        return {**counts, "waiting": len(pending)}
+    try:
+        with copies.held(home):  # the files as they are now: recalls made while judging stay
+            late = _write_judged(home, learnt, readable, now)
+            keep = _write_pending(path, done)
+    except TimeoutError:  # another process holds the copies: the next sync judges them again
+        return {"judged": 0, "failed": failed, "busy": judged, "waiting": len(pending)}
+    if late:  # withdrawn or forgotten while it was asked about: nothing of it was kept
+        counts = {**counts, "judged": judged - late, "withdrawn": withdrawn + late}
+    return {**counts, "waiting": len(keep)}
+
+
+def _write_judged(home: Path, learnt: list[tuple[dict[str, Any], set[str], list[float]]],
+                  readable: Any, now: datetime) -> int:
+    """Holding the copies lock: what the judged records taught (``outcomes.jsonl``,
+    ``usage.json``), for those recall can still read now. Returns how many it left out."""
+    from neocore.assistant import copies
+
+    live = readable(set().union(*(quoted for _, quoted, _ in learnt))) if learnt else set()
+    history = usage(home)
+    late = 0
+    for record, quoted, needed in learnt:
+        if not quoted <= live:
+            late += 1
+            continue
         for item, value in zip(record["ids"], needed, strict=True):
             for name in (item, ALL):
                 shown, total = history.get(name, [0, 0.0])
@@ -194,24 +226,28 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
             "scores": record["scores"], "needed": [round(x, 3) for x in needed],
             "learned_drop": record.get("learned_drop") or [False] * len(needed),
             "via": record.get("via") or [""] * len(needed)})
-    counts = {"judged": judged, "failed": failed, **({"withdrawn": withdrawn} if withdrawn else {})}
-    if not done:  # nothing leaves the file: it stays as it is
-        return {**counts, "waiting": len(pending)}
-    temporary = home / "usage.tmp"
-    temporary.write_text(json.dumps(history), encoding="utf-8")
-    temporary.replace(home / "usage.json")
-    with copies.held(home):  # the file as it is now: recalls made while judging stay
-        gone = Counter(_key(r) for r in done)
-        keep = []
-        for record in _lines(path):
-            if gone[_key(record)] > 0:
-                gone[_key(record)] -= 1
-                continue
-            keep.append(record)
-        temporary = home / "pending.tmp"
-        temporary.write_text("".join(json.dumps(r) + "\n" for r in keep), encoding="utf-8")
-        temporary.replace(path)
-    return {**counts, "waiting": len(keep)}
+    if len(learnt) > late:
+        temporary = home / f"usage.{os.getpid()}.tmp"
+        temporary.write_text(json.dumps(history), encoding="utf-8")
+        copies.replace(temporary, home / "usage.json")
+    return late
+
+
+def _write_pending(path: Path, done: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Holding the copies lock: ``pending.jsonl`` as it is now, less ``done``."""
+    from neocore.assistant import copies
+
+    gone = Counter(_key(r) for r in done)
+    keep = []
+    for record in _lines(path):
+        if gone[_key(record)] > 0:
+            gone[_key(record)] -= 1
+            continue
+        keep.append(record)
+    temporary = path.with_name(f"pending.{os.getpid()}.tmp")
+    temporary.write_text("".join(json.dumps(r) + "\n" for r in keep), encoding="utf-8")
+    copies.replace(temporary, path)  # a reader may have it open for a moment (Windows)
+    return keep
 
 
 def jev_needed(key: str, timeout: float = 30.0) -> Any:
@@ -221,6 +257,9 @@ def jev_needed(key: str, timeout: float = 30.0) -> Any:
     from neocore.assistant.filter import _UNTRUSTED, ENDPOINT, MODEL
 
     def ask(prompt: str, reply: str, texts: list[str]) -> list[float]:
+        from neocore import llm
+
+        llm.refuse_if_off()
         body = {
             "model": MODEL,
             "state": {"user_prompt": prompt[:3000], "assistant_reply": reply[:6000],

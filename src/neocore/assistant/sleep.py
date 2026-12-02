@@ -17,6 +17,7 @@ or teams' memories in one store): a fact in one scope never retires, or replaces
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -109,6 +110,7 @@ def reopen(rows: Callable[..., Any], inactive: set[str], home: Path, *, model: s
 
     path = home / "sleep.json"
     state = _read(path)
+    before = _before(state)
     verdicts: dict[str, list[str]] = state.get("facts", {})
     seen: set[str] = set(state.get("seen", []))
     facts, matrix = _facts(rows, inactive, model)
@@ -121,10 +123,9 @@ def reopen(rows: Callable[..., Any], inactive: set[str], home: Path, *, model: s
         if later.size and float(np.max(later)) >= tau:
             seen.discard(fact["id"])
             reopened += 1
-    state["seen"] = sorted(seen)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state), encoding="utf-8")
-    tmp.replace(path)
+    if reopened:
+        state["seen"] = sorted(seen)
+        _save(rows, path, before, state)
     return reopened
 
 
@@ -181,6 +182,7 @@ def sleep(rows: Callable[..., Any], inactive: set[str], home: Path, judge: Judge
 
     path = home / "sleep.json"
     state = _read(path)
+    before = _before(state)
     verdicts: dict[str, list[str]] = state.setdefault("facts", {})
     seen: set[str] = set(state.get("seen", []))
     # Facts offered but left out of the answer; seen after OFFERS tries, so a group the model
@@ -251,9 +253,43 @@ def sleep(rows: Callable[..., Any], inactive: set[str], home: Path, judge: Judge
                     if offered[fact_id] >= OFFERS:
                         seen.add(fact_id)
                         offered.pop(fact_id)
-    counts["hidden"] = sum(1 for verdict in verdicts.values() if verdict[0] in HIDE)
     state["seen"] = sorted(seen)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        _save(rows, path, before, state)
+    except TimeoutError:  # a forget holds the copies: the next sync judges these again
+        return {**counts, "judged": 0, "busy": counts["judged"]}
+    counts["hidden"] = sum(1 for verdict in state["facts"].values() if verdict[0] in HIDE)
     return counts
+
+
+def _before(state: dict[str, Any]) -> dict[str, Any]:
+    """What ``_save`` compares a pass's changes with: the file as the pass read it."""
+    return {"facts": dict(state.get("facts") or {}), "seen": list(state.get("seen") or []),
+            "offered": dict(state.get("offered") or {})}
+
+
+def _save(rows: Callable[..., Any], path: Path, before: dict[str, Any],
+          state: dict[str, Any]) -> None:
+    """Write ``sleep.json`` holding the copies lock a forget's last pass holds. The model may
+    have judged for minutes: a verdict taken out of the file meanwhile (a forget erased its
+    fact) stays out, and what this pass added (a verdict, a fact seen or offered) is kept only
+    on facts still held with every source live (``store.live_facts``)."""
+    from neocore.assistant import copies
+    from neocore.store import live_facts
+
+    old: dict[str, list[str]] = before["facts"]
+    verdicts: dict[str, list[str]] = state.get("facts") or {}
+    changed = {f: v for f, v in verdicts.items() if old.get(f) != v}
+    seen, offered = set(state.get("seen") or []), dict(state.get("offered") or {})
+    added = (seen - set(before["seen"])) | (set(offered) - set(before["offered"]))
+    with copies.held(path.parent):
+        dropped = set(old) - set(_read(path).get("facts") or {})
+        live = live_facts(rows, set(changed) | added | {
+            v[1] for v in changed.values() if len(v) > 1 and v[1]})
+        state["facts"] = {f: v for f, v in verdicts.items() if f not in dropped and (
+            f not in changed or (f in live and (len(v) < 2 or not v[1] or v[1] in live)))}
+        state["seen"] = sorted(f for f in seen if f not in added or f in live)
+        state["offered"] = {f: n for f, n in offered.items() if f not in added or f in live}
+        temporary = path.with_name(f"sleep.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(state), encoding="utf-8")
+        copies.replace(temporary, path)  # a reader may have it open for a moment (Windows)

@@ -623,7 +623,10 @@ def prefs_command(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     home = memory.HOME
     if args.action == "list":
-        data = prefs.settle(home) if (home / prefs.FILE).exists() else prefs.load(home)
+        try:
+            data = prefs.settle(home) if (home / prefs.FILE).exists() else prefs.load(home)
+        except TimeoutError:  # a forget holds the copies: list the rules as they stand
+            data = prefs.load(home)
         rows = [p for p in data["prefs"].values() if args.all or p["status"] in prefs.ACTIVE]
         for pref in sorted(rows, key=lambda p: (p["status"] not in prefs.ACTIVE, p["id"])):
             flags = ("pinned, " if pref.get("pinned") else "") + pref["status"]
@@ -653,6 +656,9 @@ def prefs_command(argv: list[str]) -> None:
                                   pinned={"pin": True, "unpin": False}.get(args.action))
         except KeyError:
             sys.exit(f"no learnt rule {args.id} (`neocore prefs list --all`)")
+        except TimeoutError:
+            sys.exit("another NeoCore process is busy with the local copies: run the same "
+                     "command again in a moment")
         print(json.dumps(pref, indent=1))
 
 
@@ -775,7 +781,7 @@ def forget(args: argparse.Namespace) -> None:
             dev, ids, why=args.reason or "forgotten by the user", what="forget", by="cli",
             conversations=conversations, log={"conversation": args.conversation})
     except (TimeoutError, PermissionError):
-        sys.exit(FORGET_BUSY)
+        sys.exit(inspector.busy("forget"))
     finally:
         dev.store.close()
     print(f"forgot {len(ids)} messages of {args.conversation}"
@@ -784,11 +790,7 @@ def forget(args: argparse.Namespace) -> None:
     _file_clean_line(done)
 
 
-# A forget that could not take the local copies (another NeoCore process held them too long, or
-# Windows kept a file open) stops with its messages withdrawn and its job written down: the
-# next forget, correction or background sync finishes it.
-FORGET_BUSY = ("another NeoCore process is busy with the local copies, so the forget stopped part "
-               "way: run the same command again in a moment to finish it")
+# What a forget, correction or undo that met a busy lock says: ``inspector.BUSY``.
 
 
 def _file_clean_line(done: dict[str, Any]) -> None:
@@ -877,6 +879,10 @@ def undo_command(argv: list[str]) -> None:
         sys.exit(f"no run {args.run} to undo (`neocore undo --list`)")
     except ValueError as error:
         sys.exit(str(error))
+    except (TimeoutError, PermissionError):  # it finishes a stopped forget first
+        from neocore.assistant import inspector
+
+        sys.exit(inspector.busy("undo"))
 
 
 def hygiene_command(argv: list[str]) -> None:
@@ -1099,7 +1105,7 @@ def inspect_command(argv: list[str], *, viewer: bool = False) -> None:
     except (TimeoutError, PermissionError):
         if not (ident and args.apply):
             raise
-        sys.exit(FORGET_BUSY)  # the change finishes a stopped forget first, or is one
+        sys.exit(inspector.busy(action))  # it finishes a stopped forget first, or is one
     finally:
         dev.store.close()
     if args.json:
@@ -1182,7 +1188,7 @@ def valid_command(argv: list[str]) -> None:
         try:
             with changes.run(dev, "validity: " + args.fact, by="cli"):
                 validity.set_range(dev.home, args.fact, start=args.start, until=args.until,
-                                   clear=args.clear)
+                                   clear=args.clear, rows=dev.store.rows)
         except ValueError as error:
             sys.exit(str(error))
     span = validity.ranges(dev.home, dev.store.rows, {args.fact: str(row[0]["occurred_at"])})

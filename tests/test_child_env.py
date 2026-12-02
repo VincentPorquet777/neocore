@@ -60,6 +60,7 @@ def _capture(monkeypatch: pytest.MonkeyPatch, target: Any, name: str) -> list[di
 
 def test_claude_and_codex_calls_get_no_keys(host_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _capture(monkeypatch, llm.subprocess, "run")
+    monkeypatch.delenv(llm.NO_MODEL)  # this test only: `run` is stubbed above
     for ask in (llm.claude("claude"), llm.codex("codex")):
         with pytest.raises(RuntimeError):
             ask("hi", {"type": "object"})
@@ -72,6 +73,9 @@ def test_background_sync_gets_no_keys(host_env: None, monkeypatch: pytest.Monkey
                                       tmp_path: Any) -> None:
     monkeypatch.setattr(memory, "HOME", tmp_path)
     calls = _capture(monkeypatch, subprocess, "Popen")
+    REAL_DETACHED("noop")  # the session's NEOCORE_NO_MODEL: no background process at all
+    assert calls == []
+    monkeypatch.delenv(llm.NO_MODEL)  # this test only: Popen is stubbed above
     with pytest.raises(RuntimeError):
         REAL_DETACHED("noop")
     assert not set(SECRETS) & set(calls[0]["env"])

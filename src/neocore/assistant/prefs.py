@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -75,10 +76,14 @@ def load(home: Path) -> dict[str, Any]:
 
 
 def _save(home: Path, data: dict[str, Any]) -> None:
+    """Write the file whole. The caller holds the copies lock (``copies.held``), as a forget's
+    scrub of the quotes does: a rule read before that scrub is never written back after it."""
+    from neocore.assistant import copies
+
     home.mkdir(parents=True, exist_ok=True)
-    temporary = home / (FILE + ".tmp")
+    temporary = home / f"{FILE}.{os.getpid()}.tmp"
     temporary.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(home / FILE)
+    copies.replace(temporary, home / FILE)  # a reader may have it open for a moment (Windows)
 
 
 def _log(home: Path, row: dict[str, Any]) -> None:
@@ -105,15 +110,18 @@ def record(home: Path, event: str, topic: str, *, rule: str = "", quote: str = "
         raise ValueError("topic is required")
     if event == "correction" and not rule.strip():
         raise ValueError("a correction needs the rule: what to do from now on")
+    from neocore.assistant import copies
+
     now = now or _now()
     key = topic_key(topic)
-    data = load(home)
     signal = {"at": now, "event": event, "scope": scope, "key": key, "topic": topic.strip(),
               "rule": rule.strip(), "quote": redact(quote.strip())[:500],
               "conversation": conversation or f"unknown-{now}", "by": by}
-    data["signals"].append(signal)
-    _log(home, {"at": now, "do": "signal", **{k: v for k, v in signal.items() if k != "at"}})
-    settle(home, data, now)
+    with copies.held(home):  # read, add and write as one step a forget's scrub never splits
+        data = load(home)
+        data["signals"].append(signal)
+        _log(home, {"at": now, "do": "signal", **{k: v for k, v in signal.items() if k != "at"}})
+        _settle(home, data, now)
     pref = data["prefs"].get(_pref_id(scope, key))
     if pref is None:
         count = len({s["conversation"] for s in data["signals"]
@@ -138,10 +146,18 @@ def _reached(corrections: list[dict[str, Any]], after: str) -> str:
     return ""
 
 
-def settle(home: Path, data: dict[str, Any] | None = None, now: str | None = None) -> dict[str, Any]:
-    """Recount every topic and move rules between states; saves and logs what changed."""
+def settle(home: Path, now: str | None = None) -> dict[str, Any]:
+    """Recount every topic and move rules between states; saves and logs what changed. The file
+    is read and written holding the copies lock (TimeoutError while a forget holds it)."""
+    from neocore.assistant import copies
+
+    with copies.held(home):
+        return _settle(home, load(home), now)
+
+
+def _settle(home: Path, data: dict[str, Any], now: str | None = None) -> dict[str, Any]:
+    """``settle`` on ``data``, read by a caller holding the copies lock."""
     now = now or _now()
-    data = data if data is not None else load(home)
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for signal in data["signals"]:
         groups.setdefault((signal["scope"], signal["key"]), []).append(signal)
@@ -204,17 +220,20 @@ def _move(home: Path, pref: dict[str, Any], status: str, why: str, now: str) -> 
 
 def set_flag(home: Path, pid: str, *, pinned: bool | None = None, reject: bool = False) -> dict[str, Any]:
     """``neocore prefs pin|unpin|reject``."""
-    data = load(home)
-    pref = data["prefs"].get(pid)
-    if pref is None:
-        raise KeyError(pid)
-    now = _now()
-    if pinned is not None:
-        pref["pinned"] = pinned
-        _log(home, {"at": now, "do": "pin" if pinned else "unpin", "id": pid})
-    if reject:
-        _move(home, pref, "rejected", "rejected by the user", now)
-    settle(home, data, now)
+    from neocore.assistant import copies
+
+    with copies.held(home):
+        data = load(home)
+        pref = data["prefs"].get(pid)
+        if pref is None:
+            raise KeyError(pid)
+        now = _now()
+        if pinned is not None:
+            pref["pinned"] = pinned
+            _log(home, {"at": now, "do": "pin" if pinned else "unpin", "id": pid})
+        if reject:
+            _move(home, pref, "rejected", "rejected by the user", now)
+        _settle(home, data, now)
     return data["prefs"][pid]
 
 

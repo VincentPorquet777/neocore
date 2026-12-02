@@ -27,7 +27,6 @@ import time
 import uuid
 from collections import defaultdict
 from itertools import combinations
-from pathlib import Path
 from typing import Any
 
 _DATE_LEAD = re.compile(r"^\s*(?:on|as of|by|since)\s+\d{1,2}\s+\w+\s+\d{4},?\s*", re.I)
@@ -136,18 +135,16 @@ def report(memory: Any, scope: str = "internal") -> dict[str, Any]:
             "contradiction_pairs": len(conflicts), "overlapping_rules": overlapping}
 
 
-def _verdicts(home: Path, verdicts: dict[str, list[str]]) -> None:
+def _verdicts(memory: Any, verdicts: dict[str, list[str]]) -> None:
     """Add sleep verdicts (``{fact: [status, replacing fact, when]}``), written the way sleep
-    writes its file."""
-    path = home / "sleep.json"
-    try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        state = {}
-    state.setdefault("facts", {}).update(verdicts)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state), encoding="utf-8")
-    temporary.replace(path)
+    writes its file: holding the copies lock, on facts still held with every source live."""
+    from neocore.assistant import sleep as dev_sleep
+
+    path = memory.home / "sleep.json"
+    state = dev_sleep._read(path)
+    before = dev_sleep._before(state)
+    state["facts"] = {**before["facts"], **verdicts}
+    dev_sleep._save(memory.store.rows, path, before, state)
 
 
 def merge_duplicates(memory: Any, scope: str = "internal") -> dict[str, Any]:
@@ -160,7 +157,7 @@ def merge_duplicates(memory: Any, scope: str = "internal") -> dict[str, Any]:
                 for group in found for older in group[:-1]}
     if verdicts:
         with changes.run(memory, "hygiene: merge duplicates", by="cli") as record:
-            _verdicts(memory.home, verdicts)
+            _verdicts(memory, verdicts)
             record["merged"] = len(verdicts)
     return {"merged": len(verdicts), "groups": len(found)}
 
@@ -251,7 +248,7 @@ def correct(memory: Any, ident: str, *, to: str = "", reason: str = "",
         twins = [f for f in inspector._same_claim(verdicts, [ident])
                  if (verdicts.get(f) or [""])[0] not in inspector.HIDE]
         older = inspector._replaced_by(verdicts, [ident, *twins])
-        _verdicts(memory.home, {f: ["superseded", new, now] for f in [ident, *twins, *older]})
+        _verdicts(memory, {f: ["superseded", new, now] for f in [ident, *twins, *older]})
         keys = inspector._briefings(memory.home, [ident, *twins])
         inspector._drop_briefings(memory.home, keys)
         record.update(replaced=ident, by_fact=new, _withdraw_on_undo=list(stored.values()),

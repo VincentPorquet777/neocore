@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from neocore import cli
+from neocore import cli, llm
 from neocore.assistant import importer, inspector, memory, netcheck
 
 
@@ -402,6 +402,9 @@ def test_doctor_network_names_the_hosted_relevance_scorer(
     (home / "config.json").write_text(json.dumps(
         {"relevance": "filter", "relevance_scorer": "jev", "relevance_key_file": str(key)}),
         encoding="utf-8")
+    # The scorer must try to reach its host to be counted; the check blocks every connection
+    # itself, so nothing leaves.
+    monkeypatch.delenv(llm.NO_MODEL)
     result = netcheck.check(home, scratch=tmp_path / "scratch")
     assert result["outbound"] > 0 and "openrouter.ai" in result["outbound_hosts"]
     assert any("hosted scorer" in line for line in netcheck.report(result))
@@ -955,10 +958,10 @@ def test_rows_an_older_version_stored_twice_are_all_forgotten(
     and 3, from the same export message). Forgetting either one forgets both."""
     home = tmp_path / "mem"
     question, first, second, third = _switched_back(tmp_path)
-    monkeypatch.setattr(importer, "_replace_older", lambda *args: None)  # 0.3.14
-    for export in (first, second, third):
-        importer.run("chatgpt", export, home, apply=True, out=_quiet()[1])
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:  # not monkeypatch.undo(): the conftest guard stays
+        patch.setattr(importer, "_replace_older", lambda *args: None)  # 0.3.14
+        for export in (first, second, third):
+            importer.run("chatgpt", export, home, apply=True, out=_quiet()[1])
     assert _held_900(home) == ["1", "3"]
     which = _rows(home, "SELECT evidence_id FROM evidence WHERE content LIKE '%900%' AND "
                         "json_extract(metadata_json,'$.turn_revision_id')=?", (forgotten,))[0][0]

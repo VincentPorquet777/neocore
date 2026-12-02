@@ -99,6 +99,8 @@ class _App:
                 return 404, {"error": "That item is no longer in memory."}
             except ValueError as error:
                 return 400, {"error": str(error)}
+            except (TimeoutError, PermissionError):  # another process holds the copies
+                return 409, {"error": inspector.busy(action)}
         return 404, {"error": "not found"}
 
 

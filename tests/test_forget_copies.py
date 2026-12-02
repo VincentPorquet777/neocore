@@ -817,9 +817,9 @@ def test_the_redaction_pass_keeps_bad_bytes_and_lines_appended_meanwhile(
                              .encode())
         return real_write(self, data)
 
-    monkeypatch.setattr(Path, "write_bytes", append_meanwhile)
-    memory.DevMemory(tmp_path, embedder=None).store.close()  # the first start
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:  # not monkeypatch.undo(): the conftest guard stays
+        patch.setattr(Path, "write_bytes", append_meanwhile)
+        memory.DevMemory(tmp_path, embedder=None).store.close()  # the first start
     assert len(appended) == len(files)
     for path, field in files.items():
         data = path.read_bytes()
