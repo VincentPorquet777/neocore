@@ -7,7 +7,8 @@ One SQLite file holds:
   turn and revision). Rows are never updated: a correction is a new revision of the turn.
 - ``evidence_access``: an append-only log of access decisions. The latest decision wins; a row
   with no decision is active. Revoked or forgotten evidence never reaches recall again, and
-  recall's own index drops it on the next refresh.
+  recall's own index drops it on the next refresh. A "moved" row was deleted because a later
+  revision holds the same message (``Store.move``).
 - ``branch_status``: an append-only log of conversation branches that were abandoned (an edited
   message forks a conversation; the old branch stops counting). No entry means current.
 
@@ -138,6 +139,25 @@ def _record_access(
     )
     if state == "active" and not cursor.rowcount:
         raise ValueError("forgotten evidence cannot be restored")
+
+
+def _forget_one(db: sqlite3.Connection, evidence_id: str, reason: str, by: str) -> None:
+    _record_access(db, evidence_id, "forgotten", reason, by)
+    row = db.execute(
+        "SELECT thread_id,json_extract(metadata_json,'$.conversation_branch_id'),"
+        "json_extract(metadata_json,'$.turn_id'),json_extract(metadata_json,'$.experience_role'),"
+        "json_extract(metadata_json,'$.turn_revision_id') FROM evidence "
+        "WHERE evidence_id=? AND source_type='conversation' AND json_valid(metadata_json)",
+        (evidence_id,),
+    ).fetchone()
+    if row is not None:
+        thread, branch, turn, role, revision = row
+        family = (str(thread or ""), str(branch or ""), str(turn or evidence_id), str(role or ""))
+        db.execute(
+            "INSERT OR IGNORE INTO forgotten_revisions(family_key,revision) VALUES(?,?)",
+            (revision_family_key(family), "" if revision is None else str(revision)),
+        )
+    db.execute("DELETE FROM evidence WHERE evidence_id=?", (evidence_id,))
 
 
 def erasure_pending(path: str | Path) -> bool:
@@ -285,42 +305,61 @@ class Store:
 
     def revoke(self, evidence_id: str, *, reason: str, by: str = "user") -> None:
         """Stop ``evidence_id`` (and every fact formed from it) from being recalled."""
+        self.revoke_many([evidence_id], reason=reason, by=by)
+
+    def revoke_many(self, evidence_ids: Sequence[str], *, reason: str, by: str = "user") -> None:
+        """``revoke`` for many messages in one transaction: recall stops serving all of them at
+        once."""
         with self.connection() as db:
-            _record_access(db, evidence_id, "revoked", reason, by)
+            for evidence_id in dict.fromkeys(evidence_ids):
+                _record_access(db, evidence_id, "revoked", reason, by)
 
     def restore(self, evidence_id: str, *, reason: str, by: str = "user") -> None:
         """Undo a revoke. Forgotten evidence cannot be restored: its text is gone."""
         with self.connection() as db:
             _record_access(db, evidence_id, "active", reason, by)
 
+    def move(self, evidence_ids: Sequence[str], to: str, *, reason: str, by: str) -> None:
+        """``to`` holds the same message as ``evidence_ids`` (an import stored it again as the
+        turn's next revision: a regenerated reply the chat switched back to). One row per
+        message: the older rows go, and the facts formed from them, and whether facts are formed
+        from them at all, move to ``to``. Each keeps a "moved" decision (no tombstone: its words
+        are still held), so an import walks past its revision. Nothing is recalled from it."""
+        with self.connection() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            tables = {str(r[0]) for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            for old in dict.fromkeys(evidence_ids):
+                if old == to:
+                    continue
+                _record_access(db, old, "moved", reason, by)
+                for table in ("recall_fact_sources", "recall_fact_formed"):
+                    if table in tables:  # recall's own tables, once it has made them
+                        db.execute(f"UPDATE OR IGNORE {table} SET evidence_id=? "  # noqa: S608
+                                   "WHERE evidence_id=?", (to, old))
+                        db.execute(f"DELETE FROM {table} WHERE evidence_id=?", (old,))  # noqa: S608
+                db.execute("DELETE FROM evidence WHERE evidence_id=?", (old,))
+
     def forget(self, evidence_id: str, *, reason: str, by: str = "user",
                keep_undo: bool = False) -> None:
         """Delete the text for good, keeping an audit tombstone (its hash, when and why).
         ``keep_undo``: the caller takes what was forgotten out of the undo copies itself
         (``inspector.forget_for_good`` does); otherwise they all go."""
-        with self.connection() as db:
-            # Timestamp the terminal disposition after earlier writers have finished.
-            if not db.in_transaction:
-                db.execute("BEGIN IMMEDIATE")
-            _record_access(db, evidence_id, "forgotten", reason, by)
-            row = db.execute(
-                "SELECT thread_id,json_extract(metadata_json,'$.conversation_branch_id'),"
-                "json_extract(metadata_json,'$.turn_id'),json_extract(metadata_json,'$.experience_role'),"
-                "json_extract(metadata_json,'$.turn_revision_id') FROM evidence "
-                "WHERE evidence_id=? AND source_type='conversation' AND json_valid(metadata_json)",
-                (evidence_id,),
-            ).fetchone()
-            if row is not None:
-                thread, branch, turn, role, revision = row
-                family = (
-                    str(thread or ""), str(branch or ""), str(turn or evidence_id), str(role or "")
-                )
-                db.execute(
-                    "INSERT OR IGNORE INTO forgotten_revisions(family_key,revision) VALUES(?,?)",
-                    (revision_family_key(family), "" if revision is None else str(revision)),
-                )
-            db.execute("DELETE FROM evidence WHERE evidence_id=?", (evidence_id,))
-        if self.path != ":memory:" and not keep_undo:
+        self.forget_many([evidence_id], reason=reason, by=by, keep_undo=keep_undo)
+
+    def forget_many(self, evidence_ids: Sequence[str], *, reason: str, by: str = "user",
+                    keep_undo: bool = False, batch: int = 500) -> None:
+        """``forget`` for many messages, ``batch`` to a transaction rather than one each."""
+        ids = list(dict.fromkeys(evidence_ids))
+        for start in range(0, len(ids), batch):
+            with self.connection() as db:
+                # Timestamp the terminal disposition after earlier writers have finished.
+                if not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
+                for evidence_id in ids[start:start + batch]:
+                    _forget_one(db, evidence_id, reason, by)
+        if ids and self.path != ":memory:" and not keep_undo:
             # Undo copies (``neocore.assistant.changes``) may hold text derived from what is
             # being forgotten: they go too.
             import shutil
@@ -370,9 +409,17 @@ class Store:
         if later:
             from neocore.assistant import changes
 
-            changes.log(Path(self.path).parent, {
-                "what": "erasure finished", "by": "neocore", "file_clean": True,
-                "note": "the freed pages a reader held up after a forget are erased now"})
+            home = Path(self.path).parent
+            # Only where a change log is kept (a NeoCore home: the forget's own line said the
+            # file was not clean yet), never beside a library's file. A log that cannot be
+            # written never fails the write that finished the erasure.
+            if (home / changes.LOG).exists():
+                try:
+                    changes.log(home, {
+                        "what": "erasure finished", "by": "neocore", "file_clean": True,
+                        "note": "the freed pages a reader held up after a forget are erased now"})
+                except OSError:
+                    pass
         return True
 
     def _checkpoint(self) -> bool:

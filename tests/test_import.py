@@ -888,3 +888,87 @@ def test_a_withdrawn_reply_stays_withdrawn_when_the_chat_shows_it_again(tmp_path
     assert back["new"] == 0 and back[BACK] == 1
     answer = _recall(home, question)
     assert "1,050 euros" in answer and "900 euros" not in answer
+
+
+def _switched_back(tmp_path: Path) -> tuple[str, Path, Path, Path]:
+    """A reply, regenerated, then the chat switched back to the first reply."""
+    t = MAY_1_2024
+    question = "What rent did we agree for the Porto flat?"
+    asked = [("u", None, "user", question, t),
+             ("a1", "u", "assistant", "You agreed 900 euros a month.", t + 10)]
+    both = asked + [("a2", "u", "assistant", "You agreed 1,050 euros a month.", t + 60)]
+    return (question, _export(tmp_path / "one.json", _chat("c-rent", asked, "a1")),
+            _export(tmp_path / "two.json", _chat("c-rent", both, "a2")),
+            _export(tmp_path / "three.json", _chat("c-rent", both, "a1")))
+
+
+def _held_900(home: Path) -> list[str]:
+    return [str(r["revision"]) for r in _rows(
+        home, "SELECT json_extract(metadata_json,'$.turn_revision_id') AS revision FROM evidence "
+              "WHERE content LIKE '%900%' ORDER BY revision")]
+
+
+def test_a_reply_switched_back_to_is_stored_once_and_forgetting_it_forgets_it_all(
+        tmp_path: Path) -> None:
+    """e1, e2, e3: the first reply, regenerated, then switched back to. The switch stored the
+    first reply again as revision 3 beside revision 1, two rows of one message; forgetting the
+    one shown left the other. Revision 3 replaces revision 1 now, with its fact and its formed
+    mark, and the forget takes every row made from that export message."""
+    from neocore.assistant import inspector
+
+    home = _with_model(tmp_path / "mem")
+    question, first, second, third = _switched_back(tmp_path)
+    importer.run("chatgpt", first, home, apply=True, out=_quiet()[1])
+    assert len(_offered(home)) == 2  # a background sync formed facts from both messages
+    old = _rows(home, "SELECT evidence_id FROM evidence WHERE content LIKE '%900%'")[0][0]
+    dev = memory.DevMemory(home, embedder=None)
+    fact = dev.recall_engine.add_fact("The Porto flat rent is 900 euros a month.", [old],
+                                      former="test")
+    dev.store.close()
+    importer.run("chatgpt", second, home, apply=True, out=_quiet()[1])
+    assert _offered(home) == ["You agreed 1,050 euros a month."]
+    assert importer.run("chatgpt", third, home, apply=True, out=_quiet()[1])["new"] == 1
+    assert _held_900(home) == ["3"]  # one row: the newest revision
+    now = _rows(home, "SELECT evidence_id FROM evidence WHERE content LIKE '%900%'")[0][0]
+    assert [r[0] for r in _rows(home, "SELECT evidence_id FROM recall_fact_sources WHERE "
+                                      "fact_id=?", (fact,))] == [now]
+    assert _offered(home) == []  # its facts were formed already: no second model call
+    answer = _recall(home, question)
+    assert "900 euros" in answer and "1,050 euros" not in answer
+    assert importer.run("chatgpt", third, home, apply=True, out=_quiet()[1])["new"] == 0
+    assert _held_900(home) == ["3"]
+
+    inspector.apply(home, "forget", now, reason="private")
+    assert _held_900(home) == [] and not _rows(home, "SELECT 1 FROM recall_facts WHERE "
+                                                     "fact_id=?", (fact,))
+    for export in (first, third):
+        again = importer.run("chatgpt", export, home, apply=True, out=_quiet()[1])
+        assert again["new"] == 0 and again["forgotten earlier (stay forgotten)"] == 1
+    assert _held_900(home) == [] and "900 euros" not in _recall(home, question)
+
+
+@pytest.mark.parametrize("forgotten", ["1", "3"])
+def test_rows_an_older_version_stored_twice_are_all_forgotten(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forgotten: str) -> None:
+    """A memory imported with 0.3.14 holds both rows of a reply switched back to (revisions 1
+    and 3, from the same export message). Forgetting either one forgets both."""
+    from neocore.assistant import inspector
+
+    home = tmp_path / "mem"
+    question, first, second, third = _switched_back(tmp_path)
+    monkeypatch.setattr(importer, "_replace_older", lambda *args: None)  # 0.3.14
+    for export in (first, second, third):
+        importer.run("chatgpt", export, home, apply=True, out=_quiet()[1])
+    monkeypatch.undo()
+    assert _held_900(home) == ["1", "3"]
+    which = _rows(home, "SELECT evidence_id FROM evidence WHERE content LIKE '%900%' AND "
+                        "json_extract(metadata_json,'$.turn_revision_id')=?", (forgotten,))[0][0]
+    dev = inspector.open_memory(home)
+    try:
+        assert len(inspector.plan(dev, "forget", which)["messages"]) == 2  # the plan says so
+    finally:
+        dev.store.close()
+    inspector.apply(home, "forget", which, reason="private")
+    assert _held_900(home) == []
+    assert _rows(home, "SELECT count(*) FROM evidence WHERE content LIKE '%1,050%'")[0][0] == 1
+    assert "900 euros" not in _recall(home, question)

@@ -188,7 +188,9 @@ def _states(memory: Any, ids: Iterable[str]) -> dict[str, str]:
     out = {}
     for ident in ids:
         state, by = latest.get(ident, ("active", ""))
-        if state == "forgotten" or (ident not in present and state != "active"):
+        if state == "moved":  # a later revision holds the same message (``Store.move``)
+            out[ident] = "missing"
+        elif state == "forgotten" or (ident not in present and state != "active"):
             out[ident] = "forgotten" if state == "forgotten" else "withdrawn"
         elif ident not in present:
             out[ident] = "missing"
@@ -197,6 +199,29 @@ def _states(memory: Any, ids: Iterable[str]) -> dict[str, str]:
         else:
             out[ident] = "set-aside" if state == "revoked" and by == IMPORT else "withdrawn"
     return out
+
+
+def same_export(memory: Any, ids: Iterable[str]) -> list[str]:
+    """``ids`` and every other stored row made from the same export messages in the same chat,
+    turn and role: an imported reply switched back after a regenerate was stored twice before
+    0.3.15. Forgetting or withdrawing one takes them all, so no copy of its words stays."""
+    ids = sorted(set(ids))
+    if not ids:
+        return []
+    found = {str(r["evidence_id"]) for r in _rows(
+        memory, "SELECT DISTINCT o.evidence_id FROM evidence m JOIN evidence o "
+                "ON o.thread_id=m.thread_id AND o.evidence_id<>m.evidence_id "
+                "WHERE m.evidence_id IN (SELECT value FROM json_each(?)) "
+                "AND json_valid(m.metadata_json) AND json_valid(o.metadata_json) "
+                "AND json_type(m.metadata_json,'$.source_message_ids')='array' "
+                "AND json_array_length(m.metadata_json,'$.source_message_ids')>0 "
+                "AND json_extract(o.metadata_json,'$.source_message_ids')="
+                "json_extract(m.metadata_json,'$.source_message_ids') "
+                "AND json_extract(o.metadata_json,'$.turn_id')="
+                "json_extract(m.metadata_json,'$.turn_id') "
+                "AND json_extract(o.metadata_json,'$.experience_role')="
+                "json_extract(m.metadata_json,'$.experience_role')", (_json_list(ids),))}
+    return sorted(set(ids) | found)
 
 
 def _messages(memory: Any, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -559,6 +584,7 @@ def plan(memory: Any, action: str, ident: str, *, sources: bool = True) -> dict[
     else:
         messages = _sources(memory, [ident]).get(ident, []) if sources else []
         direct = [ident]
+    messages = same_export(memory, messages)
     states = _states(memory, messages)
     messages = [m for m in messages if states.get(m) in ("active", "withdrawn", "set-aside")]
     resting = _facts_citing(memory, messages)
@@ -803,11 +829,15 @@ def _kept_wording(memory: Any, messages: Collection[str]) -> Callable[[str], boo
 
 def _rewrite_lines(path: Path, keep: Any) -> int:
     """Rewrite a JSON-lines file through ``keep(row) -> row | None``; returns lines changed.
-    Lines it keeps unchanged stay byte for byte."""
+    Lines it keeps unchanged stay byte for byte, a byte that is not UTF-8 (a write cut off)
+    included: such a byte never stops a forget."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        text = path.read_bytes().decode("utf-8", "surrogateescape")
     except OSError:
         return 0
+    lines = text.split("\n")  # only "\n": a quote may hold another line break (U+2028)
+    if lines[-1] == "":
+        lines.pop()
     out, changed = [], 0
     for line in lines:
         try:
@@ -822,10 +852,15 @@ def _rewrite_lines(path: Path, keep: Any) -> int:
         if new != row:
             changed += 1
             line = json.dumps(new, ensure_ascii=False)
+            try:
+                line.encode("utf-8", "surrogateescape")
+            except UnicodeEncodeError:  # a lone surrogate it read from an escape
+                line = json.dumps(new)
         out.append(line)
     if changed:
         temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text("".join(line + "\n" for line in out), encoding="utf-8")
+        temporary.write_bytes("".join(line + "\n" for line in out).encode(
+            "utf-8", "surrogateescape"))
         temporary.replace(path)
     return changed
 
@@ -1019,6 +1054,7 @@ def _save_job(home: Path, job: dict[str, Any]) -> None:
 def forget_plan(memory: Any, messages: Collection[str]) -> dict[str, Any]:
     """What ``forget_for_good`` would delete with ``messages``, read only (``neocore forget
     --dry-run``): the facts built on them and the same claim formed in other conversations."""
+    messages = same_export(memory, messages)
     facts = _facts_citing(memory, messages)
     verdicts = _verdicts(memory.home)
     twins = _same_claim(verdicts, facts)
@@ -1044,7 +1080,9 @@ def forget_for_good(memory: Any, messages: Collection[str], facts: Collection[st
     next one (``finish_forget``). The same claim formed from messages that stay is kept in an
     undo run of its own: ``neocore undo RUN`` brings it back."""
     # The facts and the same claim are written down before anything goes: once the messages are
-    # forgotten, nothing cites them any more to find them by.
+    # forgotten, nothing cites them any more to find them by. So are the other rows of the same
+    # export messages.
+    messages = same_export(memory, messages)
     facts = sorted(set(facts) | set(_facts_citing(memory, messages)))
     job = {"what": what, "by": by, "why": why, "messages": sorted(set(messages)),
            "facts": facts, "same_claim": _same_claim(_verdicts(memory.home), facts),
@@ -1072,7 +1110,15 @@ def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
     twins = sorted(set(job.get("same_claim") or []) | set(_same_claim(_verdicts(home), facts)))
     elsewhere = _conversations_of(memory, twins)
     texts = _fact_texts(memory, [*facts, *twins])
-    # The copies go first, while the text they may quote can still be read: a stop after this
+    why = str(job.get("why") or "")
+    states = _states(memory, messages)
+    # Recall stops serving them first, all at once: from here on a recall in another process
+    # (a hook, the serve daemon) offers none of them, so it writes no new copy of them, and a
+    # forget that stops part way leaves them withdrawn (no import or undo brings them back)
+    # until the next one finishes it.
+    memory.store.revoke_many([m for m in messages if states.get(m) in ("active", "set-aside")],
+                             reason=why, by="user")
+    # The copies go next, while the text they may quote can still be read: a stop after this
     # loses nothing, since running it again redoes every step.
     said = [m.get("content", "") for m in _messages(memory, messages).values()]
     whole = set(job.get("conversations") or [])
@@ -1086,17 +1132,19 @@ def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
         job["undo_runs_changed"] = _forget_in_undo(home, gone, whole, forgotten)
         job["undo"] = changes.keep_facts(home, engine.fact_records(twins))
         _save_job(home, job)
-    states = _states(memory, messages)
-    for evidence_id in messages:
-        if states.get(evidence_id) != "forgotten":
-            memory.store.forget(evidence_id, reason=str(job.get("why") or ""), by="user",
-                                keep_undo=True)
+    # Deleted a few hundred to a transaction, not one each.
+    memory.store.forget_many([m for m in messages if states.get(m) != "forgotten"], reason=why,
+                             by="user", keep_undo=True)
     engine.refresh()
     engine.delete_facts(facts)
     extra = cascade(memory, facts)
     everything = set(facts) | set(extra["same_claim"]) | set(twins)
     _drop_dates(home, everything)
     _drop_verdicts(home, everything)
+    # Once more, now nothing is left to recall: a copy a recall wrote while the first pass ran
+    # (one that started before the withdrawal) goes too.
+    for name, count in _scrub(home, gone, whole, forgotten).items():
+        copies[name] = copies.get(name, 0) + count
     # Never waits for another reader: what it still holds is erased once it lets go.
     clean = memory.store.settle_erasure()
     same = [{"id": t, "conversations": elsewhere.get(t, [])} for t in twins]

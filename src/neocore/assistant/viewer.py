@@ -25,7 +25,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 IDLE_SECONDS = 1800.0
-BODY_BYTES = 64_000
+BODY_BYTES = 64_000  # a longer request body: its first BODY_BYTES are read, then a 413
+READ_SECONDS = 30.0  # a request that stops sending is dropped, never holds the viewer
 HEADERS = {
     "Content-Security-Policy": (
         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
@@ -105,22 +106,26 @@ def _handler(app: _App, port_box: list[int]) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "neocore-viewer"
         sys_version = ""
+        timeout = READ_SECONDS
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return  # nothing logged: addresses carry the token
 
-        def _send(self, status: int, body: bytes, kind: str) -> None:
+        def _send(self, status: int, body: bytes, kind: str, *, close: bool = False) -> None:
             self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             for key, value in HEADERS.items():
                 self.send_header(key, value)
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(body)
 
-        def _json(self, status: int, value: Any) -> None:
+        def _json(self, status: int, value: Any, *, close: bool = False) -> None:
             self._send(status, json.dumps(value, ensure_ascii=False).encode(),
-                       "application/json; charset=utf-8")
+                       "application/json; charset=utf-8", close=close)
 
         def _allowed(self, query: dict[str, str]) -> bool:
             host = (self.headers.get("Host") or "").lower()
@@ -129,20 +134,31 @@ def _handler(app: _App, port_box: list[int]) -> type[BaseHTTPRequestHandler]:
             given = self.headers.get("X-NeoCore-Token") or query.get("t") or ""
             return hmac.compare_digest(given.encode(), app.token.encode())
 
-        def _read_body(self) -> bytes | None:
+        def _read_body(self) -> tuple[int, bytes]:
             """The request body, read before any answer, refusals included: a connection
             closed with bytes still unread is reset, and the client can lose the answer.
-            None when it is empty or over ``BODY_BYTES``."""
-            size = int(self.headers.get("Content-Length") or 0)
-            return self.rfile.read(size) if 0 < size <= BODY_BYTES else None
+            With it a refusal to give (0 when none): 413 when longer than ``BODY_BYTES`` (its
+            first ``BODY_BYTES`` are read and dropped; the connection then closes), 400 when
+            ``Content-Length`` is not a number (nothing can be read: it closes too)."""
+            given = (self.headers.get("Content-Length") or "0").strip()
+            if not (given.isascii() and given.isdigit()):
+                return 400, b""
+            size = int(given)
+            data = self.rfile.read(min(size, BODY_BYTES)) if size else b""
+            return (413 if size > BODY_BYTES else 0), data
 
         def _route(self, method: str) -> None:
             app.last = time.monotonic()
-            raw = self._read_body() if method == "POST" else None
+            refused, raw = self._read_body() if method == "POST" else (0, b"")
             parts = urlsplit(self.path)
             query = {k: v[0] for k, v in parse_qs(parts.query).items()}
             if not self._allowed(query):
-                self._json(403, {"error": "This page needs the address neocore viewer printed."})
+                self._json(403, {"error": "This page needs the address neocore viewer printed."},
+                           close=bool(refused))
+                return
+            if refused:
+                self._json(refused, {"error": "request too large" if refused == 413
+                                     else "bad request"}, close=True)
                 return
             if method == "GET" and parts.path == "/":
                 self._send(200, PAGE.encode(), "text/html; charset=utf-8")
@@ -150,7 +166,7 @@ def _handler(app: _App, port_box: list[int]) -> type[BaseHTTPRequestHandler]:
             body: dict[str, Any] = {}
             if method == "POST":
                 kind = (self.headers.get("Content-Type") or "").split(";")[0].strip()
-                if kind != "application/json" or raw is None:
+                if kind != "application/json" or not raw:
                     self._json(400, {"error": "bad request"})
                     return
                 try:

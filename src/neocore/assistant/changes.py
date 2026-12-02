@@ -224,7 +224,11 @@ def runs(home: Path) -> list[dict[str, Any]]:
 def undo(memory: Any, run_id: str) -> dict[str, Any]:
     """Take ``run_id`` back. Raises ``KeyError`` (no such run) or ``ValueError`` (a later run
     changed the same files; undo that first)."""
+    from neocore.assistant import inspector
+
     home: Path = memory.home
+    # A forget that stopped part way finishes first: an undo never restores what it withdrew.
+    inspector.finish_forget(memory)
     pending = runs(home)
     target = next((r for r in pending if r["run"] == run_id), None)
     if target is None:

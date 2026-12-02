@@ -20,7 +20,9 @@ other conversation (``neocore forget 'import:chatgpt:*'`` removes a whole source
 come from the source and a turn is always imported whole (``--since``/``--until`` included), so
 importing the same export twice adds nothing, and a message you forgot stays forgotten (one you
 withdrew stays withdrawn) whatever is imported later. A reply regenerated since the last import
-becomes the newer revision of its turn: recall serves it in place of the old one. A turn the
+becomes the newer revision of its turn: recall serves it in place of the old one. Switched
+back, the reply shown again becomes the newest revision once more, and its older row goes (one
+row per message, its facts kept). A turn the
 chat no longer shows (its prompt was edited, so it is on another branch now) is set aside:
 recall stops serving it, and an export that shows it again brings it back.
 
@@ -629,6 +631,9 @@ class Record:
     turn: str
     source_ids: list[str]
     revision: int = 1  # a later one when the turn's stored message was regenerated since
+    # Older stored revisions of the turn made from the same export messages: this one replaces
+    # them (``Store.move``), so one row holds each message.
+    replaces: list[str] = field(default_factory=list)
 
     def id_at(self, revision: int) -> str:
         return _evidence_id(self.thread, self.turn, self.role, revision)
@@ -697,7 +702,7 @@ class _Existing:
                 for evidence_id, state, by, words in self.db.execute(
                         "SELECT evidence_id,state,authorized_by,tombstone_hash FROM "
                         f"evidence_access WHERE evidence_id IN ({marks}) "
-                        "ORDER BY created_at,disposition_id", batch):
+                        "ORDER BY created_at,rowid", batch):
                     if state == "forgotten":
                         forgotten[str(evidence_id)] = str(words or "")
                     decided[str(evidence_id)] = (str(state), str(by))
@@ -714,24 +719,33 @@ class _Existing:
         in place of the old one. A forgotten latest revision stays forgotten, and so does
         anything said in its place. Words forgotten in any earlier revision of the turn stay
         forgotten too, and the messages of a withdrawn earlier revision stay withdrawn,
-        whichever branch shows them again."""
+        whichever branch shows them again. A reply switched back to after a regenerate is
+        stored as the next revision too (recall serves a turn's newest), and ``replaces`` names
+        its older rows: the import moves them into it, so one row holds each message."""
         latest: dict[int, tuple[str, list[str] | None, int]] = {}
         gone: dict[int, set[str]] = {}  # each record's forgotten revisions, by their words
         withdrawn: dict[int, list[list[str]]] = {}  # its withdrawn ones, by their messages
+        same: dict[int, list[str]] = {}  # its present or set-aside ones, from its own messages
         waiting, revision = list(range(len(stored))), 1
         while waiting:  # revision 1, then 2, ... until each record's turn has no more
             ids = {i: stored[i].id_at(revision) for i in waiting}
             present, forgotten, decided = self.split(list(ids.values()))
-            waiting = [i for i, ident in ids.items() if ident in present or ident in forgotten]
+            moved = {ident for ident, (state, _) in decided.items() if state == "moved"}
+            waiting = [i for i, ident in ids.items()
+                       if ident in present or ident in forgotten or ident in moved]
             for i in waiting:
                 ident = ids[i]
                 if ident in forgotten:
                     latest[i] = ("forgotten", None, revision)
                     gone.setdefault(i, set()).add(forgotten[ident])
                     continue
+                if ident not in present:
+                    continue  # moved into a later revision: the walk goes on past it
                 held, sources = _held(decided.get(ident)), present[ident]
                 if held == "withdrawn" and sources is not None:
                     withdrawn.setdefault(i, []).append(sources)
+                if held != "withdrawn" and sources == stored[i].source_ids:
+                    same.setdefault(i, []).append(ident)
                 latest[i] = (held, sources, revision)
             revision += 1
         states = []
@@ -744,6 +758,8 @@ class _Existing:
             if state == "new" and record.source_ids in withdrawn.get(i, ()):
                 state = "withdrawn"  # an older revision, withdrawn: no import brings it back
             record.revision = at + 1 if state == "new" else at
+            if state in ("new", "present", "aside"):
+                record.replaces = [e for e in same.get(i, []) if e != record.evidence_id]
             states.append(state)
         return states
 
@@ -911,6 +927,16 @@ def _not_connected(home: Path) -> None:
             "~/.neocore/server) and --scope set to a scope its keys read. --list works here.")
 
 
+def _replace_older(dev: Any, record: Record, to: str) -> None:
+    """One row per message: older revisions of the turn stored from the same export messages
+    (a reply switched back to after a regenerate) go into ``to``, which holds the same words,
+    with their facts (``Store.move``)."""
+    if record.replaces:
+        dev.store.move(record.replaces, to, by=IMPORT,
+                       reason="stored again as the turn's newest revision (the chat shows this "
+                              "reply again after a regenerate)")
+
+
 def _follow_branch(existing: _Existing, dev: Any, conversation: Conversation,
                    stored: list[Record], states: list[str], left_out: set[str],
                    moved: dict[str, list[str]]) -> None:
@@ -990,6 +1016,8 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
                     continue
                 if state in ("present", "aside"):
                     totals["already in memory"] += 1
+                    if dev is not None:
+                        _replace_older(dev, record, record.evidence_id)
                     continue
                 if record.role == "user" and _sha(record.text) in live:
                     totals["already captured from Claude Code"] += 1
@@ -1018,6 +1046,7 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
                 if new:
                     totals["new"] += 1
                     added_ids.append(new)
+                    _replace_older(dev, record, new)
                 else:
                     totals["already in memory"] += 1
             if dev is not None and totals["conversations"] % 200 == 0:

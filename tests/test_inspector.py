@@ -367,7 +367,8 @@ def test_the_viewer_reads_a_body_it_refuses_before_answering(tmp_path: Path) -> 
     """The guard test failed now and then: a POST refused (no token, or not JSON) was answered
     with its body unread, and a socket closed over unread bytes is reset, so the client could
     lose the answer. The handler reads the body first. Run on in-memory streams: no socket, no
-    timing."""
+    timing. A body over the limit: the limit is read, then a 413 that closes the connection; a
+    Content-Length that is not a number: a 400 that closes it, never a traceback."""
     import io
 
     w = _world(tmp_path)
@@ -380,12 +381,15 @@ def test_the_viewer_reads_a_body_it_refuses_before_answering(tmp_path: Path) -> 
         def finish(self) -> None:
             return
 
+    answers: list[bytes] = []
+
     def post(headers: dict[str, str], body: bytes) -> tuple[int, bytes]:
         head = {"Host": f"127.0.0.1:{page.port}", "Content-Length": str(len(body)), **headers}
         stream = io.BytesIO(b"POST /api/plan HTTP/1.1\r\n" + "".join(
             f"{k}: {v}\r\n" for k, v in head.items()).encode() + b"\r\n" + body)
         handler = Streams(stream, ("127.0.0.1", 0), page.server)
-        return int(handler.wfile.getvalue().split(b" ", 2)[1]), stream.read()
+        answers.append(handler.wfile.getvalue())
+        return int(answers[-1].split(b" ", 2)[1]), stream.read()
 
     body = json.dumps({"action": "forget", "id": w["b"]}).encode()
     token = {"X-NeoCore-Token": page.app.token}
@@ -393,6 +397,16 @@ def test_the_viewer_reads_a_body_it_refuses_before_answering(tmp_path: Path) -> 
         assert post({"Content-Type": "application/json"}, body) == (403, b"")
         assert post({**token, "Content-Type": "text/plain"}, body) == (400, b"")
         assert post({**token, "Content-Type": "application/json"}, body) == (200, b"")
+        assert b"Connection: close" not in answers[-1]
+        big = b"x" * (viewer.BODY_BYTES + 100)
+        json_type = {"Content-Type": "application/json"}
+        assert post({**token, **json_type}, big) == (413, b"x" * 100)
+        assert b"Connection: close" in answers[-1]
+        assert post(json_type, big) == (403, b"x" * 100)  # refused, the limit read first
+        assert b"Connection: close" in answers[-1]
+        for length in ("ten", "-5", "1e3", "+9"):
+            assert post({**token, **json_type, "Content-Length": length}, body) == (400, body)
+            assert b"Connection: close" in answers[-1]
     finally:
         page.server.server_close()
         page.app.close()
