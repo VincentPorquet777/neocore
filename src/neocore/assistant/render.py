@@ -137,8 +137,20 @@ def novel_items(
 
 # -- rendering ----------------------------------------------------------------------------------
 
-HOSTS = {"claude-code": "Claude Code", "codex": "Codex", "hermes": "Hermes", "note": "saved note"}
-ASSISTANTS = {"claude-code": "Claude", "codex": "Codex", "hermes": "Hermes", "note": "Memory"}
+HOSTS = {"claude-code": "Claude Code", "codex": "Codex", "hermes": "Hermes", "note": "saved note",
+         # ``neocore import``: conversations brought in from elsewhere.
+         "import:chatgpt": "ChatGPT (imported)", "import:claude-ai": "Claude.ai (imported)",
+         "import:claude-mem": "claude-mem (imported)"}
+ASSISTANTS = {"claude-code": "Claude", "codex": "Codex", "hermes": "Hermes", "note": "Memory",
+              "import:chatgpt": "ChatGPT", "import:claude-ai": "Claude",
+              "import:claude-mem": "claude-mem"}
+
+
+def host_of(thread_id: str) -> str:
+    """The host a conversation came from: ``claude-code:<session>`` -> ``claude-code``, and an
+    imported one keeps its source: ``import:chatgpt:<id>`` -> ``import:chatgpt``."""
+    parts = str(thread_id or "").split(":", 2)
+    return ":".join(parts[:2]) if parts[0] == "import" and len(parts) > 1 else parts[0]
 HEAD = (
     "<neocore_memory>\n"
     "Your shared memory of earlier work with this user. Use evidence for the time asked about. "
@@ -216,7 +228,7 @@ def provenance(
         "WHERE e.evidence_id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(wanted)),),
     ):
         key = str(row["evidence_id"])
-        host = str(row["thread_id"] or "").split(":", 1)[0]
+        host = host_of(str(row["thread_id"] or ""))
         turns[key] = (host, metadata_project(row["metadata_json"]))
         dates[key] = str(row["timestamp"])
     result = {key: turns[key] for key in evidence_ids if key in turns}
