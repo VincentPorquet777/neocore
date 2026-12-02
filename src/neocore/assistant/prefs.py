@@ -95,7 +95,10 @@ def record(home: Path, event: str, topic: str, *, rule: str = "", quote: str = "
            conversation: str = "", scope: str = "internal", by: str = "",
            now: str | None = None) -> dict[str, Any]:
     """Add one signal and settle every rule; returns the topic's rule (or ``{"status":
-    "noted", "signals": n}`` while it is still below ``THRESHOLD``)."""
+    "noted", "signals": n}`` while it is still below ``THRESHOLD``). The quote is kept redacted,
+    as memory keeps the message it came from: a raw token or password is never written."""
+    from neocore.assistant.memory import redact
+
     if event not in EVENTS:
         raise ValueError(f"event must be one of {', '.join(EVENTS)}")
     if not topic.strip():
@@ -106,7 +109,7 @@ def record(home: Path, event: str, topic: str, *, rule: str = "", quote: str = "
     key = topic_key(topic)
     data = load(home)
     signal = {"at": now, "event": event, "scope": scope, "key": key, "topic": topic.strip(),
-              "rule": rule.strip(), "quote": quote.strip()[:500],
+              "rule": rule.strip(), "quote": redact(quote.strip())[:500],
               "conversation": conversation or f"unknown-{now}", "by": by}
     data["signals"].append(signal)
     _log(home, {"at": now, "do": "signal", **{k: v for k, v in signal.items() if k != "at"}})

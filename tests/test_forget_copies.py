@@ -4,7 +4,8 @@ claim formed elsewhere is listed, can be previewed and undone; a correction that
 stored changes nothing; and a receipt never says "it holds" while the claim is still supplied.
 Round 2: a failed send keeps its rows findable, fragments go but shared wording stays, undo
 runs lose only what would bring the text back, and a reader never stalls a forget.
-Round 3: copies cut mid-word from a long one-paragraph message go too. No model call."""
+Round 3: copies cut mid-word from a long one-paragraph message go too. Round 4: a copy
+holding a token or password goes too, and new copies never hold one. No model call."""
 
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from neocore import cli, store
-from neocore.assistant import changes, hygiene, inspector, memory, prefs, profile, share
+from neocore.assistant import changes, hygiene, inspector, memory, outcomes, prefs, profile, share
 from tests.test_inspector import QUESTION, RIGHT, _ids, _world
 from tests.test_share import _Server
 
@@ -533,3 +534,46 @@ def test_cut_copies_of_a_long_one_paragraph_message_go_too(tmp_path: Path) -> No
     for name in (prefs.FILE, prefs.LOG):
         assert "private notes" not in (tmp_path / name).read_text(encoding="utf-8")
     assert (folder / "queue.jsonl").read_text(encoding="utf-8").splitlines() == [stays]
+
+
+TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+WITH_TOKEN = f"please use my token {TOKEN} to push the release branch to origin"
+
+
+def test_a_copy_holding_a_token_goes_and_new_copies_never_hold_it(tmp_path: Path) -> None:
+    """Round 4, findings 1 and 5: memory keeps a message redacted, so a pending check or a
+    learnt-rule quote written raw (as before 0.3.15) never matched it and kept the token after
+    the receipt said the copies were scrubbed. New copies are written redacted; raw ones
+    already on disk go too, from the message's own chat and from other chats."""
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z", WITH_TOKEN,
+                            "Pushed."))
+    user = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    outcomes.remember(tmp_path, host="codex", session="s1", prompt=WITH_TOKEN,
+                      items=[{"id": "other", "kind": "fact", "text": "Releases go out on Fridays."}],
+                      at="2026-11-14T09:00:01Z")
+    for k, chat in enumerate(("codex:s7", "codex:s8")):
+        prefs.record(tmp_path, "correction", "release pushes", rule="Ask before pushing.",
+                     quote=WITH_TOKEN, conversation=chat, now=f"2026-11-14T11:00:0{k}Z")
+        prefs.record(tmp_path, "correction", "package manager", rule="Use pnpm.",
+                     quote="always use pnpm instead of npm in this repo", conversation=chat,
+                     now=f"2026-11-14T11:00:1{k}Z")
+    names = ("pending.jsonl", prefs.FILE, prefs.LOG)
+    assert not any(TOKEN in (tmp_path / n).read_text(encoding="utf-8") for n in names)
+    raw = {name: (tmp_path / name).read_text(encoding="utf-8").replace(
+        memory.redact(WITH_TOKEN), WITH_TOKEN) for name in names}
+    raw["pending.jsonl"] += (tmp_path / "pending.jsonl").read_text(encoding="utf-8")
+    for name, text in raw.items():  # the copies as an older version wrote them: raw
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    assert all(TOKEN in (tmp_path / n).read_text(encoding="utf-8") for n in names)
+
+    scrubbed = inspector.apply(tmp_path, "forget", user, reason="secret")["change"][
+        "copies_scrubbed"]
+    assert scrubbed["pending_checks"] == 2  # the redacted copy and the raw one
+    assert scrubbed["learnt_rule_quotes"] == 3 and scrubbed["learnt_rule_log"] == 2
+    for name in names:
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert TOKEN not in text and "push the release branch" not in text
+    assert "always use pnpm instead of npm" in (tmp_path / prefs.FILE).read_text(
+        encoding="utf-8")  # an unrelated quote stays

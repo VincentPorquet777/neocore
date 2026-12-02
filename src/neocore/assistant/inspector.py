@@ -668,12 +668,14 @@ class Forgotten:
     forgotten messages' own conversations a piece needs ``WORDING`` words, so a common phrase
     never blanks an unrelated row. ``kept(words)``: whether memory that stays holds the same
     words in a row; such wording is no proof either (the copy may quote what stays), so it
-    never counts. Copies are redacted when kept: the redacted wording counts too."""
+    never counts. Memory keeps a message redacted, so a copy is also read redacted: a copy
+    written raw (a token or password in it) still quotes the message it came from."""
 
     def __init__(self, texts: Iterable[str], *, threads: Iterable[str] = (),
                  kept: Callable[[str], bool] | None = None) -> None:
         from neocore.assistant.memory import redact
 
+        self.redact = redact
         self.threads = set(threads)
         self.kept = kept
         normals = {_normal(variant) for text in {t for t in texts if t}
@@ -709,8 +711,10 @@ class Forgotten:
         own = bool(conversation) and conversation in self.threads
         key = (copy, own, unlabelled)
         if key not in self._seen:
-            self._seen[key] = self._check(_NOTE.sub("", copy) if " [= " in copy else copy,
-                                          own, unlabelled)
+            text = _NOTE.sub("", copy) if " [= " in copy else copy
+            hidden = self.redact(text)  # as memory keeps it: a raw secret never matches
+            self._seen[key] = (self._check(text, own, unlabelled)
+                               or (hidden != text and self._check(hidden, own, unlabelled)))
         return self._seen[key]
 
     def _check(self, copy: str, own: bool, unlabelled: bool) -> bool:
