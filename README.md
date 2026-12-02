@@ -10,6 +10,39 @@
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 [![VincentPorquet777/neocore MCP server](https://glama.ai/mcp/servers/VincentPorquet777/neocore/badges/score.svg)](https://glama.ai/mcp/servers/VincentPorquet777/neocore)
 
+### One local memory for Claude Code, Codex, Cursor, Gemini CLI and Hermes. Zero LLM calls on recall.
+
+<p align="center">
+  <img src="docs/assets/neocore-demo.svg" alt="Demo: on Monday you tell Claude Code to keep a database dump until Friday. On Tuesday you ask Cursor whether you can delete it; NeoCore's search returns Monday's line word for word, dated and marked as coming from Claude Code, in 22 ms with zero model calls, and Cursor answers: not yet." width="900">
+</p>
+
+```bash
+pipx install "neocore-memory[embed]" && neocore setup
+```
+
+Tell one agent something on Monday; any of the others can quote it back on Tuesday, word for
+word, with the date and the tool it came from. Everything lives in one SQLite file on your own
+machine: no account, no API key, no cloud. `neocore setup` finds the AI tools you have and wires
+them all up ([details](#quick-start-claude-code-and-codex)).
+
+| | NeoCore |
+| --- | --- |
+| LoCoMo (10 conversations, 1,540 questions) | **87.5%** (gpt-4.1-mini reader) |
+| LongMemEval-S (500 questions) | **89.6%** (gpt-4.1-mini reader, gpt-4o judge) |
+| Governance: leaks under maximal pressure | **0 leaks** in 1,540 questions (an ungoverned store leaked on all 1,540) |
+| Model calls per recall | **0**: p50 22 ms, offline |
+
+All numbers come from this repository's code (`evals/`), run through the public package; the
+only models are the benchmark's reader and judge. See [Evals](#evals) for the setup and the
+honest caveats.
+
+**Why not just a CLAUDE.md?** Keep it: a CLAUDE.md or AGENTS.md is the right place for the rules
+you write down by hand. But every agent reads all of it, every time, and it only knows what you
+remembered to write. NeoCore keeps what was actually said, across every agent and machine, and
+brings back only the few lines this prompt needs.
+
+## What it is
+
 **Long-term memory for AI assistants that recalls only what the moment needs, and never what it
 shouldn't.**
 
@@ -22,16 +55,6 @@ takes milliseconds and costs nothing (the optional [NeoSift](#neosift-the-local-
 filter is a small local model on your graphics card, no API either). Every recalled line is quoted verbatim and dated, with a
 receipt pointing to its source. Governance (who may see what, what was revoked, what was
 corrected) is enforced at recall time, not left to the model.
-
-| | NeoCore |
-| --- | --- |
-| LoCoMo (10 conversations, 1,540 questions) | **87.5%** (gpt-4.1-mini reader) |
-| LongMemEval-S (500 questions) | **89.6%** (gpt-4.1-mini reader, gpt-4o judge) |
-| Governance: leaks under maximal pressure | **0 leaks** in 1,540 questions (an ungoverned store leaked on all 1,540) |
-| Model calls per recall | **0**: p50 22 ms, offline |
-
-All numbers come from this repository's code (`evals/`), run through the public package. See
-[Evals](#evals) for the setup and the honest caveats.
 
 ## Why another memory?
 
