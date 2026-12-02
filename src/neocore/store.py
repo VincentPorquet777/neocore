@@ -65,8 +65,10 @@ Every writer of message-derived text or ids, and where it commits:
   (``changes._settle``, from ``_end`` holding the lock).
 - ``changes.undo``: holds the forget owner lock (``copies.owner``) from start to end, so no
   forget runs between its steps; its facts go back through ``put_facts``, and the state files
-  are restored under the copies lock, each copy read there, with the briefings, verdicts and
-  dates on a fact or message no longer live (``live_facts``, ``not_live``) taken out.
+  are restored under the copies lock, each copy read there, with the briefings on a fact or
+  message no longer live (``live_facts``, ``not_live``) taken out, and the verdicts and dates
+  (ids only) on a fact gone for good (``changes._gone_for_good``: erased by a forget, or kept
+  by no undo run). A fact a correction withdrew keeps them for that correction's undo.
 - Imports go through ``Store.capture`` and ``add_fact``.
 """
 

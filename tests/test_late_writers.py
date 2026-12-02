@@ -1,10 +1,11 @@
 """Late writers (``neocore.store``, "Late writers"): a writer that read a message before a forget
 or a withdrawal and commits after it never brings it back. A sync never runs the job of a
 forget another process is running; a pass still running through a forget keeps no copy its
-undo restores; an undo and a forget never run at once, and an undo restores nothing resting on
-a message no longer live; a refresh never indexes a message a forget withdrew while it read, so
-no word of it stays in the memory file; a fact, verdict, briefing or list formed meanwhile is
-never kept; the NeoSift row
+undo restores; an undo and a forget never run at once, and an undo restores no briefing resting
+on a message no longer live, and no verdict or date on a fact gone for good (a fact a correction
+withdrew keeps them for that correction's undo); a refresh never indexes a message a forget
+withdrew while it read, so no word of it stays in the memory file; a fact, verdict, briefing or
+list formed meanwhile is never kept; the NeoSift row
 of a turn not stored yet is held back once that turn is withdrawn; a judge that cannot write
 counts nothing twice; a busy lock says what stopped. And the no-model guard outlives
 ``monkeypatch.undo()``. No model call."""
@@ -31,6 +32,7 @@ from neocore.assistant import (
     outcomes,
     profile,
     share,
+    validity,
     viewer,
 )
 from neocore.assistant import sleep as dev_sleep
@@ -238,40 +240,202 @@ def test_an_undo_restoring_a_copy_holds_a_forget_off_until_it_is_done(
     assert not list(tmp_path.glob("*.undo-tmp")) and _token_facts(tmp_path) == 0
 
 
-def test_an_undo_restores_nothing_resting_on_a_message_withdrawn_since(tmp_path: Path) -> None:
-    """A withdrawal edits no undo copy. An undo restoring a briefing, sleep's verdicts and a
-    fact's dates checks each fact and message they rest on as it writes, holding the copies
-    lock: what rests on the withdrawn message stays out, the rest comes back as it was."""
+def _states_of(home: Path, names: Any) -> dict[str, Any]:
+    return {name: json.loads((home / name).read_text(encoding="utf-8")) for name in names}
+
+
+def _verdicts_and_dates(home: Path, dev: memory.DevMemory, ids: list[str],
+                        fact: str) -> tuple[dict[str, Any], str, str]:
+    """A briefing, sleep's verdicts and dates on ``fact`` (from ``ids``) and on two facts from
+    another chat (one judged ``fact``'s duplicate), then a pass that empties all three files:
+    its undo copies keep them. Returns the files as they were, the kept fact and the twin."""
+    dev.capture(memory.Turn("claude-code", "keep2", "t1", "/w", "2026-11-14T11:00:00Z",
+                            "the server logs rotate weekly on Sunday night",
+                            "Noted: logs rotate weekly, Sunday night."))
+    other = _ids(dev, "claude-code:keep2")["user"]
+    kept = dev.recall_engine.add_fact("Server logs rotate weekly.", [other], former="test")
+    twin = dev.recall_engine.add_fact("Logs rotate every week.", [other], former="test")
+    assert kept and twin
+    before = {
+        "profile.json": {
+            "internal": {"text": f"Vault code {TOKEN}.", "scopes": ["internal"],
+                         "inputs": [{"fact_id": fact, "sources": ids[:1]}]},
+            "work": {"text": "Logs rotate weekly.", "scopes": ["work"],
+                     "inputs": [{"fact_id": kept, "sources": [other]}]}},
+        "sleep.json": {"facts": {fact: ["current", ""], kept: ["current", ""],
+                                 twin: ["duplicate", fact]}, "seen": [fact, kept]},
+        "validity.json": {"facts": {fact: {"until": "2026-12-31"},
+                                    kept: {"until": "2027-01-31"}}}}
+    for name, data in before.items():
+        _replace(home / name, data)
+    with changes.run(dev, "background pass"):
+        for name in before:
+            _replace(home / name, {})
+    return before, kept, twin
+
+
+def test_an_undo_restores_no_briefing_on_a_message_withdrawn_since_but_keeps_its_dates(
+        tmp_path: Path) -> None:
+    """A withdrawal edits no undo copy. An undo restoring a briefing (text made from messages)
+    checks each fact and message it rests on as it writes, holding the copies lock: the one on
+    the withdrawn message stays out. Sleep's verdicts and a fact's dates are ids, and the fact
+    is withdrawn, not gone (the message can be restored): they come back as they were."""
     ids, fact = _vault(tmp_path)
     dev = memory.DevMemory(tmp_path, embedder=None)
     try:
-        kept = dev.recall_engine.add_fact("Server logs rotate weekly.", ids[1:], former="test")
-        twin = dev.recall_engine.add_fact("Logs rotate every week.", ids[1:], former="test")
-        before = {
-            "profile.json": {
-                "internal": {"text": f"Vault code {TOKEN}.", "scopes": ["internal"],
-                             "inputs": [{"fact_id": fact, "sources": ids[:1]}]},
-                "work": {"text": "Logs rotate weekly.", "scopes": ["work"],
-                         "inputs": [{"fact_id": kept, "sources": ids[1:]}]}},
-            "sleep.json": {"facts": {fact: ["current", ""], kept: ["current", ""],
-                                     twin: ["duplicate", fact]}, "seen": [fact, kept]},
-            "validity.json": {"facts": {fact: {"until": "2026-12-31"},
-                                        kept: {"until": "2027-01-31"}}}}
-        for name, data in before.items():
-            _replace(tmp_path / name, data)
-        with changes.run(dev, "background pass"):
-            for name in before:
-                _replace(tmp_path / name, {})
+        before, _, _ = _verdicts_and_dates(tmp_path, dev, ids, fact)
         [run] = changes.runs(tmp_path)
         dev.store.revoke(ids[0], reason="withdrawn")
         changes.undo(dev, run["run"])
     finally:
         dev.store.close()
-    after = {name: json.loads((tmp_path / name).read_text(encoding="utf-8")) for name in before}
+    after = _states_of(tmp_path, before)
+    assert after["profile.json"] == {"work": before["profile.json"]["work"]}
+    assert after["sleep.json"] == before["sleep.json"]
+    assert after["validity.json"] == before["validity.json"]
+    assert not list(tmp_path.glob("*.undo-tmp"))
+
+
+def test_an_undo_drops_the_verdicts_and_dates_of_a_fact_a_forget_erased(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A forget takes the briefing quoting it out of the undo copies; the verdicts and dates
+    there hold only ids. The undo drops those on the fact the forget erased, and a verdict
+    naming it as the fact that replaced another: it is gone for good. The rest comes back."""
+    ids, fact = _vault(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        before, kept, twin = _verdicts_and_dates(tmp_path, dev, ids, fact)
+    finally:
+        dev.store.close()
+    [run] = changes.runs(tmp_path)
+    _cli_forget(tmp_path, monkeypatch, "claude-code:old1")
+    assert fact in changes.erased(tmp_path) and _token_facts(tmp_path) == 0
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        changes.undo(dev, run["run"])
+    finally:
+        dev.store.close()
+    after = _states_of(tmp_path, before)
     assert after["profile.json"] == {"work": before["profile.json"]["work"]}
     assert after["sleep.json"] == {"facts": {kept: ["current", ""]}, "seen": [fact, kept]}
     assert after["validity.json"] == {"facts": {kept: {"until": "2027-01-31"}}}
-    assert not list(tmp_path.glob("*.undo-tmp"))
+    assert twin not in after["sleep.json"]["facts"]
+
+
+def test_an_undo_drops_the_verdicts_and_dates_of_a_fact_no_undo_run_keeps(
+        tmp_path: Path) -> None:
+    """A message withdrawn outside any run, and the index brought up to date: the facts citing
+    it are purged and no undo run keeps them, so no undo can bring them back. They are gone for
+    good like a forgotten one, and an undo restores no verdict or date on them."""
+    ids, fact = _vault(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        before, kept, _ = _verdicts_and_dates(tmp_path, dev, ids, fact)
+        [run] = changes.runs(tmp_path)
+        dev.store.revoke(ids[0], reason="withdrawn")
+        dev.recall_engine.refresh()
+        assert not dev.store.rows("SELECT 1 FROM recall_facts WHERE fact_id=?", (fact,))
+        assert fact not in changes.erased(tmp_path)
+        changes.undo(dev, run["run"])
+    finally:
+        dev.store.close()
+    after = _states_of(tmp_path, before)
+    assert after["sleep.json"] == {"facts": {kept: ["current", ""]}, "seen": [fact, kept]}
+    assert after["validity.json"] == {"facts": {kept: {"until": "2027-01-31"}}}
+
+
+def _two_chats(home: Path) -> tuple[memory.DevMemory, str, str, str]:
+    """A fact from one chat (the user's dates and a sleep verdict on it) and one from another.
+    Returns the memory, the first chat's message, its fact and the other fact."""
+    dev = memory.DevMemory(home, embedder=None)
+    dev.capture(memory.Turn("claude-code", "A", "t1", "/w", "2026-11-14T10:00:00Z",
+                            "the staging server runs postgres 15 since march",
+                            "Noted: staging is on Postgres 15."))
+    dev.capture(memory.Turn("claude-code", "B", "t1", "/w", "2026-11-14T11:00:00Z",
+                            "the backup job runs nightly at two",
+                            "Noted: nightly backups at 02:00."))
+    message = _ids(dev, "claude-code:A")["user"]
+    fact = dev.recall_engine.add_fact("Staging runs Postgres 15.", [message], former="test")
+    other = dev.recall_engine.add_fact("Backups run nightly at 02:00.",
+                                       [_ids(dev, "claude-code:B")["user"]], former="test")
+    assert fact and other
+    with changes.run(dev, "validity: " + fact, by="cli"):
+        validity.set_range(home, fact, start="2026-03-01", until="2027-01-31",
+                           rows=dev.store.rows)
+    with changes.run(dev, "sleep", by="sync"):
+        _replace(home / "sleep.json", {"facts": {fact: ["current", "", "x"],
+                                                 other: ["current", "", "x"]},
+                                       "seen": [fact, other]})
+    return dev, message, fact, other
+
+
+def _unrelated_run(dev: memory.DevMemory, other: str) -> str:
+    """A later run that changes the dates and the verdict of ``other`` only."""
+    home: Path = dev.home
+    with changes.run(dev, "validity: " + other, by="cli"):
+        validity.set_range(home, other, until="2027-06-30", rows=dev.store.rows)
+        state = json.loads((home / "sleep.json").read_text(encoding="utf-8"))
+        state["facts"][other] = ["history", "", "y"]
+        _replace(home / "sleep.json", state)
+    return str(changes.runs(home)[0]["run"])
+
+
+def test_an_undone_correction_brings_its_fact_back_with_its_dates_and_verdict(
+        tmp_path: Path) -> None:
+    """A correction withdraws a fact and keeps it for its undo (``facts_back``). An unrelated
+    run undone meanwhile restores its copies of the dates and verdicts with the ones on that
+    fact (withdrawn, not gone for good), so undoing the correction then brings the fact back
+    with the dates the user set and sleep's verdict, not without them."""
+    dev, message, fact, other = _two_chats(tmp_path)
+    dates = validity.load(tmp_path)[fact]
+    dev.store.close()
+    correction = inspector.apply(tmp_path, "correct", message, to="Staging runs Postgres 16.",
+                                 reason="upgraded")["change"]["undo"]
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        assert not dev.store.rows("SELECT 1 FROM recall_facts WHERE fact_id=?", (fact,))
+        # The correction leaves both files alone: only the unrelated undo can keep them.
+        assert {"sleep.json", "validity.json"}.isdisjoint(changes.runs(tmp_path)[0]["files"])
+        changes.undo(dev, _unrelated_run(dev, other))
+        assert validity.load(tmp_path)[fact] == dates
+        assert json.loads((tmp_path / "sleep.json").read_text(encoding="utf-8"))["facts"][
+            fact] == ["current", "", "x"]
+        changes.undo(dev, correction)
+        assert dev.store.state(message) == "active"
+        assert dev.store.rows("SELECT 1 FROM recall_facts WHERE fact_id=?", (fact,))
+    finally:
+        dev.store.close()
+    assert validity.load(tmp_path)[fact] == dates
+    verdicts = json.loads((tmp_path / "sleep.json").read_text(encoding="utf-8"))
+    assert verdicts["facts"][fact] == ["current", "", "x"] and fact in verdicts["seen"]
+    assert other not in validity.load(tmp_path)  # the unrelated run's own date is undone
+
+
+def test_an_undo_during_a_correction_still_going_keeps_the_dates_it_cannot_place(
+        tmp_path: Path) -> None:
+    """A correction still going has withdrawn its fact but written no ``run.json`` yet, so no
+    undo run on disk keeps that fact. An unrelated undo meanwhile cannot tell it from a fact
+    gone for good: it drops only what a forget erased, and the fact's dates and verdict stay
+    for the correction's undo."""
+    dev, message, fact, other = _two_chats(tmp_path)
+    try:
+        dates = validity.load(tmp_path)[fact]
+        unrelated = _unrelated_run(dev, other)
+        with changes.run(dev, "correction: message withdrawn") as record:
+            record["_facts_back"] = dev.recall_engine.fact_records([fact])
+            dev.store.revoke(message, reason="wrong")
+            dev.recall_engine.delete_facts([fact])
+            record["_withdrawn"] = [message]
+            changes.undo(dev, unrelated)
+            assert validity.load(tmp_path)[fact] == dates
+            assert fact in json.loads((tmp_path / "sleep.json").read_text(
+                encoding="utf-8"))["facts"]
+        correction = str(changes.runs(tmp_path)[0]["run"])
+        changes.undo(dev, correction)
+        assert dev.store.rows("SELECT 1 FROM recall_facts WHERE fact_id=?", (fact,))
+    finally:
+        dev.store.close()
+    assert validity.load(tmp_path)[fact] == dates
 
 
 def _raw(home: Path, word: str) -> int:

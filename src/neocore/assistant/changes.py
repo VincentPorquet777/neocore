@@ -15,8 +15,9 @@ of the undo copies whatever would bring the forgotten text back (``forget_in_und
 an undo would put back, a forgotten message to restore, briefings resting on it and learnt-rule
 quotes of it. Every other undo stays. Runs are undone newest first: a run whose files a later
 run also changed waits for that later run's undo. An undo and a forget never run at once (the
-undo holds the forget's owner lock), and a restored file keeps no briefing, verdict or date on
-a fact or message no longer live.
+undo holds the forget's owner lock). A restored file keeps no briefing resting on a fact or
+message no longer live, and no verdict or date on a fact gone for good; a fact a correction
+withdrew keeps its verdict and dates, so undoing that correction brings it back with them.
 
 A pass can still be running while a forget runs: its copies are kept from its start, its
 ``run.json`` is written when it ends. The forget edits the copies of such a run too, and first
@@ -370,7 +371,7 @@ def _undo(memory: Any, run_id: str) -> dict[str, Any]:
 def _restore_files(memory: Any, folder: Path, target: dict[str, Any]) -> None:
     """Put the run's state files back from its copies, holding the copies lock every writer of
     them holds (store.py, "Late writers"): each copy is read there, so what a forget's pass took
-    out of it stays out, and nothing resting on a fact or message no longer live is written."""
+    out of it stays out, and what must not come back is taken out (``_drop_stale``)."""
     from neocore.assistant import copies
 
     home: Path = memory.home
@@ -384,7 +385,8 @@ def _restore_files(memory: Any, folder: Path, target: dict[str, Any]) -> None:
                     state = json.loads(data)
                 except ValueError:
                     state = None
-                if isinstance(state, dict) and _drop_not_live(memory, name, state):
+                if isinstance(state, dict) and _drop_stale(memory, name, state,
+                                                           str(target["run"])):
                     data = json.dumps(state, indent=1).encode("utf-8")
                 # Replaced whole, like every writer does: a later run's link keeps its own copy.
                 temporary = home / (name + ".undo-tmp")
@@ -395,10 +397,13 @@ def _restore_files(memory: Any, folder: Path, target: dict[str, Any]) -> None:
                     temporary.unlink(missing_ok=True)
 
 
-def _drop_not_live(memory: Any, name: str, state: dict[str, Any]) -> bool:
-    """Take out of a state file's data, read from an undo copy, what rests on a fact or
-    message no longer live: briefings (``profile.json``), sleep's verdicts and a fact's dates.
-    Says whether it changed anything."""
+def _drop_stale(memory: Any, name: str, state: dict[str, Any], run_id: str) -> bool:
+    """Take out of a state file's data, read from ``run_id``'s undo copy, what must not come
+    back. A briefing (``profile.json``) is text made from messages: one resting on a fact or
+    message no longer live goes (the next sync writes it again). Sleep's verdicts and a fact's
+    dates (``sleep.json``, ``validity.json``) hold ids only, and a date is the user's own: they
+    go only with a fact gone for good (``_gone_for_good``), never with one merely withdrawn (by
+    a correction, whose undo puts the fact back). Says whether it changed anything."""
     from neocore.store import live_facts
 
     if name == "profile.json":
@@ -421,10 +426,43 @@ def _drop_not_live(memory: Any, name: str, state: dict[str, Any]) -> bool:
         named = {key: {key} | ({str(v[1])} if name == "sleep.json" and isinstance(v, list)
                                and len(v) > 1 and v[1] else set())
                  for key, v in entries.items()}
-        live = live_facts(memory.store.rows, {f for each in named.values() for f in each})
-        drop = [key for key, each in named.items() if each - live]
+        gone = _gone_for_good(memory, {f for each in named.values() for f in each}, run_id)
+        drop = [key for key, each in named.items() if each & gone]
     else:
         return False
     for key in drop:
         entries.pop(key)
     return bool(drop)
+
+
+def _gone_for_good(memory: Any, ids: Collection[str], run_id: str) -> set[str]:
+    """Of these fact ids, those no undo can bring back. Read while the undo holds the forget
+    owner lock (no forget runs meanwhile) and the copies lock: facts not in the memory that a
+    forget erased (``erased.jsonl``), or that no undo run other than ``run_id`` (the one being
+    undone, whose folder goes) keeps in its ``facts_back``. A fact a correction withdrew is in
+    that correction's ``facts_back``, so it is not gone. While a pass is still going (a folder
+    with no ``run.json`` yet: a correction in another process) what it withdrew is not written
+    down yet, so then only what a forget erased counts."""
+    wanted = sorted({str(i) for i in ids if i})
+    if not wanted:
+        return set()
+    home: Path = memory.home
+    held = {str(r["fact_id"]) for r in memory.store.rows(
+        "SELECT fact_id FROM recall_facts WHERE fact_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(wanted),))}
+    missing = set(wanted) - held
+    if not missing:
+        return set()
+    gone = missing & erased(home)
+    kept: set[str] = set()
+    folder = home / UNDO
+    for path in folder.iterdir() if folder.is_dir() else []:
+        if not path.is_dir() or path.name == run_id:
+            continue
+        try:
+            record = json.loads((path / "run.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return gone
+        kept |= {str(fact.get("fact_id")) for fact in record.get("facts_back") or []
+                 if isinstance(fact, dict)}
+    return gone | (missing - kept)
