@@ -10,9 +10,11 @@ each undo. Learnt-rule changes have their own log (``preferences.log.jsonl``);
 changed (``sleep.json``, ``profile.json``, ``lessons.json``, ``preferences.json``) return to how
 they were before it, from the copies kept in ``undo/RUN/``. A message a correction withdrew
 (``neocore correct``) is restored, with the facts that rested on it. What you said to your AIs
-(the turns) is never deleted by an undo: ``neocore forget`` deletes those for good, and it also deletes every
-undo copy, since a copy may hold text derived from what is being forgotten. Runs are undone
-newest first: a run whose files a later run also changed waits for that later run's undo.
+(the turns) is never deleted by an undo: ``neocore forget`` deletes those for good, and takes out
+of the undo copies whatever would bring the forgotten text back (``forget_in_undo``): the facts
+an undo would put back, a forgotten message to restore, briefings resting on it and learnt-rule
+quotes of it. Every other undo stays. Runs are undone newest first: a run whose files a later
+run also changed waits for that later run's undo.
 """
 
 from __future__ import annotations
@@ -22,14 +24,14 @@ import json
 import os
 import shutil
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 LOG = "changes.jsonl"
-UNDO = "undo"  # Store.forget deletes this folder (see neocore.store)
+UNDO = "undo"  # Store.forget deletes this folder unless told the caller cleans it
 STATE_FILES = ("sleep.json", "profile.json", "lessons.json", "preferences.json",
                "validity.json")
 KEEP_RUNS = 30
@@ -123,6 +125,83 @@ def run(memory: Any, what: str, by: str = "neocore") -> Iterator[dict[str, Any]]
             _prune(home)
 
 
+def keep_facts(home: Path, facts_back: list[dict[str, Any]]) -> str:
+    """An undo for facts deleted outside a run: forget's cascade to the same claim formed from
+    messages that stay. ``undo`` puts them back; nothing else. Returns the run id, or ""."""
+    if not facts_back:
+        return ""
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f") + "-" + uuid.uuid4().hex[:6]
+    folder = home / UNDO / run_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "run.json").write_text(json.dumps(
+        {"run": run_id, "facts": [], "files": [], "absent": [], "withdrawn": [],
+         "facts_back": facts_back, "withdraw_on_undo": []}), encoding="utf-8")
+    _prune(home)
+    return run_id
+
+
+def forget_in_undo(home: Path, gone: Collection[str], quotes: Callable[[str], bool],
+                   edits: dict[str, Callable[[Any, set[str]], bool]]) -> list[str]:
+    """After a forget, take out of every undo run what would bring the forgotten text back,
+    and nothing else. ``gone``: the forgotten message and fact ids; ``quotes(text)``: a text
+    quotes what was forgotten; ``edits``: for a state file's copy, a function that takes out of
+    its data what rests on ``gone`` or quotes it, and says whether it changed anything. Facts
+    an undo would put back go when they are forgotten, cite a forgotten message or quote one
+    (and what rests on them goes too); a forgotten message is never restored or withdrawn
+    again. A run left with nothing to undo goes. Returns the runs changed."""
+    folder = home / UNDO
+    records = {}
+    for path in sorted(folder.iterdir()) if folder.is_dir() else []:
+        try:
+            records[path] = json.loads((path / "run.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    gone = set(gone)
+    gone |= {str(fact.get("fact_id")) for record in records.values()
+             for fact in record.get("facts_back") or [] if _brings_back(fact, gone, quotes)}
+    changed = []
+    for path, record in records.items():
+        before = json.dumps(record, sort_keys=True)
+        record["facts_back"] = [fact for fact in record.get("facts_back") or []
+                                if not _brings_back(fact, gone, quotes)]
+        for key in ("withdrawn", "withdraw_on_undo"):
+            record[key] = [e for e in record.get(key) or [] if e not in gone]
+        # Every copy kept: also those of files the run left alone (links, but still on disk).
+        edited = [name for name, edit in edits.items() if _edit_copy(path / name, edit, gone)]
+        if json.dumps(record, sort_keys=True) == before and not edited:
+            continue
+        changed.append(str(record.get("run") or path.name))
+        if any(record.get(k) for k in ("facts", "files", "withdrawn", "facts_back",
+                                       "withdraw_on_undo")):
+            (path / "run.json").write_text(json.dumps(record), encoding="utf-8")
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+    return changed
+
+
+def _brings_back(fact: Any, gone: set[str], quotes: Callable[[str], bool]) -> bool:
+    if not isinstance(fact, dict):
+        return False
+    cited = {str(s) for s in fact.get("sources") or []}
+    return str(fact.get("fact_id")) in gone or bool(cited & gone) or quotes(
+        str(fact.get("text") or ""))
+
+
+def _edit_copy(copy: Path, edit: Callable[[Any, set[str]], bool], gone: set[str]) -> bool:
+    """Edit one kept copy. It is written anew, never in place: it may be a hard link to the
+    live file or to another run's copy."""
+    try:
+        data = json.loads(copy.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not edit(data, gone):
+        return False
+    temporary = copy.with_name(copy.name + ".tmp")
+    temporary.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    os.replace(temporary, copy)
+    return True
+
+
 def _prune(home: Path) -> None:
     runs = sorted(p for p in (home / UNDO).iterdir() if p.is_dir()) if (home / UNDO).is_dir() \
         else []
@@ -179,6 +258,8 @@ def undo(memory: Any, run_id: str) -> dict[str, Any]:
     result = {"what": "undo", "run": run_id, "facts_deleted": deleted,
               "files_restored": target["files"]}
     if withdrawn:
-        result.update(messages_restored=len(withdrawn), facts_restored=back)
+        result.update(messages_restored=len(withdrawn))
+    if withdrawn or back:
+        result.update(facts_restored=back)
     log(home, result)
     return result

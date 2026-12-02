@@ -6,7 +6,7 @@ check. Everything reads the memory file and the state files beside it.
 - **Answers log** (``answers.jsonl`` in the memory folder): each recall that supplied something is
   noted by ``DevMemory.recall``: when, which host and chat, the question (redacted, cut to
   ``PROMPT_CHARACTERS``) and the ids it supplied (message ids with character ranges, fact ids,
-  the briefing). Never the memory text. ``"answer_log": false`` in ``config.json`` turns it off.
+  the briefing with a digest of what it said). Never the memory text. ``"answer_log": false`` in ``config.json`` turns it off.
   Forgetting a message also clears any logged question that quotes it.
 - **Explain** (``explain``): for one answer or a question, every supplied item with where it came
   from (conversation, host, project, date, message id, state) and what was built on it: the facts
@@ -26,14 +26,22 @@ check. Everything reads the memory file and the state files beside it.
     never resurfaces as current. With forget there is no correction: they are listed for review.
   * briefings resting on a withdrawn fact are removed (the next sync writes them again from what
     is left); with forget, date ranges and the local copies that may quote the text go too
-    (pending outcome checks, the opt-in NeoSift share queue, the answers log, learnt-rule quotes).
+    (pending outcome checks, the opt-in NeoSift share queue and an interrupted send's batch, the
+    answers log, learnt-rule quotes and their log), the undo runs lose what would bring it
+    back (their other contents, and every other run, stay), and the memory file's freed pages
+    are overwritten: at once, or as soon as another program reading the file lets go of it
+    (the receipt's ``file_clean`` says which).
 
   A correction withdraws (reversible: ``neocore undo RUN``); forget deletes for good, keeping only
-  the audit tombstone (hash, time, reason) the store keeps for every forgotten message.
+  the audit tombstone (hash, time, reason) the store keeps for every forgotten message. The same
+  claim formed in other conversations gets an undo run of its own, since only its wording
+  matched. A forget is written down first (ids only): if it stops part way, the next one
+  finishes it.
 - **Receipt** (``apply`` with a question): the same question is recalled before the change and
   again after it from a reopened memory file whose index was brought up to date the way ``sync``
   does it. The receipt lists before and after, and ``holds`` is true only when no withdrawn or
-  forgotten id comes back and the withdrawn wording is not delivered from anywhere else.
+  forgotten id comes back, the withdrawn wording is not delivered from anywhere else and no
+  message a fact came from (kept in memory) is still supplied.
 
 What NeoCore cannot verify is said so, never claimed: summaries a host keeps on its own (Hermes),
 text a chat already holds in its window, exports and backups made earlier, and a shared memory
@@ -42,12 +50,14 @@ server this machine sends to.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -386,20 +396,49 @@ def _excerpt_node(memory: Any, evidence_id: str, spans: list[list[int]] | None) 
     return node
 
 
-def _briefing_node(memory: Any, scope_key: str) -> dict[str, Any]:
-    from neocore.assistant import profile
+def briefing_digest(text: str) -> str:
+    """Names the briefing a recall delivered, for the answers log (which never keeps text)."""
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
+
+def _briefing_node(memory: Any, scope_key: str, digest: str = "") -> dict[str, Any]:
+    """The briefing as recall sends it: the profile text while it is current (withheld, it is
+    not sent and not shown) and the learnt rules. ``digest``: what the logged answer received,
+    to say whether it has changed since."""
+    from neocore.assistant import prefs, profile, render
+
+    scopes = scope_key.split(",")
     entry = profile._read(memory.home).get(scope_key) or {}
     inputs = [str(i.get("fact_id")) for i in entry.get("inputs") or [] if isinstance(i, dict)]
-    current = profile.get(memory.home, scope_key.split(","), rows=memory.store.rows,
-                          fact_support=memory.recall_engine.fact_support) if entry else ""
-    return {"kind": "briefing", "id": "profile:" + scope_key,
-            "state": "current" if current else ("withheld" if entry else "gone"),
-            "text": str(entry.get("text") or "")[:EXCERPT_CHARACTERS],
-            "written_at": str(entry.get("at") or entry.get("built_at") or ""),
-            "facts_used": len(inputs),
-            "note": "Written by your own model from the facts at the last sync. NeoCore withholds "
-                    "it as soon as any fact it used changes."}
+    current = profile.get(memory.home, scopes, rows=memory.store.rows,
+                          fact_support=memory.recall_engine.fact_support) \
+        if entry and memory.config.get("profile", True) else ""
+    rules = prefs.active(memory.home, scopes)
+    profile_state = "current" if current else ("withheld" if entry else "gone")
+    node: dict[str, Any] = {
+        "kind": "briefing", "id": "profile:" + scope_key,
+        # Labelled by its written part when there is one: rules alone never make a withheld
+        # profile look sent.
+        "state": profile_state if entry or not rules else "current",
+        "profile_state": profile_state, "profile_sent": bool(current),
+        "text": current[:EXCERPT_CHARACTERS],  # only what is sent
+        "learnt_rules": [{"id": p["id"], "topic": p.get("topic", ""), "rule": p.get("rule", ""),
+                          "status": p.get("status", "")} for p in rules[:prefs.SHOWN]],
+        "written_at": str(entry.get("at") or entry.get("built_at") or ""),
+        "facts_used": len(inputs),
+        "note": "Written by your own model from the facts at the last sync, with the rules "
+                "learnt from your corrections. NeoCore withholds the written part as soon as any "
+                "fact it used changes."}
+    if profile_state == "withheld":
+        node["note"] = ("The written part is withheld (a fact it used changed), so it is not "
+                        "sent and not shown: " + ("only the learnt rules are sent."
+                                                  if rules else "nothing of it is sent."))
+    if digest:
+        joined = "\n\n".join(p for p in (current, prefs.block(memory.home, scopes)) if p)
+        if memory.config.get("normalize_request_text", True):
+            joined = render.normalize_request(joined)[0]
+        node["changed_since"] = briefing_digest(joined) != digest
+    return node
 
 
 def explain(memory: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -422,7 +461,8 @@ def explain(memory: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             node["why_records"] = _related_why(memory.home, node.get("text", ""))
             out.append(node)
         elif kind == "briefing":
-            out.append(_briefing_node(memory, ident.split(":", 1)[1] if ":" in ident else ident))
+            out.append(_briefing_node(memory, ident.split(":", 1)[1] if ":" in ident else ident,
+                                      str(item.get("sha256") or "")))
     return out
 
 
@@ -562,7 +602,9 @@ def plan(memory: Any, action: str, ident: str, *, sources: bool = True) -> dict[
         review.append({"ids": partners, "why": "the other side of the same turn stays in memory; "
                                                "correct or forget it too if it repeats the claim"})
     if kind == "fact" and not sources:
-        review.append({"ids": _sources(memory, [ident]).get(ident, []),
+        kept = _sources(memory, [ident]).get(ident, [])
+        out["kept_sources"] = kept  # the receipt checks they are not still supplied
+        review.append({"ids": kept,
                        "why": "the messages this fact came from stay in memory and can still "
                               "be recalled word for word"})
     return out
@@ -609,21 +651,150 @@ def _normal(text: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", text.casefold()))
 
 
-def _quotes(copy: str, texts: Collection[str]) -> bool:
-    """``copy`` holds (part of) one of ``texts``: one contains the other, ignoring spacing,
-    case and punctuation; at least 12 characters."""
-    mine = _normal(copy)
-    if len(mine) < 12:
-        return False
-    for text in texts:
-        theirs = _normal(text)
-        if len(theirs) >= 12 and (theirs in mine or mine in theirs):
+WORDING = 6  # words a shared wording needs to count as a quote outside the forgotten chats
+_NOTE = re.compile(r" \[= [^\]\n]*\]")  # the date notes recall adds to excerpts: " [= 1 May 2026]"
+
+
+class Forgotten:
+    """The forgotten texts, each normalised once (ignoring spacing, case, punctuation and
+    recall's date notes), with an index of their first words and a filter of every run of
+    ``WORDING`` words in them, so checking a copy costs about as much as reading the copy,
+    however many texts were forgotten.
+
+    A copy (at least 12 characters) quotes them when it holds a whole forgotten text, or when
+    it, or one of its lines, is a piece of one: a quote taken from it, a copy kept cut (even
+    mid-word), an excerpt (recall's excerpts are lines, often reordered). Sharing a line with
+    one is no proof (a copy holding a common line is not a copy of the text). Outside the
+    forgotten messages' own conversations a piece needs ``WORDING`` words, so a common phrase
+    never blanks an unrelated row. ``kept(words)``: whether memory that stays holds the same
+    words in a row; such wording is no proof either (the copy may quote what stays), so it
+    never counts. Memory keeps a message redacted, so a copy is also read redacted: a copy
+    written raw (a token or password in it) still quotes the message it came from."""
+
+    def __init__(self, texts: Iterable[str], *, threads: Iterable[str] = (),
+                 kept: Callable[[str], bool] | None = None) -> None:
+        from neocore.assistant.memory import redact
+
+        self.redact = redact
+        self.threads = set(threads)
+        self.kept = kept
+        normals = {_normal(variant) for text in {t for t in texts if t}
+                   for variant in {text, redact(text)}}  # a word never crosses a line
+        normals = sorted(n for n in normals if len(n) >= 12)
+        # Each text with a space at either end, one per line: a piece never spans two.
+        self.blob = "\n".join(f" {n} " for n in normals)
+        self.heads: dict[str, list[tuple[int, int, int]]] = {}  # first words -> (start, size,
+        start = 1                                                 # word count) in the blob
+        # A one-hash Bloom filter of every run of WORDING words in a row, 16 to 32 bits each
+        # (a few percent of false hits per run, far fewer per piece of several runs).
+        runs = sum(max(0, n.count(" ") + 2 - WORDING) for n in normals)
+        mask = self._mask = (1 << max(16, (16 * runs).bit_length())) - 1
+        bits = self._bits = bytearray((mask + 1) >> 3)
+        for normal in normals:
+            words = normal.split()
+            self.heads.setdefault(" ".join(words[:3]), []).append((start, len(normal), len(words)))
+            start += len(normal) + 3
+            for run in zip(*(words[k:] for k in range(WORDING))):
+                bit = hash(run) & mask
+                bits[bit >> 3] |= 1 << (bit & 7)
+        self._seen: dict[tuple[str, bool, bool], bool] = {}
+        self._distinct: dict[str, bool] = {}
+
+    def _marked(self, run: list[str]) -> bool:
+        bit = hash(tuple(run)) & self._mask
+        return bool(self._bits[bit >> 3] & (1 << (bit & 7)))
+
+    def quotes(self, copy: str, *, conversation: str = "", unlabelled: bool = False) -> bool:
+        """``copy`` quotes forgotten text. ``conversation``: where the copy was written (its own
+        chat lowers the bar). ``unlabelled``: a copy with no ids to find it by (share rows
+        queued before rows carried them): a whole forgotten text counts at any length."""
+        own = bool(conversation) and conversation in self.threads
+        key = (copy, own, unlabelled)
+        if key not in self._seen:
+            text = _NOTE.sub("", copy) if " [= " in copy else copy
+            hidden = self.redact(text)  # as memory keeps it: a raw secret never matches
+            self._seen[key] = (self._check(text, own, unlabelled)
+                               or (hidden != text and self._check(hidden, own, unlabelled)))
+        return self._seen[key]
+
+    def _check(self, copy: str, own: bool, unlabelled: bool) -> bool:
+        lines = [line for line in map(_normal, copy.splitlines()) if line]
+        mine = " ".join(lines)  # the whole copy normalised: a word never crosses a line
+        if len(mine) < 12 or not self.blob:
+            return False
+        if any(self._proof(text) for text in self._held(mine, own or unlabelled)):
             return True
-    return False
+        for piece in {mine, *lines}:
+            wording = self._inside(piece, own) if len(piece) >= 12 else ""
+            if wording and self._proof(wording):
+                return True
+        return False
+
+    def _held(self, mine: str, short: bool) -> Iterator[str]:
+        """The forgotten texts ``mine`` holds whole, word for word. ``short``: also those under
+        ``WORDING`` words."""
+        words = mine.split()
+        start = 0
+        for i in range(len(words)):
+            for size in (1, 2, 3) if short else (3,):
+                for at, length, count in self.heads.get(" ".join(words[i:i + size]), ()):
+                    end = start + length
+                    if ((short or count >= WORDING) and end <= len(mine)
+                            and (end == len(mine) or mine[end] == " ")
+                            and self.blob.startswith(mine[start:end], at)):
+                        yield mine[start:end]
+            start += len(words[i]) + 1
+
+    def _inside(self, piece: str, own: bool) -> str:
+        """The wording that makes ``piece`` part of a forgotten text, or "". Whole words: the
+        piece itself. A copy kept cut (logs cut long text by characters, mid-word) may start or
+        end with part of a word: then its inner words, ``WORDING`` at least, are the wording,
+        and only they are put to the proof. Outside the forgotten chats a piece needs
+        ``WORDING`` words, and the filter rules out nearly every other piece without reading
+        the texts."""
+        words = piece.split()
+        if len(words) < WORDING and not own:
+            return ""
+        if self._runs(words) and f" {piece} " in self.blob:
+            return piece
+        inner = words[1:-1]
+        if len(inner) >= WORDING and self._runs(inner) and piece in self.blob:
+            return " ".join(inner)
+        return ""
+
+    def _runs(self, words: list[str]) -> bool:
+        """Every run of ``WORDING`` words in ``words`` may be in a forgotten text."""
+        return all(self._marked(words[i:i + WORDING]) for i in range(len(words) - WORDING + 1))
+
+    def _proof(self, wording: str) -> bool:
+        """Wording memory keeps elsewhere proves nothing."""
+        if self.kept is None:
+            return True
+        if wording not in self._distinct:
+            self._distinct[wording] = not self.kept(wording)
+        return self._distinct[wording]
+
+
+def _kept_wording(memory: Any, messages: Collection[str]) -> Callable[[str], bool]:
+    """Whether a message that stays (any but ``messages``) holds these words in a row."""
+    gone = {int(r[0]) for r in _rows(
+        memory, "SELECT rowid FROM evidence WHERE evidence_id IN (SELECT value FROM json_each(?))",
+        (_json_list(messages),))}
+
+    def kept(words: str) -> bool:
+        try:
+            found = _rows(memory, "SELECT rowid FROM evidence_fts WHERE evidence_fts MATCH ? "
+                                  "LIMIT ?", ('"' + words + '"', len(gone) + 1))
+        except sqlite3.Error:
+            return False  # no index to ask: the wording counts
+        return any(int(r[0]) not in gone for r in found)
+
+    return kept
 
 
 def _rewrite_lines(path: Path, keep: Any) -> int:
-    """Rewrite a JSON-lines file through ``keep(row) -> row | None``; returns lines changed."""
+    """Rewrite a JSON-lines file through ``keep(row) -> row | None``; returns lines changed.
+    Lines it keeps unchanged stay byte for byte."""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -641,7 +812,8 @@ def _rewrite_lines(path: Path, keep: Any) -> int:
             continue
         if new != row:
             changed += 1
-        out.append(json.dumps(new, ensure_ascii=False))
+            line = json.dumps(new, ensure_ascii=False)
+        out.append(line)
     if changed:
         temporary = path.with_suffix(path.suffix + ".tmp")
         temporary.write_text("".join(line + "\n" for line in out), encoding="utf-8")
@@ -649,50 +821,134 @@ def _rewrite_lines(path: Path, keep: Any) -> int:
     return changed
 
 
-def scrub_copies(home: Path, ids: Collection[str], texts: Collection[str]) -> dict[str, int]:
-    """Remove local copies that may quote forgotten text: pending outcome checks naming these
-    ids, NeoSift share-queue rows quoting the text, logged questions quoting it, learnt-rule
-    quotes quoting it. Ids alone (no text) stay in logs."""
-    from neocore.assistant import prefs, share
+def _chat(row: dict[str, Any]) -> str:
+    host, session = str(row.get("host") or ""), str(row.get("session") or "")
+    return f"{host}:{session}" if host and session else ""
 
-    ids = set(ids)
-    texts = [t for t in texts if t]
+
+def scrub_copies(home: Path, ids: Collection[str], texts: Collection[str], *,
+                 threads: Collection[str] = (), conversations: Collection[str] = (),
+                 kept: Callable[[str], bool] | None = None) -> dict[str, int]:
+    """Remove local copies that may hold forgotten text: pending outcome checks, NeoSift
+    share-queue rows (``queue.jsonl`` and an interrupted send's ``queue.sending``), logged
+    questions and learnt-rule quotes. A copy is matched by the ids and the conversation it
+    carries first (``conversations``: forgotten whole), by its wording (``Forgotten``)
+    otherwise. ``threads``: the forgotten messages' conversations; ``kept``: see
+    ``Forgotten``. Ids alone stay in logs."""
+    whole = set(conversations)
+    forgotten = Forgotten(texts, threads=set(threads) | whole, kept=kept)
+    return _scrub(home, set(ids), whole, forgotten)
+
+
+def _scrub(home: Path, ids: set[str], whole: set[str], forgotten: Forgotten) -> dict[str, int]:
+    from neocore.assistant import share
+
     counts: dict[str, int] = {}
 
     def pending(row: dict[str, Any]) -> dict[str, Any] | None:
-        if ids & {str(i) for i in row.get("ids") or []}:
+        chat = _chat(row)
+        if chat in whole or ids & {str(i) for i in row.get("ids") or []}:
             return None
-        if any(_quotes(str(t), texts) for t in row.get("texts") or []):
+        if forgotten.quotes(str(row.get("prompt") or ""), conversation=chat):
+            return None
+        if any(forgotten.quotes(str(t)) for t in row.get("texts") or []):
             return None
         return row
 
     counts["pending_checks"] = _rewrite_lines(home / "pending.jsonl", pending)
 
     def queued(row: dict[str, Any]) -> dict[str, Any] | None:
-        parts = [str(row.get("prompt") or ""), str(row.get("user_before") or ""),
-                 str(row.get("reply_before_end") or ""),
-                 *(str(i.get("text") or "") for i in row.get("items") or [] if isinstance(i, dict))]
-        return None if any(_quotes(p, texts) for p in parts) else row
+        said = [str(row.get(k) or "") for k in ("prompt", "user_before", "reply_before_end")]
+        local = row.get("local")
+        if not isinstance(local, dict):  # queued before rows carried their ids: wording only
+            items = [str(i.get("text") or "") for i in row.get("items") or []
+                     if isinstance(i, dict)]
+            return None if any(forgotten.quotes(p, unlabelled=True)
+                               for p in said + items) else row
+        chat = str(local.get("conversation") or "")
+        if chat in whole or ids & {str(i) for i in local.get("ids") or []}:
+            return None
+        return None if any(forgotten.quotes(p, conversation=chat) for p in said) else row
 
-    counts["share_queue"] = _rewrite_lines(share.folder(home) / "queue.jsonl", queued)
+    counts["share_queue"] = sum(_rewrite_lines(share.folder(home) / name, queued)
+                                for name in ("queue.jsonl", "queue.sending"))
 
     def logged(row: dict[str, Any]) -> dict[str, Any]:
-        if _quotes(str(row.get("prompt") or ""), texts):
+        chat = _chat(row)
+        prompt = str(row.get("prompt") or "")
+        if prompt and (chat in whole or forgotten.quotes(prompt, conversation=chat)):
             return {**row, "prompt": "", "prompt_forgotten": True}
         return row
 
     counts["answers_log"] = sum(_rewrite_lines(home / name, logged)
                                 for name in (LOG, LOG + ".1"))
-    data = prefs.load(home)
-    quoted = 0
-    for signal in data.get("signals", []):
-        if signal.get("quote") and _quotes(str(signal["quote"]), texts):
-            signal["quote"] = ""
-            quoted += 1
-    if quoted:
-        prefs._save(home, data)
-    counts["learnt_rule_quotes"] = quoted
+    counts.update(_scrub_quotes(home, forgotten, whole))
     return counts
+
+
+def _quoted(row: dict[str, Any], forgotten: Forgotten, whole: Collection[str]) -> bool:
+    """A learnt-rule signal or log row quoting forgotten text."""
+    quote, chat = str(row.get("quote") or ""), str(row.get("conversation") or "")
+    return bool(quote) and (chat in whole or forgotten.quotes(quote, conversation=chat))
+
+
+def _blank_quotes(data: Any, forgotten: Forgotten, whole: Collection[str]) -> int:
+    """In learnt rules' data (``preferences.json``, or an undo copy of it): each signal's quote
+    and the copy a rule keeps of its latest one. Returns the quotes blanked."""
+    if not isinstance(data, dict):
+        return 0
+    gone: set[str] = set()
+    blanked = 0
+    for signal in data.get("signals") or []:
+        if isinstance(signal, dict) and _quoted(signal, forgotten, whole):
+            gone.add(str(signal["quote"]))
+            signal["quote"] = ""
+            blanked += 1
+    kept = {str(s.get("quote")) for s in data.get("signals") or []
+            if isinstance(s, dict) and s.get("quote")}
+    for pref in (data.get("prefs") or {}).values():
+        quote = str(pref.get("quote") or "") if isinstance(pref, dict) else ""
+        if quote and quote not in kept and (quote in gone or forgotten.quotes(quote)):
+            pref["quote"] = ""
+            blanked += 1
+    return blanked
+
+
+def _scrub_quotes(home: Path, forgotten: Forgotten, whole: Collection[str]) -> dict[str, int]:
+    """Learnt-rule quotes, and the rules' log (``preferences.log.jsonl``)."""
+    from neocore.assistant import prefs
+
+    data = prefs.load(home)
+    blanked = _blank_quotes(data, forgotten, whole)
+    if blanked:
+        prefs._save(home, data)
+    log = _rewrite_lines(home / prefs.LOG, lambda row: {**row, "quote": ""}
+                         if _quoted(row, forgotten, whole) else row)
+    return {"learnt_rule_quotes": blanked, "learnt_rule_log": log}
+
+
+def _drop_profiles(data: Any, gone: set[str], forgotten: Forgotten) -> bool:
+    """In briefings' data (an undo copy of ``profile.json``): those resting on a forgotten
+    message or fact, or quoting one, go (the next sync writes them again)."""
+    if not isinstance(data, dict):
+        return False
+    drop = [key for key, entry in data.items() if isinstance(entry, dict) and (
+        gone & {str(v) for i in entry.get("inputs") or [] if isinstance(i, dict)
+                for v in [i.get("fact_id"), *(i.get("sources") or [])]}
+        or forgotten.quotes(str(entry.get("text") or "")))]
+    for key in drop:
+        data.pop(key)
+    return bool(drop)
+
+
+def _forget_in_undo(home: Path, gone: set[str], whole: set[str],
+                    forgotten: Forgotten) -> list[str]:
+    """Undo runs keep only what cannot bring the forgotten text back (``changes``)."""
+    from neocore.assistant import changes
+
+    return changes.forget_in_undo(home, gone, forgotten.quotes, {
+        "profile.json": lambda data, ids: _drop_profiles(data, ids, forgotten),
+        "preferences.json": lambda data, ids: _blank_quotes(data, forgotten, whole) > 0})
 
 
 def _drop_dates(home: Path, facts: Collection[str]) -> None:
@@ -708,6 +964,151 @@ def _drop_dates(home: Path, facts: Collection[str]) -> None:
     temporary.replace(home / validity.FILE)
 
 
+def _drop_verdicts(home: Path, facts: Collection[str]) -> None:
+    """Sleep's verdicts on deleted facts go: a fact an undo brings back is then current, not a
+    duplicate of something that no longer exists."""
+    path = home / "sleep.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    verdicts = state.get("facts") if isinstance(state, dict) else None
+    if not isinstance(verdicts, dict) or not set(facts) & set(verdicts):
+        return
+    state["facts"] = {k: v for k, v in verdicts.items() if k not in set(facts)}
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _fact_texts(memory: Any, fact_ids: Iterable[str]) -> dict[str, str]:
+    return {str(r["fact_id"]): str(r["text"]) for r in _rows(
+        memory, "SELECT fact_id,text FROM recall_facts WHERE fact_id IN (SELECT value FROM "
+                "json_each(?))", (_json_list(fact_ids),))}
+
+
+def _conversations_of(memory: Any, fact_ids: Iterable[str]) -> dict[str, list[str]]:
+    """Each fact's source conversations."""
+    sources = _sources(memory, fact_ids)
+    threads = {str(r["evidence_id"]): str(r["thread_id"]) for r in _rows(
+        memory, "SELECT evidence_id,thread_id FROM evidence WHERE evidence_id IN (SELECT value "
+                "FROM json_each(?))", (_json_list(e for ids in sources.values() for e in ids),))}
+    return {f: sorted({threads[e] for e in ids if e in threads}) for f, ids in sources.items()}
+
+
+# -- forget for good ----------------------------------------------------------------------------
+
+JOB = "forget.pending.json"  # a forget that has not finished (ids only, never text)
+
+
+def _save_job(home: Path, job: dict[str, Any]) -> None:
+    temporary = home / (JOB + ".tmp")
+    temporary.write_text(json.dumps(job), encoding="utf-8")
+    temporary.replace(home / JOB)
+
+
+def forget_plan(memory: Any, messages: Collection[str]) -> dict[str, Any]:
+    """What ``forget_for_good`` would delete with ``messages``, read only (``neocore forget
+    --dry-run``): the facts built on them and the same claim formed in other conversations."""
+    facts = _facts_citing(memory, messages)
+    verdicts = _verdicts(memory.home)
+    twins = _same_claim(verdicts, facts)
+    texts = _fact_texts(memory, [*facts, *twins])
+    elsewhere = _conversations_of(memory, twins)
+    return {"messages": len(set(messages)),
+            "facts": [{"id": f, "text": texts.get(f, "")} for f in facts],
+            "same_claim": [{"id": t, "text": texts.get(t, ""),
+                            "conversations": elsewhere.get(t, [])} for t in twins],
+            "replaced": _replaced_by(verdicts, {*facts, *twins}),
+            "briefings": _briefings(memory.home, {*facts, *twins})}
+
+
+def forget_for_good(memory: Any, messages: Collection[str], facts: Collection[str] = (), *,
+                    why: str, what: str, by: str, threads: Collection[str] = (),
+                    conversations: Collection[str] = (), log: dict[str, Any] | None = None
+                    ) -> dict[str, Any]:
+    """Delete ``messages`` and ``facts`` for good with everything built on them: the facts
+    citing the messages, the same claim formed elsewhere, briefings, date ranges, what undo
+    runs would bring back, local copies of the text and the freed pages of the memory file
+    (``file_clean``: false while another reader holds them up). ``conversations``: forgotten
+    whole. Written down first (ids only), so a forget that stops part way is finished by the
+    next one (``finish_forget``). The same claim formed from messages that stay is kept in an
+    undo run of its own: ``neocore undo RUN`` brings it back."""
+    # The facts and the same claim are written down before anything goes: once the messages are
+    # forgotten, nothing cites them any more to find them by.
+    facts = sorted(set(facts) | set(_facts_citing(memory, messages)))
+    job = {"what": what, "by": by, "why": why, "messages": sorted(set(messages)),
+           "facts": facts, "same_claim": _same_claim(_verdicts(memory.home), facts),
+           "threads": sorted(set(threads) | set(conversations)),
+           "conversations": sorted(set(conversations)), "log": log or {}}
+    _save_job(memory.home, job)
+    return _finish(memory, job)
+
+
+def finish_forget(memory: Any) -> dict[str, Any] | None:
+    """Finish a forget that stopped part way, or None when there is none."""
+    try:
+        job = json.loads((memory.home / JOB).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return _finish(memory, job) if isinstance(job, dict) else None
+
+
+def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
+    from neocore.assistant import changes
+
+    home, engine = memory.home, memory.recall_engine
+    messages = [str(m) for m in job.get("messages") or []]
+    facts = sorted(set(job.get("facts") or []) | set(_facts_citing(memory, messages)))
+    twins = sorted(set(job.get("same_claim") or []) | set(_same_claim(_verdicts(home), facts)))
+    elsewhere = _conversations_of(memory, twins)
+    texts = _fact_texts(memory, [*facts, *twins])
+    # The copies go first, while the text they may quote can still be read: a stop after this
+    # loses nothing, since running it again redoes every step.
+    said = [m.get("content", "") for m in _messages(memory, messages).values()]
+    whole = set(job.get("conversations") or [])
+    forgotten = Forgotten(said + list(texts.values()), threads=set(job.get("threads") or [])
+                          | whole, kept=_kept_wording(memory, messages))
+    gone = {*messages, *facts, *twins}
+    copies = _scrub(home, gone, whole, forgotten)
+    if "undo" not in job:
+        # Undo runs lose only what would bring the forgotten text back; the others stay. The
+        # same claim formed elsewhere gets an undo of its own before it is deleted.
+        job["undo_runs_changed"] = _forget_in_undo(home, gone, whole, forgotten)
+        job["undo"] = changes.keep_facts(home, engine.fact_records(twins))
+        _save_job(home, job)
+    states = _states(memory, messages)
+    for evidence_id in messages:
+        if states.get(evidence_id) != "forgotten":
+            memory.store.forget(evidence_id, reason=str(job.get("why") or ""), by="user",
+                                keep_undo=True)
+    engine.refresh()
+    engine.delete_facts(facts)
+    extra = cascade(memory, facts)
+    everything = set(facts) | set(extra["same_claim"]) | set(twins)
+    _drop_dates(home, everything)
+    _drop_verdicts(home, everything)
+    # Never waits for another reader: what it still holds is erased once it lets go.
+    clean = memory.store.settle_erasure()
+    same = [{"id": t, "conversations": elsewhere.get(t, [])} for t in twins]
+    undone = job.get("undo_runs_changed") or []
+    changes.log(home, {"what": job.get("what") or "forget", "by": job.get("by") or "",
+                       "messages": len(messages), "facts": len(everything), **job.get("log", {}),
+                       "same_claim": same,
+                       **({"same_claim_undo": job["undo"]} if job["undo"] else {}),
+                       **({"undo_runs_changed": undone} if undone else {}),
+                       "file_clean": clean,
+                       "note": "permanent; taken out of the undo runs that held it"})
+    (home / JOB).unlink(missing_ok=True)
+    return {"messages": messages, "facts": facts,
+            "same_claim": [{**s, "text": texts.get(s["id"], "")} for s in same],
+            "replaced": extra["replaced"], "briefings": extra["briefings"],
+            "copies_scrubbed": copies, "undo": job["undo"], "undo_runs_changed": undone,
+            "file_clean": clean}
+
+
+# -- correct ------------------------------------------------------------------------------------
+
 def _store_correction(memory: Any, text: str, scope: str) -> tuple[str, list[str]]:
     """The correction as a note (only the user's words: the wrong text is never quoted back, or
     recall would deliver it again) and a fact citing it."""
@@ -722,6 +1123,8 @@ def _store_correction(memory: Any, text: str, scope: str) -> tuple[str, list[str
                 "json_extract(metadata_json,'$.turn_id')=?", (turn.turn_id,))]
     fact = memory.recall_engine.add_fact(text, stored, former="correction")
     if not fact:
+        for evidence_id in stored:  # no note left behind without its fact
+            memory.store.revoke(evidence_id, reason="correction not stored", by="user")
         raise ValueError("the correction could not be stored as a fact")
     memory.recall_engine._mark_formed(stored, "formed")  # it is its fact already
     memory.recall_engine.refresh()
@@ -730,9 +1133,18 @@ def _store_correction(memory: Any, text: str, scope: str) -> tuple[str, list[str
 
 def change(memory: Any, action: str, ident: str, *, to: str = "", reason: str = "",
            sources: bool = True, scope: str = "internal") -> dict[str, Any]:
-    """Make the correction or forget ``plan`` describes. Zero model calls."""
+    """Make the correction or forget ``plan`` describes. Zero model calls. A correction is
+    checked before anything changes, so one that cannot be stored withdraws nothing."""
     from neocore.assistant import changes
+    from neocore.recall import FACT_CHARACTERS
 
+    text = " ".join(to.split())
+    if action == "correct" and not text:
+        raise ValueError("a correction needs the text that is true instead")
+    if action == "correct" and len(text) > FACT_CHARACTERS:
+        raise ValueError(f"a correction is at most {FACT_CHARACTERS} characters (this one has "
+                         f"{len(text)}): say it shorter")
+    finish_forget(memory)  # a forget that stopped part way finishes first
     planned = plan(memory, action, ident, sources=sources)
     engine = memory.recall_engine
     messages = [m["id"] for m in planned["messages"]]
@@ -740,20 +1152,20 @@ def change(memory: Any, action: str, ident: str, *, to: str = "", reason: str = 
     why = reason.strip() or ("corrected" if action == "correct" else "forgotten") + " by the user"
     done: dict[str, Any] = {"action": action, "target": planned["target"]}
     if action == "correct":
-        text = " ".join(to.split())
-        if not text:
-            raise ValueError("a correction needs the text that is true instead")
         with changes.run(memory, "inspector: correction", by="inspector") as record:
             kept = engine.fact_records(retired)  # for undo, before refresh purges them
-            for evidence_id in messages:
-                if memory.store.state(evidence_id) == "active":
-                    memory.store.revoke(evidence_id, reason=why, by="user")
+            fact, note = _store_correction(memory, text, scope)
+            record.update(_withdraw_on_undo=note)
+            # Only what this run withdraws is restored by its undo: a message an earlier run
+            # withdrew stays withdrawn until that run is undone.
+            revoked = [m for m in messages if memory.store.state(m) == "active"]
+            for evidence_id in revoked:
+                memory.store.revoke(evidence_id, reason=why, by="user")
             engine.refresh()
             engine.delete_facts(retired)  # a fact corrected on its own keeps its messages
-            fact, note = _store_correction(memory, text, scope)
             extra = cascade(memory, retired, to=fact)
-            record.update(_withdrawn=messages, _facts_back=kept + extra["facts_back"],
-                          _withdraw_on_undo=note, facts_withdrawn=len(retired),
+            record.update(_withdrawn=revoked, _facts_back=kept + extra["facts_back"],
+                          facts_withdrawn=len(retired),
                           same_claim_withdrawn=len(extra["same_claim"]))
         done.update(withdrawn_messages=messages, withdrawn_facts=retired,
                     same_claim=extra["same_claim"], repointed=extra["replaced"],
@@ -761,24 +1173,18 @@ def change(memory: Any, action: str, ident: str, *, to: str = "", reason: str = 
                                                                       "messages": note},
                     undo=_last_run(memory.home))
     else:
-        full = _messages(memory, messages)
-        texts = [full[m].get("content", "") for m in messages]
-        texts += [f["text"] for f in planned["facts"]] + [f["text"] for f in planned["same_claim"]]
-        for evidence_id in messages:
-            memory.store.forget(evidence_id, reason=why, by="user")
-        engine.refresh()
-        engine.delete_facts(retired)
-        extra = cascade(memory, retired)
-        everything = set(retired) | set(extra["same_claim"])
-        _drop_dates(memory.home, everything)
-        copies = scrub_copies(memory.home, set(messages) | everything, texts)
-        changes.log(memory.home, {"what": "inspector: forget", "by": "inspector",
-                                  "messages": len(messages), "facts": len(everything),
-                                  "note": "permanent; undo copies deleted with it"})
+        info = _messages(memory, messages)
+        threads = {str(m.get("conversation")) for m in info.values() if m.get("conversation")}
+        result = forget_for_good(memory, messages, retired, why=why, what="inspector: forget",
+                                 by="inspector", threads=threads)
         done.update(forgotten_messages=messages, withdrawn_facts=retired,
-                    same_claim=extra["same_claim"], review_replaced=extra["replaced"],
-                    briefings_removed=extra["briefings"], copies_scrubbed=copies,
-                    tombstones=len(messages), undo="permanent: cannot be undone")
+                    same_claim=[s["id"] for s in result["same_claim"]],
+                    review_replaced=result["replaced"], briefings_removed=result["briefings"],
+                    copies_scrubbed=result["copies_scrubbed"], tombstones=len(messages),
+                    undo="permanent: cannot be undone", file_clean=result["file_clean"],
+                    undo_runs_changed=result["undo_runs_changed"])
+        if result["undo"]:
+            done["same_claim_undo"] = result["undo"]
     done["review"] = planned["review"]
     done["model_calls"] = 0
     return done
@@ -792,9 +1198,12 @@ def _last_run(home: Path) -> str:
 
 
 def _check(before: dict[str, Any] | None, after: dict[str, Any], gone_ids: Collection[str],
-           texts: Collection[str]) -> dict[str, Any]:
+           texts: Collection[str], kept: Collection[str] = ()) -> dict[str, Any]:
+    """``kept``: the messages a fact came from, left in memory: a fact is usually their
+    paraphrase, so while one is still supplied the claim is too and the change does not hold."""
     gone = set(gone_ids)
     back = sorted(gone & set(after["ids"]))
+    sources = sorted(set(kept) & set(after["ids"]))
     rendered = _normal(after["rendered"])
     # Whole facts, and each longer line of a withdrawn message: a line pasted elsewhere too.
     from neocore.assistant.render import _LEADING_DATE
@@ -806,7 +1215,8 @@ def _check(before: dict[str, Any] | None, after: dict[str, Any], gone_ids: Colle
     out: dict[str, Any] = {
         "came_back": back,
         "wording_still_delivered": still,
-        "holds": not back and not still,
+        "sources_still_supplied": sources,
+        "holds": not back and not still and not sources,
     }
     if before is not None:
         out["removed"] = sorted(set(before["ids"]) - set(after["ids"]))
@@ -824,6 +1234,7 @@ def apply(home: Path, action: str, ident: str, *, to: str = "", reason: str = ""
     own = memory is None
     memory = memory or open_memory(home, embedder)
     try:
+        finish_forget(memory)  # a forget that stopped part way finishes first
         planned = plan(memory, action, ident, sources=sources)
         done = change(memory, action, ident, to=to, reason=reason, sources=sources,
                       scope=scopes[0] if len(scopes) == 1 else "internal")
@@ -839,9 +1250,9 @@ def apply(home: Path, action: str, ident: str, *, to: str = "", reason: str = ""
                                "model_calls": 0}
     if question:
         after = fresh_recall(home, question, scopes, embedder=embedder)
+        check = _check(before, after, gone, texts, kept=planned.get("kept_sources") or ())
         receipt.update(before=before, after=after,
-                       check={**_check(before, after, gone, texts), "reopened": True,
-                              "index": after["index"]})
+                       check={**check, "reopened": True, "index": after["index"]})
     return receipt
 
 

@@ -1002,7 +1002,9 @@ class DevMemory:
             try:
                 dev_share.add(self.home, prompt=query, context=context, items=items,
                               scores=record.get("scores"),
-                              model=self.gate.scorer if record.get("scores") else "none")
+                              model=self.gate.scorer if record.get("scores") else "none",
+                              conversation=f"{host}:{exclude_session}" if exclude_session
+                              else "", context_ids=sorted(context_ids))
             except (OSError, ValueError):
                 pass
         sources = self.gate.hop_sources(items, record) if keep is not None else []
@@ -1069,7 +1071,8 @@ class DevMemory:
 
         supplied = dev_inspector.supplied_items(emitted)
         if briefing and rendered:
-            supplied.insert(0, {"kind": "briefing", "id": profile_id})
+            supplied.insert(0, {"kind": "briefing", "id": profile_id,
+                                "sha256": dev_inspector.briefing_digest(briefing)})
         if receipt is not None:
             receipt.update(request_id=request_id, text_sha256=digest, ack_grace_seconds=grace,
                            rendered_ids=sorted(shown), supplied=supplied)

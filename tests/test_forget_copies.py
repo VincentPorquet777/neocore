@@ -1,0 +1,579 @@
+"""Forget really forgets: learnt-rule quotes, the NeoSift share queue, pending checks and the
+memory file's freed pages; a forget that stops part way is finished by the next one; the same
+claim formed elsewhere is listed, can be previewed and undone; a correction that cannot be
+stored changes nothing; and a receipt never says "it holds" while the claim is still supplied.
+Round 2: a failed send keeps its rows findable, fragments go but shared wording stays, undo
+runs lose only what would bring the text back, and a reader never stalls a forget.
+Round 3: copies cut mid-word from a long one-paragraph message go too. Round 4: a copy
+holding a token or password goes too, and new copies never hold one. No model call."""
+
+from __future__ import annotations
+
+import json
+import time
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+
+from neocore import cli, store
+from neocore.assistant import changes, hygiene, inspector, memory, outcomes, prefs, profile, share
+from tests.test_inspector import QUESTION, RIGHT, _ids, _world
+from tests.test_share import _Server
+
+
+def _cli_forget(home: Path, monkeypatch: pytest.MonkeyPatch, conversation: str, *,
+                dry_run: bool = False) -> None:
+    monkeypatch.setattr(memory, "HOME", home)
+    cli.forget(Namespace(conversation=conversation, reason="wrong", dry_run=dry_run))
+
+
+def _fact_ids(home: Path, ids: list[str]) -> set[str]:
+    dev = inspector.open_memory(home)
+    try:
+        return {str(r["fact_id"]) for r in dev.store.rows(
+            "SELECT fact_id FROM recall_facts WHERE fact_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),))}
+    finally:
+        dev.store.close()
+
+
+def test_learnt_rule_quotes_and_their_log_forget_the_words(tmp_path: Path) -> None:
+    """Finding 1: a rule's quote taken from the middle of a forgotten message, in other chats."""
+    w = _world(tmp_path)
+    for chat in ("claude-code:c1", "claude-code:c2"):
+        prefs.record(tmp_path, "correction", "memory server port", rule="Check the port first.",
+                     quote="listens on port 8793. Restart it", conversation=chat)
+        prefs.record(tmp_path, "correction", "package manager", rule="Use pnpm.",
+                     quote="always use pnpm instead of npm in this repo", conversation=chat)
+    receipt = inspector.apply(tmp_path, "forget", w["wrong"], reason="wrong port")
+    for name in (prefs.FILE, prefs.LOG):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "8793" not in text and "always use pnpm instead of npm" in text
+    assert receipt["change"]["copies_scrubbed"]["learnt_rule_quotes"] == 3  # 2 signals, 1 rule
+    assert receipt["change"]["copies_scrubbed"]["learnt_rule_log"] == 2
+    assert {p["rule"] for p in prefs.active(tmp_path, ["internal"])} == {
+        "Use pnpm.", "Check the port first."}  # the rules stay; only the quoted words go
+
+
+def _share_world(home: Path) -> dict[str, str]:
+    dev = memory.DevMemory(home, embedder=None)
+    dev.capture(memory.Turn("codex", "s5", "t5", "/work/app", "2026-11-14T09:00:00Z",
+                            "Where is the staging database now?",
+                            "Yesterday I moved the staging database to host db-7.\n"
+                            "The old host db-3 is retired.\n"
+                            "Backups now run from db-7 every night at 3am."))
+    ids = _ids(dev, "codex:s5")
+    dev.store.close()
+    return ids
+
+
+def _row(prompt: str, item: str, local: dict[str, object] | None = None) -> dict[str, object]:
+    row: dict[str, object] = {"at": "2026-11-14T10:00:00Z", "prompt": prompt, "user_before": "",
+                              "reply_before_end": "", "scorer": "none",
+                              "items": [{"kind": "excerpt", "text": item}]}
+    return {**row, "local": local} if local is not None else row
+
+
+def test_share_queue_rows_go_by_ids_or_wording_and_unrelated_rows_stay(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding 2: both queue files; ids first, wording (date notes, reordered lines) for rows
+    queued before rows carried ids; an unrelated row stays byte for byte; send strips ``local``.
+    """
+    ids = _share_world(tmp_path)
+    folder = share.folder(tmp_path)
+    folder.mkdir()
+    reordered = ("The old host db-3 is retired. [= 13 Nov 2026]\n"
+                 "Yesterday I moved the staging database to host db-7. [= 13 Nov 2026]")
+    unrelated = json.dumps(_row("how do I rotate the API logs on the web server",
+                                "Logs rotate weekly on the web server."), separators=(",", ":"))
+    (folder / "queue.sending").write_text(
+        json.dumps(_row("which host is staging on these days", reordered)) + "\n"
+        + unrelated + "\n", encoding="utf-8")
+    kept_local = json.dumps(_row("how often do the web server logs rotate again",
+                                 "Logs rotate weekly on the web server.",
+                                 {"conversation": "codex:s9", "ids": ["other"]}))
+    (folder / "queue.jsonl").write_text(
+        json.dumps(_row("what changed on staging this week", "db notes",
+                        {"conversation": "codex:s8", "ids": [ids["assistant"]]})) + "\n"
+        + json.dumps(_row("tell me about staging", "notes",
+                          {"conversation": "codex:s5", "ids": []})) + "\n"
+        + kept_local + "\n", encoding="utf-8")
+
+    _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    sending = (folder / "queue.sending").read_text(encoding="utf-8")
+    queued = (folder / "queue.jsonl").read_text(encoding="utf-8")
+    assert "db-7" not in sending and "db-7" not in queued and "db notes" not in queued
+    assert sending.splitlines() == [unrelated] and queued.splitlines() == [kept_local]
+
+    server = _Server()
+    assert share.send(tmp_path, force=True, opener=server) == {"sent": 1}
+    assert share.send(tmp_path, force=True, opener=server) == {"sent": 1}
+    sent = server.rows()
+    assert len(sent) == 2 and not any("local" in row for row in sent)
+
+
+def test_a_pending_prompt_goes_only_from_its_own_conversation(tmp_path: Path) -> None:
+    """Finding 5: a short forgotten message quoted by a prompt in its own chat goes; the same
+    five words asked in another chat are not a quote of it."""
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s7", "t7", "/work/app", "2026-11-14T09:00:00Z",
+                            "Deploy the billing worker now", "Deploying the billing worker."))
+    user = _ids(dev, "codex:s7")["user"]
+    dev.store.close()
+    rows = [{"at": "2026-11-14T09:00:01Z", "host": "codex", "session": session,
+             "prompt": "Deploy the billing worker now", "ids": ["other"], "kinds": ["fact"],
+             "texts": ["Workers deploy from the main branch."]} for session in ("s7", "s8")]
+    (tmp_path / "pending.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows),
+                                            encoding="utf-8")
+    inspector.apply(tmp_path, "forget", user, reason="typo")
+    left = [json.loads(line) for line in
+            (tmp_path / "pending.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["session"] for r in left] == ["s8"]
+
+
+def _build(k: int) -> str:
+    return (f"Build {k} on runner r{k % 97} finished with exit code {k % 5} after {k % 60} "
+            "minutes of tests.")
+
+
+def test_the_scrub_is_indexed_and_never_blanks_a_short_common_phrase(tmp_path: Path) -> None:
+    """Findings 3, 12, 19: 20,000 forgotten texts against 2,000 logged questions in seconds; a
+    common phrase (under ``WORDING`` words) stays, a whole quoted line goes."""
+    texts = [_build(k) for k in range(20_000)]
+    prompts = [f"why did build {k} on runner r{k % 97} take so long yesterday afternoon"
+               for k in range(2_000)]
+    prompts += ["finished with exit code", "after 7 minutes of tests", "Build 12 on runner r12",
+                _build(1234), "as I said: " + _build(1234) + " ok?"]
+    (tmp_path / inspector.LOG).write_text("".join(json.dumps(
+        {"id": str(k), "host": "codex", "session": "other", "prompt": p, "items": []}) + "\n"
+        for k, p in enumerate(prompts)), encoding="utf-8")
+    started = time.perf_counter()
+    counts = inspector.scrub_copies(tmp_path, set(), texts, threads={"codex:gone"})
+    took = time.perf_counter() - started
+    assert took < 10, took  # comparing every text with every row took minutes
+    logged = inspector._log_lines(tmp_path)
+    blanked = [r["id"] for r in logged if r.get("prompt_forgotten")]
+    assert blanked == [str(len(prompts) - 2), str(len(prompts) - 1)]
+    assert counts["answers_log"] == 2
+
+
+def test_a_forget_that_stops_part_way_is_finished_by_the_next(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Resumable: copies are scrubbed first and the job (ids only) is written down; the next
+    forget finishes it, including the same claim formed elsewhere."""
+    w = _world(tmp_path)
+    real = inspector.cascade
+    calls = []
+
+    def stop_once(*args: object, **kwargs: object) -> dict[str, object]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(inspector, "cascade", stop_once)
+    with pytest.raises(KeyboardInterrupt):
+        _cli_forget(tmp_path, monkeypatch, "codex:s1")
+    job = json.loads((tmp_path / inspector.JOB).read_text(encoding="utf-8"))
+    assert "8793" not in json.dumps(job) and job["same_claim"] == [w["c"]]
+    assert "8793" not in (tmp_path / "pending.jsonl").read_text(encoding="utf-8")
+
+    _cli_forget(tmp_path, monkeypatch, "codex:s1")
+    assert "finished an earlier forget" in capsys.readouterr().out
+    assert not (tmp_path / inspector.JOB).exists()
+    assert not _fact_ids(tmp_path, [w["a"], w["b"], w["c"]])
+    logged = [r for r in changes.entries(tmp_path) if r.get("what") == "forget"]
+    assert logged and logged[-1]["same_claim"][0]["id"] == w["c"]
+
+
+def test_undoing_a_correction_leaves_an_earlier_withdrawal_alone(tmp_path: Path) -> None:
+    """Finding 4: run A withdrew the message; run B (a correction of it) withdrew nothing, so
+    undoing B must not restore it."""
+    w = _world(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    hygiene.correct(dev, w["wrong"], reason="wrong port")
+    dev.store.close()
+    run = inspector.apply(tmp_path, "correct", w["wrong"], to=RIGHT)["change"]["undo"]
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    result = changes.undo(dev, run)
+    assert "messages_restored" not in result
+    assert inspector._states(dev, [w["wrong"]]) == {w["wrong"]: "withdrawn"}  # run A's still
+    dev.store.close()
+
+
+def test_a_correction_that_cannot_be_stored_changes_nothing(tmp_path: Path) -> None:
+    """Finding 14: checked before anything is withdrawn."""
+    w = _world(tmp_path)
+    for to in ("word " * 120, "   "):
+        with pytest.raises(ValueError):
+            inspector.apply(tmp_path, "correct", w["wrong"], to=to)
+    dev = inspector.open_memory(tmp_path)
+    assert dev.store.state(w["wrong"]) == "active"
+    assert not dev.store.rows("SELECT 1 FROM evidence WHERE thread_id='note:corrections'")
+    dev.store.close()
+    assert _fact_ids(tmp_path, [w["a"], w["b"], w["c"]]) == {w["a"], w["b"], w["c"]}
+    assert changes.runs(tmp_path) == []
+
+
+def test_a_receipt_never_holds_while_the_facts_message_is_still_supplied(tmp_path: Path
+                                                                          ) -> None:
+    """Finding 15: forgetting a fact alone leaves its message, which still says it."""
+    w = _world(tmp_path)
+    question = "when do I restart the memory server on port 8793"
+    receipt = inspector.apply(tmp_path, "forget", w["b"], sources=False, question=question)
+    check = receipt["check"]
+    assert w["wrong"] in receipt["after"]["ids"]
+    assert check["sources_still_supplied"] == [w["wrong"]] and check["holds"] is False
+
+
+def test_forget_frees_the_words_from_the_memory_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding 16: the deleted rows' bytes, and the full-text index's copy of each word, are
+    gone from the database and its write-ahead log, by SQLite's own means."""
+    token = "ZQXSECRETPASSPORT998877"
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s6", "t6", "/work/app", "2026-11-14T09:00:00Z",
+                            f"My passport reference is {token} for the visa form",
+                            f"Noted the reference {token} for the visa form."))
+    dev.store.close()
+
+    def held() -> bool:
+        data = b"".join(path.read_bytes() for path in tmp_path.glob("neocore.db*")
+                        if path.is_file())
+        return token.encode() in data or token.lower().encode() in data
+
+    assert held()
+    _cli_forget(tmp_path, monkeypatch, "codex:s6")
+    assert not held()
+
+
+def test_the_briefing_node_shows_its_rules_and_whether_it_changed(tmp_path: Path) -> None:
+    """Finding 17: a logged briefing is shown as it was sent (rules too) and flagged when it no
+    longer matches."""
+    _world(tmp_path)
+    for chat in ("codex:c1", "codex:c2"):
+        prefs.record(tmp_path, "correction", "port checks", rule="Say which port you checked.",
+                     conversation=chat)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.recall(QUESTION, host="codex", exclude_session="s9")
+    dev.store.close()
+
+    def node() -> dict[str, object]:
+        dev = inspector.open_memory(tmp_path)
+        try:
+            shown = inspector.inspect(dev, ref="last")
+        finally:
+            dev.store.close()
+        return next(n for n in shown["supplied"] if n["kind"] == "briefing")
+
+    first = node()
+    assert [r["rule"] for r in first["learnt_rules"]] == ["Say which port you checked."]
+    # The world's briefing rests on a fact sleep set aside: withheld, so only the rules went.
+    assert first["state"] == "withheld" and first["text"] == ""
+    assert first["changed_since"] is False
+    for chat in ("codex:c3", "codex:c4"):
+        prefs.record(tmp_path, "correction", "deploys", rule="Restart after deploys.",
+                     conversation=chat)
+    assert node()["changed_since"] is True
+
+
+def test_the_cli_cascade_to_the_same_claim_is_listed_previewed_and_undoable(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 18: the same claim formed in another chat is never deleted silently."""
+    w = _world(tmp_path)
+    pending = (tmp_path / "pending.jsonl").read_bytes()
+    _cli_forget(tmp_path, monkeypatch, "codex:s1", dry_run=True)
+    out = capsys.readouterr().out
+    assert "dry run, nothing changed" in out and w["c"] in out and "claude-code:s2" in out
+    assert _fact_ids(tmp_path, [w["a"], w["b"], w["c"]]) == {w["a"], w["b"], w["c"]}
+    assert (tmp_path / "pending.jsonl").read_bytes() == pending
+    assert not (tmp_path / inspector.JOB).exists()
+
+    _cli_forget(tmp_path, monkeypatch, "codex:s1")
+    out = capsys.readouterr().out
+    [logged] = [r for r in changes.entries(tmp_path) if r.get("what") == "forget"]
+    run = logged["same_claim_undo"]
+    assert logged["same_claim"] == [{"id": w["c"], "conversations": ["claude-code:s2"]}]
+    assert w["c"] in out and f"neocore undo {run}" in out
+    assert not _fact_ids(tmp_path, [w["c"]])
+
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    assert changes.undo(dev, run)["facts_restored"] == 1
+    dev.store.close()
+    assert _fact_ids(tmp_path, [w["a"], w["b"], w["c"]]) == {w["c"]}
+
+
+def test_a_failed_send_keeps_the_ids_so_forget_still_finds_the_row(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 2, finding 2: rows a failed send parks keep ``local`` (only the upload loses it);
+    a row with no ids that holds a short forgotten message whole goes as well."""
+    secret = "Visa ref ZQX998877, keep it."
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z", secret, "Noted."))
+    user = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    assert share.add(tmp_path, prompt="what is my visa ref number again please", context=[],
+                     items=[{"kind": "excerpt", "text": secret, "id": user}], scores=None,
+                     model="none", conversation="codex:s9")
+    failed = _Server({1: "down"})
+    with pytest.raises(OSError):
+        share.send(tmp_path, force=True, opener=failed)
+    folder = share.folder(tmp_path)
+    [parked] = (folder / "queue.sending").read_text(encoding="utf-8").splitlines()
+    assert json.loads(parked)["local"]["ids"] == [user]
+    assert failed.rows() and not any("local" in row for row in failed.rows())
+    unrelated = json.dumps(_row("how often do the web server logs rotate again",
+                                "Logs rotate weekly on the web server."))
+    (folder / "queue.jsonl").write_text(json.dumps(_row("my visa ref please", secret)) + "\n"
+                                        + unrelated + "\n", encoding="utf-8")
+
+    _cli_forget(tmp_path, monkeypatch, "codex:s1")
+    left = "".join((folder / name).read_text(encoding="utf-8") for name in
+                   ("queue.jsonl", "queue.sending") if (folder / name).exists())
+    assert "ZQX998877" not in left and left.splitlines() == [unrelated]
+    server = _Server()
+    for _ in range(2):
+        share.send(tmp_path, force=True, opener=server)
+    assert [row["prompt"] for row in server.rows()] == [
+        "how often do the web server logs rotate again"]
+
+
+def test_a_withheld_briefing_shows_only_what_the_assistant_received(tmp_path: Path) -> None:
+    """Round 2, finding 17: the written part was withheld at recall (a fact it used went), so
+    the node says withheld and shows the rules that were sent, never the unsent text."""
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z",
+                            "set up the repo", "Installed deps with npm."))
+    fact = dev.recall_engine.add_fact("The repo installs dependencies with npm.",
+                                      [_ids(dev, "codex:s1")["assistant"]], former="test")
+    dev.recall_engine.backfill(None)
+    for chat in ("codex:c1", "codex:c2", "codex:c3"):
+        prefs.record(tmp_path, "correction", "package manager", rule="Use pnpm, never npm",
+                     conversation=chat)
+    profile.build(dev.store.rows, tmp_path, lambda p, s: {"profile": "UNSENT briefing text."},
+                  ["internal"], fact_support=dev.recall_engine.fact_support, force=True)
+    dev.recall_engine.delete_facts([fact])
+    sent = dev.recall("how do I install the dependencies for this repo", host="codex",
+                      exclude_session="s8")
+    dev.store.close()
+    assert "UNSENT" not in sent and "pnpm" in sent
+    shown = inspector.open_memory(tmp_path)
+    try:
+        node = next(n for n in inspector.inspect(shown, ref="last")["supplied"]
+                    if n["kind"] == "briefing")
+    finally:
+        shown.store.close()
+    assert node["state"] == "withheld" and node["text"] == "" and node["profile_sent"] is False
+    assert [r["rule"] for r in node["learnt_rules"]] == ["Use pnpm, never npm"]
+    assert node["changed_since"] is False
+    lines = "\n".join(cli._tree_lines(node))
+    assert "written part withheld" in lines and "UNSENT" not in lines
+
+
+def _logged(home: Path, prompts: dict[str, str], session: str = "s2") -> None:
+    (home / inspector.LOG).write_text("".join(json.dumps(
+        {"id": key, "host": "codex", "session": session, "prompt": prompt, "items": []}) + "\n"
+        for key, prompt in prompts.items()), encoding="utf-8")
+
+
+def _blanked(home: Path) -> set[str]:
+    return {str(r["id"]) for r in inspector._log_lines(home) if r.get("prompt_forgotten")}
+
+
+def test_a_fragment_of_a_forgotten_message_goes_unless_kept_memory_says_it_too(
+        tmp_path: Path) -> None:
+    """Round 2, privacy regression: a quoted fragment of a forgotten message goes from other
+    chats' copies (answers log, share queue); wording kept memory also holds stays."""
+    private = ("My home address is 14 Larch Close, Bramley. Please run the full test suite on "
+               "the staging branch before merging.")
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z", private, "Noted."))
+    dev.capture(memory.Turn("codex", "s3", "t3", "/w", "2026-11-14T10:00:00Z",
+                            "Always run the full test suite on the staging branch first.", "OK."))
+    user = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    fragment = "address is 14 Larch Close, Bramley"
+    _logged(tmp_path, {"fragment": fragment, "longer": "home address is 14 Larch Close",
+                       "shared": "run the full test suite on the staging branch"})
+    folder = share.folder(tmp_path)
+    folder.mkdir()
+    kept_row = json.dumps(_row("run the full test suite on the staging branch", "notes",
+                               {"conversation": "codex:s2", "ids": ["other"]}))
+    (folder / "queue.jsonl").write_text(json.dumps(_row(fragment, "Unrelated fact.", {
+        "conversation": "codex:s2", "ids": ["other"]})) + "\n" + kept_row + "\n",
+        encoding="utf-8")
+    inspector.apply(tmp_path, "forget", user, reason="private")
+    assert _blanked(tmp_path) == {"fragment", "longer"}
+    assert (folder / "queue.jsonl").read_text(encoding="utf-8").splitlines() == [kept_row]
+
+
+def test_a_shared_line_alone_never_blanks_a_different_text(tmp_path: Path) -> None:
+    """Round 2, over-blanking regression: a prompt holding one whole common line of a forgotten
+    multi-line text is not a copy of it, nor is that line alone when kept memory says it too;
+    the whole text pasted in is."""
+    forgotten = ("Sure! Here is how to fix it.\nRun the migration again with the force flag.\n"
+                 "Let me know if you need anything else!")
+    _logged(tmp_path, {
+        "boilerplate": "thanks, let me know if you need anything else, then I check the logs",
+        "line": "Let me know if you need anything else!",
+        "pasted": "you said: " + forgotten.replace("\n", " ") + " and it failed"})
+    inspector.scrub_copies(tmp_path, set(), [forgotten], threads={"import:chatgpt:c1"},
+                           kept=lambda wording: wording == "let me know if you need anything else")
+    assert _blanked(tmp_path) == {"pasted"}
+
+
+def test_a_fact_only_forget_keeps_every_unrelated_undo(tmp_path: Path) -> None:
+    """Round 2, undo regression: forgetting one fact leaves an earlier, unrelated correction
+    undoable; forgetting a message takes out of an undo only what would bring it back."""
+    w = _world(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s3", "t3", "/w", "2026-11-14T09:00:00Z", "Where do logs go?",
+                            "Logs go to /var/log/app and rotate weekly on the web server."))
+    logs = _ids(dev, "codex:s3")["assistant"]
+    dev.recall_engine.add_fact("Logs rotate weekly on the web server.", [logs], former="test")
+    dev.store.close()
+    unrelated = inspector.apply(tmp_path, "correct", logs,
+                                to="Logs rotate daily on the web server.")["change"]["undo"]
+    related = inspector.apply(tmp_path, "correct", w["wrong"], to=RIGHT)["change"]["undo"]
+    inspector.apply(tmp_path, "forget", w["old"], sources=False, reason="stale")
+    assert {unrelated, related} <= {r["run"] for r in changes.runs(tmp_path)}
+
+    receipt = inspector.apply(tmp_path, "forget", w["wrong"], reason="wrong port")
+    assert related in receipt["change"]["undo_runs_changed"]
+    left = {r["run"]: r for r in changes.runs(tmp_path)}
+    assert unrelated in left and w["wrong"] not in left[related]["withdrawn"] and not any(
+        w["wrong"] in f["sources"] for f in left[related]["facts_back"])
+    for run in (unrelated, related):  # the briefing copy resting on its facts went from both
+        copies = "".join(p.read_text(encoding="utf-8")
+                         for p in (tmp_path / changes.UNDO / run).iterdir())
+        assert "listens on port 8793" not in copies and "Vincent's memory server" not in copies
+        assert "Restart the memory server on port 8793" not in copies
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    assert changes.undo(dev, unrelated)["messages_restored"] == 1
+    assert dev.store.state(logs) == "active"
+    dev.store.close()
+
+
+def test_a_reader_never_stalls_a_forget_and_the_erasure_finishes_after_it(
+        tmp_path: Path) -> None:
+    """Round 2, erasure regression: another connection reading an old snapshot no longer holds
+    the forget (and the store lock) for its busy timeout; the receipt says the file is not
+    clean yet, and the erasure finishes as soon as the reader lets go."""
+    token = "ZQXSECRETPASSPORT998877"
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s6", "t6", "/w", "2026-11-14T09:00:00Z",
+                            f"My passport reference is {token} for the visa form", "Noted."))
+    user = _ids(dev, "codex:s6")["user"]
+    dev.store.close()
+    path = tmp_path / "neocore.db"
+    reader = store.Store(path)
+    reader._connection.execute("BEGIN")
+    reader._connection.execute("SELECT count(*) FROM evidence").fetchall()
+    started = time.perf_counter()
+    receipt = inspector.apply(tmp_path, "forget", user, reason="private")
+    assert time.perf_counter() - started < 10  # it waited 30 s for the reader
+    assert receipt["change"]["file_clean"] is False and store.erasure_pending(path)
+    reader._connection.execute("COMMIT")
+    reader.close()  # the next NeoCore start or write finishes it; here the reader's own close
+    assert not store.erasure_pending(path)
+    data = b"".join(p.read_bytes() for p in tmp_path.glob("neocore.db*") if p.is_file())
+    assert token.encode() not in data and token.lower().encode() not in data
+
+
+_NAMES = "alpha bravo delta hotel kilos limas oscar tango".split()
+
+
+def _words(ks: range) -> str:
+    return " ".join(f"{_NAMES[k % 8]}{k:04d}" for k in ks)
+
+
+def test_cut_copies_of_a_long_one_paragraph_message_go_too(tmp_path: Path) -> None:
+    """Round 3, regression of findings 1, 2 and 5: logs cut long text by characters, so a copy
+    of a one-paragraph message over 3,000 characters starts or ends mid-word. The answers log,
+    a pending check, learnt-rule quotes and share rows queued before rows carried ids lose it;
+    a cut copy of wording kept memory also holds stays."""
+    shared = _words(range(220, 280))
+    long = ("My private notes: " + _words(range(220)) + " " + shared + " "
+            + _words(range(280, 360)) + " the end.")
+    tail = len(long) - 800
+    assert "\n" not in long and 3000 < len(long) <= memory.USER_CHARACTERS
+    assert all(long[i - 1].isalnum() and long[i].isalnum() for i in (500, 600, 2000, 3000, tail))
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z", long, "Noted."))
+    dev.capture(memory.Turn("codex", "s3", "t3", "/w", "2026-11-14T10:00:00Z", shared, "OK."))
+    user = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    _logged(tmp_path, {"own": long[:2000], "kept": "how do the web server logs rotate"}, "s1")
+    with (tmp_path / inspector.LOG).open("a", encoding="utf-8") as log:
+        log.write(json.dumps({"id": "shared", "host": "codex", "session": "s2",
+                              "prompt": shared[3:-4], "items": []}) + "\n")
+    (tmp_path / "pending.jsonl").write_text(json.dumps({
+        "host": "codex", "session": "s1", "prompt": long[:3000], "ids": ["other"],
+        "texts": ["Logs rotate weekly."]}) + "\n", encoding="utf-8")
+    for k, chat in enumerate(("codex:s1", "codex:s7", "codex:s8")):
+        prefs.record(tmp_path, "correction", "notes style", rule="Keep notes short.", quote=long,
+                     conversation=chat, now=f"2026-11-14T11:00:0{k}Z")
+    folder = share.folder(tmp_path)
+    folder.mkdir()
+    rows = [{**_row("what are my notes again", "notes"), "user_before": long[:600]},
+            {**_row("and what came after", "notes"), "reply_before_end": long[-800:]}]
+    stays = json.dumps({**_row("which words repeat in it", "notes"),
+                        "reply_before_end": shared[3:-4]})
+    (folder / "queue.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows) + stays
+                                        + "\n", encoding="utf-8")
+
+    scrubbed = inspector.apply(tmp_path, "forget", user, reason="private")["change"][
+        "copies_scrubbed"]
+    assert scrubbed == {"pending_checks": 1, "share_queue": 2, "answers_log": 1,
+                        "learnt_rule_quotes": 4, "learnt_rule_log": 3}
+    assert _blanked(tmp_path) == {"own"}
+    assert (tmp_path / "pending.jsonl").read_text(encoding="utf-8") == ""
+    for name in (prefs.FILE, prefs.LOG):
+        assert "private notes" not in (tmp_path / name).read_text(encoding="utf-8")
+    assert (folder / "queue.jsonl").read_text(encoding="utf-8").splitlines() == [stays]
+
+
+TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+WITH_TOKEN = f"please use my token {TOKEN} to push the release branch to origin"
+
+
+def test_a_copy_holding_a_token_goes_and_new_copies_never_hold_it(tmp_path: Path) -> None:
+    """Round 4, findings 1 and 5: memory keeps a message redacted, so a pending check or a
+    learnt-rule quote written raw (as before 0.3.15) never matched it and kept the token after
+    the receipt said the copies were scrubbed. New copies are written redacted; raw ones
+    already on disk go too, from the message's own chat and from other chats."""
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z", WITH_TOKEN,
+                            "Pushed."))
+    user = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    outcomes.remember(tmp_path, host="codex", session="s1", prompt=WITH_TOKEN,
+                      items=[{"id": "other", "kind": "fact", "text": "Releases go out on Fridays."}],
+                      at="2026-11-14T09:00:01Z")
+    for k, chat in enumerate(("codex:s7", "codex:s8")):
+        prefs.record(tmp_path, "correction", "release pushes", rule="Ask before pushing.",
+                     quote=WITH_TOKEN, conversation=chat, now=f"2026-11-14T11:00:0{k}Z")
+        prefs.record(tmp_path, "correction", "package manager", rule="Use pnpm.",
+                     quote="always use pnpm instead of npm in this repo", conversation=chat,
+                     now=f"2026-11-14T11:00:1{k}Z")
+    names = ("pending.jsonl", prefs.FILE, prefs.LOG)
+    assert not any(TOKEN in (tmp_path / n).read_text(encoding="utf-8") for n in names)
+    raw = {name: (tmp_path / name).read_text(encoding="utf-8").replace(
+        memory.redact(WITH_TOKEN), WITH_TOKEN) for name in names}
+    raw["pending.jsonl"] += (tmp_path / "pending.jsonl").read_text(encoding="utf-8")
+    for name, text in raw.items():  # the copies as an older version wrote them: raw
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    assert all(TOKEN in (tmp_path / n).read_text(encoding="utf-8") for n in names)
+
+    scrubbed = inspector.apply(tmp_path, "forget", user, reason="secret")["change"][
+        "copies_scrubbed"]
+    assert scrubbed["pending_checks"] == 2  # the redacted copy and the raw one
+    assert scrubbed["learnt_rule_quotes"] == 3 and scrubbed["learnt_rule_log"] == 2
+    for name in names:
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert TOKEN not in text and "push the release branch" not in text
+    assert "always use pnpm instead of npm" in (tmp_path / prefs.FILE).read_text(
+        encoding="utf-8")  # an unrelated quote stays

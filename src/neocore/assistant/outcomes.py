@@ -88,13 +88,16 @@ def nudge(history: list[float] | None, base: float = PRIOR) -> float:
 
 def remember(home: Path, *, host: str, session: str, prompt: str, items: list[dict[str, Any]],
              at: str) -> None:
-    """Note an injection for ``judge`` (local file; the texts are dropped once judged)."""
+    """Note an injection for ``judge`` (local file; the texts are dropped once judged). Secrets
+    are redacted, as memory keeps the message: a raw token is never written here."""
+    from neocore.assistant.memory import redact
+
     if not (host and session and items):
         return
     _append(home / "pending.jsonl", {
-        "at": at, "host": host, "session": session, "prompt": prompt[:3000],
+        "at": at, "host": host, "session": session, "prompt": redact(prompt)[:3000],
         "ids": [str(i["id"]) for i in items], "kinds": [i["kind"] for i in items],
-        "texts": [i["text"][:TEXT] for i in items],
+        "texts": [redact(str(i["text"]))[:TEXT] for i in items],
         "scores": [round(float(i.get("score") or 0), 3) for i in items],
         "learned_drop": [bool(i.get("learned_drop")) for i in items],
         "via": [str(i.get("via") or "") for i in items]})
