@@ -662,13 +662,13 @@ class Forgotten:
     however many texts were forgotten.
 
     A copy (at least 12 characters) quotes them when it holds a whole forgotten text, or when
-    it, or one of its lines, is a piece of one: a quote taken from it, a copy kept cut, an
-    excerpt (recall's excerpts are lines, often reordered). Sharing a line with one is no proof
-    (a copy holding a common line is not a copy of the text). Outside the forgotten messages'
-    own conversations a piece needs ``WORDING`` words, so a common phrase never blanks an
-    unrelated row. ``kept(words)``: whether memory that stays holds the same words in a row;
-    such wording is no proof either (the copy may quote what stays), so it never counts.
-    Copies are redacted when kept: the redacted wording counts too."""
+    it, or one of its lines, is a piece of one: a quote taken from it, a copy kept cut (even
+    mid-word), an excerpt (recall's excerpts are lines, often reordered). Sharing a line with
+    one is no proof (a copy holding a common line is not a copy of the text). Outside the
+    forgotten messages' own conversations a piece needs ``WORDING`` words, so a common phrase
+    never blanks an unrelated row. ``kept(words)``: whether memory that stays holds the same
+    words in a row; such wording is no proof either (the copy may quote what stays), so it
+    never counts. Copies are redacted when kept: the redacted wording counts too."""
 
     def __init__(self, texts: Iterable[str], *, threads: Iterable[str] = (),
                  kept: Callable[[str], bool] | None = None) -> None:
@@ -721,7 +721,8 @@ class Forgotten:
         if any(self._proof(text) for text in self._held(mine, own or unlabelled)):
             return True
         for piece in {mine, *lines}:
-            if len(piece) >= 12 and self._inside(piece, own) and self._proof(piece):
+            wording = self._inside(piece, own) if len(piece) >= 12 else ""
+            if wording and self._proof(wording):
                 return True
         return False
 
@@ -740,16 +741,26 @@ class Forgotten:
                         yield mine[start:end]
             start += len(words[i]) + 1
 
-    def _inside(self, piece: str, own: bool) -> bool:
-        """``piece`` is part of a forgotten text, whole words only. Outside the forgotten chats
-        it needs ``WORDING`` words, and the filter rules out nearly every other piece without
-        reading the texts."""
+    def _inside(self, piece: str, own: bool) -> str:
+        """The wording that makes ``piece`` part of a forgotten text, or "". Whole words: the
+        piece itself. A copy kept cut (logs cut long text by characters, mid-word) may start or
+        end with part of a word: then its inner words, ``WORDING`` at least, are the wording,
+        and only they are put to the proof. Outside the forgotten chats a piece needs
+        ``WORDING`` words, and the filter rules out nearly every other piece without reading
+        the texts."""
         words = piece.split()
         if len(words) < WORDING and not own:
-            return False
-        if not all(self._marked(words[i:i + WORDING]) for i in range(len(words) - WORDING + 1)):
-            return False
-        return f" {piece} " in self.blob
+            return ""
+        if self._runs(words) and f" {piece} " in self.blob:
+            return piece
+        inner = words[1:-1]
+        if len(inner) >= WORDING and self._runs(inner) and piece in self.blob:
+            return " ".join(inner)
+        return ""
+
+    def _runs(self, words: list[str]) -> bool:
+        """Every run of ``WORDING`` words in ``words`` may be in a forgotten text."""
+        return all(self._marked(words[i:i + WORDING]) for i in range(len(words) - WORDING + 1))
 
     def _proof(self, wording: str) -> bool:
         """Wording memory keeps elsewhere proves nothing."""

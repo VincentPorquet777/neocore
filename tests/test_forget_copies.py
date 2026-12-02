@@ -4,7 +4,7 @@ claim formed elsewhere is listed, can be previewed and undone; a correction that
 stored changes nothing; and a receipt never says "it holds" while the claim is still supplied.
 Round 2: a failed send keeps its rows findable, fragments go but shared wording stays, undo
 runs lose only what would bring the text back, and a reader never stalls a forget.
-No model call."""
+Round 3: copies cut mid-word from a long one-paragraph message go too. No model call."""
 
 from __future__ import annotations
 
@@ -480,3 +480,56 @@ def test_a_reader_never_stalls_a_forget_and_the_erasure_finishes_after_it(
     assert not store.erasure_pending(path)
     data = b"".join(p.read_bytes() for p in tmp_path.glob("neocore.db*") if p.is_file())
     assert token.encode() not in data and token.lower().encode() not in data
+
+
+_NAMES = "alpha bravo delta hotel kilos limas oscar tango".split()
+
+
+def _words(ks: range) -> str:
+    return " ".join(f"{_NAMES[k % 8]}{k:04d}" for k in ks)
+
+
+def test_cut_copies_of_a_long_one_paragraph_message_go_too(tmp_path: Path) -> None:
+    """Round 3, regression of findings 1, 2 and 5: logs cut long text by characters, so a copy
+    of a one-paragraph message over 3,000 characters starts or ends mid-word. The answers log,
+    a pending check, learnt-rule quotes and share rows queued before rows carried ids lose it;
+    a cut copy of wording kept memory also holds stays."""
+    shared = _words(range(220, 280))
+    long = ("My private notes: " + _words(range(220)) + " " + shared + " "
+            + _words(range(280, 360)) + " the end.")
+    tail = len(long) - 800
+    assert "\n" not in long and 3000 < len(long) <= memory.USER_CHARACTERS
+    assert all(long[i - 1].isalnum() and long[i].isalnum() for i in (500, 600, 2000, 3000, tail))
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z", long, "Noted."))
+    dev.capture(memory.Turn("codex", "s3", "t3", "/w", "2026-11-14T10:00:00Z", shared, "OK."))
+    user = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    _logged(tmp_path, {"own": long[:2000], "kept": "how do the web server logs rotate"}, "s1")
+    with (tmp_path / inspector.LOG).open("a", encoding="utf-8") as log:
+        log.write(json.dumps({"id": "shared", "host": "codex", "session": "s2",
+                              "prompt": shared[3:-4], "items": []}) + "\n")
+    (tmp_path / "pending.jsonl").write_text(json.dumps({
+        "host": "codex", "session": "s1", "prompt": long[:3000], "ids": ["other"],
+        "texts": ["Logs rotate weekly."]}) + "\n", encoding="utf-8")
+    for k, chat in enumerate(("codex:s1", "codex:s7", "codex:s8")):
+        prefs.record(tmp_path, "correction", "notes style", rule="Keep notes short.", quote=long,
+                     conversation=chat, now=f"2026-11-14T11:00:0{k}Z")
+    folder = share.folder(tmp_path)
+    folder.mkdir()
+    rows = [{**_row("what are my notes again", "notes"), "user_before": long[:600]},
+            {**_row("and what came after", "notes"), "reply_before_end": long[-800:]}]
+    stays = json.dumps({**_row("which words repeat in it", "notes"),
+                        "reply_before_end": shared[3:-4]})
+    (folder / "queue.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows) + stays
+                                        + "\n", encoding="utf-8")
+
+    scrubbed = inspector.apply(tmp_path, "forget", user, reason="private")["change"][
+        "copies_scrubbed"]
+    assert scrubbed == {"pending_checks": 1, "share_queue": 2, "answers_log": 1,
+                        "learnt_rule_quotes": 4, "learnt_rule_log": 3}
+    assert _blanked(tmp_path) == {"own"}
+    assert (tmp_path / "pending.jsonl").read_text(encoding="utf-8") == ""
+    for name in (prefs.FILE, prefs.LOG):
+        assert "private notes" not in (tmp_path / name).read_text(encoding="utf-8")
+    assert (folder / "queue.jsonl").read_text(encoding="utf-8").splitlines() == [stays]
