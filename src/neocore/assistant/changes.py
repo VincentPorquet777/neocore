@@ -22,7 +22,10 @@ withdrew keeps its verdict and dates, so undoing that correction brings it back 
 A pass can still be running while a forget runs: its copies are kept from its start, its
 ``run.json`` is written when it ends. The forget edits the copies of such a run too, and first
 writes the ids it erased (never text) to ``erased.jsonl``; the run, when it ends, takes them out of
-what it records (``_settle``), so its undo never brings back what was forgotten meanwhile.
+what it records (``_settle``), so its undo never brings back what was forgotten meanwhile. The
+same claim formed from messages that stay is written there too, and kept in the forget's own
+undo run: undoing that run puts it back and takes it out of ``erased.jsonl`` (``_unerase``), so
+from then on it keeps its verdicts and dates like any other fact.
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ from typing import Any
 
 LOG = "changes.jsonl"
 UNDO = "undo"  # Store.forget deletes this folder unless told the caller cleans it
-ERASED = "erased.jsonl"  # ids forgets erased, for passes that were running meanwhile
+ERASED = "erased.jsonl"  # ids forgets erased and no undo put back (passes running meanwhile)
 ERASED_DAYS = 7  # no pass runs this long
 STATE_FILES = ("sleep.json", "profile.json", "lessons.json", "preferences.json",
                "validity.json")
@@ -128,6 +131,34 @@ def erased(home: Path, since: str = "") -> set[str]:
     """Every id a forget erased since ``since`` (a run id's start: ``%Y%m%dT%H%M%S%f``)."""
     return {str(i) for line in _erased_lines(home / ERASED)
             if str(line.get("at") or "") >= since for i in line.get("ids") or []}
+
+
+def _unerase(memory: Any, facts_back: list[dict[str, Any]]) -> None:
+    """An undo put ``facts_back`` back: those now in the memory leave ``erased.jsonl``. A forget
+    writes there the same claim formed from messages that stay, and keeps it in an undo run of
+    its own; once that run is undone the fact is live again, like any other, so a pass that
+    withdraws it later keeps it for its undo (``_settle``), with its verdicts and dates
+    (``_gone_for_good``). A forgotten fact never comes back (its messages are gone), so it
+    stays. Called holding the copies lock, as ``note_erased`` is."""
+    from neocore.assistant import copies
+
+    path = memory.home / ERASED
+    lines = _erased_lines(path)
+    named = {str(f.get("fact_id")) for f in facts_back if isinstance(f, dict)}
+    named &= {str(i) for line in lines for i in line.get("ids") or []}
+    if not named:
+        return
+    back = {str(r["fact_id"]) for r in memory.store.rows(
+        "SELECT fact_id FROM recall_facts WHERE fact_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(named)),))}
+    if not back:
+        return
+    kept = [{**line, "ids": [i for i in line.get("ids") or [] if str(i) not in back]}
+            for line in lines]
+    temporary = path.with_name(f"{ERASED}.{os.getpid()}.tmp")
+    temporary.write_text("".join(json.dumps(line) + "\n" for line in kept if line["ids"]),
+                         encoding="utf-8")
+    copies.replace(temporary, path)
 
 
 def _settle(memory: Any, run_id: str, private: dict[str, Any]) -> dict[str, Any]:
@@ -371,11 +402,13 @@ def _undo(memory: Any, run_id: str) -> dict[str, Any]:
 def _restore_files(memory: Any, folder: Path, target: dict[str, Any]) -> None:
     """Put the run's state files back from its copies, holding the copies lock every writer of
     them holds (store.py, "Late writers"): each copy is read there, so what a forget's pass took
-    out of it stays out, and what must not come back is taken out (``_drop_stale``)."""
+    out of it stays out, and what must not come back is taken out (``_drop_stale``). The facts
+    the undo put back leave ``erased.jsonl`` first (``_unerase``)."""
     from neocore.assistant import copies
 
     home: Path = memory.home
     with copies.held(home):
+        _unerase(memory, target.get("facts_back") or [])
         for name in target["files"]:
             if name in target.get("absent", []):
                 (home / name).unlink(missing_ok=True)
@@ -437,12 +470,15 @@ def _drop_stale(memory: Any, name: str, state: dict[str, Any], run_id: str) -> b
 
 def _gone_for_good(memory: Any, ids: Collection[str], run_id: str) -> set[str]:
     """Of these fact ids, those no undo can bring back. Read while the undo holds the forget
-    owner lock (no forget runs meanwhile) and the copies lock: facts not in the memory that a
-    forget erased (``erased.jsonl``), or that no undo run other than ``run_id`` (the one being
-    undone, whose folder goes) keeps in its ``facts_back``. A fact a correction withdrew is in
-    that correction's ``facts_back``, so it is not gone. While a pass is still going (a folder
-    with no ``run.json`` yet: a correction in another process) what it withdrew is not written
-    down yet, so then only what a forget erased counts."""
+    owner lock (no forget runs meanwhile) and the copies lock: facts not in the memory that no
+    undo run other than ``run_id`` (the one being undone, whose folder goes) keeps in its
+    ``facts_back``. A fact a correction withdrew is in that correction's ``facts_back``, so it
+    is not gone; nor is the same claim a forget erased but kept in an undo run of its own, nor,
+    once that run is undone, the fact it put back (``_unerase``), whatever withdraws it later.
+    While a pass is still going (a folder with no ``run.json`` yet: a correction in another
+    process) what it withdrew is not written down yet: then, of the facts no run keeps, only
+    what a forget erased is gone (the pass takes that out of its record when it ends,
+    ``_settle``, and cannot have withdrawn one erased before it started)."""
     wanted = sorted({str(i) for i in ids if i})
     if not wanted:
         return set()
@@ -453,8 +489,8 @@ def _gone_for_good(memory: Any, ids: Collection[str], run_id: str) -> set[str]:
     missing = set(wanted) - held
     if not missing:
         return set()
-    gone = missing & erased(home)
     kept: set[str] = set()
+    going = False
     folder = home / UNDO
     for path in folder.iterdir() if folder.is_dir() else []:
         if not path.is_dir() or path.name == run_id:
@@ -462,7 +498,9 @@ def _gone_for_good(memory: Any, ids: Collection[str], run_id: str) -> set[str]:
         try:
             record = json.loads((path / "run.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return gone
+            going = True  # every other run is still read: any of them may keep the fact
+            continue
         kept |= {str(fact.get("fact_id")) for fact in record.get("facts_back") or []
                  if isinstance(fact, dict)}
-    return gone | (missing - kept)
+    gone = missing - kept
+    return gone & erased(home) if going else gone

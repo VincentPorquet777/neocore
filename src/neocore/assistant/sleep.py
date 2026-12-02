@@ -273,7 +273,9 @@ def _save(rows: Callable[..., Any], path: Path, before: dict[str, Any],
     """Write ``sleep.json`` holding the copies lock a forget's last pass holds. The model may
     have judged for minutes: a verdict taken out of the file meanwhile (a forget erased its
     fact) stays out, and what this pass added (a verdict, a fact seen or offered) is kept only
-    on facts still held with every source live (``store.live_facts``)."""
+    on facts still held with every source live (``store.live_facts``). A verdict it changed on
+    a fact not live (one a correction withdrew, which that correction's undo brings back, or
+    one naming a fact not live) is refused, and the fact keeps the verdict it had."""
     from neocore.assistant import copies
     from neocore.store import live_facts
 
@@ -286,8 +288,10 @@ def _save(rows: Callable[..., Any], path: Path, before: dict[str, Any],
         dropped = set(old) - set(_read(path).get("facts") or {})
         live = live_facts(rows, set(changed) | added | {
             v[1] for v in changed.values() if len(v) > 1 and v[1]})
-        state["facts"] = {f: v for f, v in verdicts.items() if f not in dropped and (
-            f not in changed or (f in live and (len(v) < 2 or not v[1] or v[1] in live)))}
+        refused = {f for f, v in changed.items()
+                   if f not in live or (len(v) > 1 and v[1] and v[1] not in live)}
+        state["facts"] = {f: old[f] if f in refused else v for f, v in verdicts.items()
+                          if f not in dropped and (f not in refused or f in old)}
         state["seen"] = sorted(f for f in seen if f not in added or f in live)
         state["offered"] = {f: n for f, n in offered.items() if f not in added or f in live}
         temporary = path.with_name(f"sleep.{os.getpid()}.tmp")

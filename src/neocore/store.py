@@ -54,7 +54,8 @@ Every writer of message-derived text or ids, and where it commits:
   - lessons' list of facts seen: ``lessons._save`` (``live_facts``); ``lessons.backfill``
     reads only facts with no ``dead_source``, and ``add_fact`` checks again;
   - sleep verdicts: ``sleep._save`` (from ``sleep`` and its reopen pass, and
-    ``hygiene._verdicts``), ``live_facts`` on every fact a verdict names;
+    ``hygiene._verdicts``), ``live_facts`` on every fact a verdict names; a change refused
+    leaves the verdict the fact had (a correction's undo brings the fact back with it);
   - dates a fact holds between: ``validity.set_range`` (``live_facts``; ValueError);
   - learnt rules: ``prefs.record``, ``settle``, ``set_flag`` read, add and write under the
     lock; a quote is the caller's own text, scrubbed by wording.
@@ -67,8 +68,10 @@ Every writer of message-derived text or ids, and where it commits:
   forget runs between its steps; its facts go back through ``put_facts``, and the state files
   are restored under the copies lock, each copy read there, with the briefings on a fact or
   message no longer live (``live_facts``, ``not_live``) taken out, and the verdicts and dates
-  (ids only) on a fact gone for good (``changes._gone_for_good``: erased by a forget, or kept
-  by no undo run). A fact a correction withdrew keeps them for that correction's undo.
+  (ids only) on a fact gone for good (``changes._gone_for_good``: kept by no undo run; while a
+  pass is still going, only one a forget erased). A fact a correction withdrew keeps them for
+  that correction's undo; so does the same claim a forget kept in an undo run of its own, and
+  once that run is undone the fact leaves ``erased.jsonl`` (``changes._unerase``).
 - Imports go through ``Store.capture`` and ``add_fact``.
 """
 
