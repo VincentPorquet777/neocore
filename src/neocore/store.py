@@ -154,6 +154,7 @@ class Store:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._erasure_checked = 0.0  # when a pending erasure was last looked for
+        self._closed = False
         self._connection = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
         self._connection.row_factory = sqlite3.Row
         if self.path != ":memory:":
@@ -209,9 +210,13 @@ class Store:
                     db.execute("PRAGMA main.schema_version").fetchone()[0])
 
     def close(self) -> None:
+        """Safe to call again: a closed handle has nothing left to finish or close."""
         with self._lock:
+            if self._closed:
+                return
             self.finish_erasure()
             self._connection.close()
+            self._closed = True
 
     # -- capture ---------------------------------------------------------------------------
 
@@ -340,11 +345,17 @@ class Store:
         if self.path == ":memory:":
             return True
         Path(self.path + ERASE_PENDING).touch()
-        return self.finish_erasure()
+        # The caller's own change-log line says whether the file is clean now.
+        return self._finish_erasure(later=False)
 
     def finish_erasure(self) -> bool:
         """Finish an erasure a reader held up, if one is pending and no reader holds it up any
-        more. Never waits. True when nothing is pending."""
+        more. Never waits. True when nothing is pending. When it finishes one, the change log
+        (``changes.jsonl`` beside the file) says the file is clean now: the forget's own line
+        said it was not yet."""
+        return self._finish_erasure(later=True)
+
+    def _finish_erasure(self, *, later: bool) -> bool:
         self._erasure_checked = time.monotonic()
         marker = Path(self.path + ERASE_PENDING)
         if self.path == ":memory:" or not marker.exists():
@@ -352,7 +363,16 @@ class Store:
         with self._lock:
             if self._connection.in_transaction or not self._checkpoint():
                 return False
-        marker.unlink(missing_ok=True)
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            return True  # another handle finished it, and said so
+        if later:
+            from neocore.assistant import changes
+
+            changes.log(Path(self.path).parent, {
+                "what": "erasure finished", "by": "neocore", "file_clean": True,
+                "note": "the freed pages a reader held up after a forget are erased now"})
         return True
 
     def _checkpoint(self) -> bool:
@@ -378,9 +398,12 @@ class Store:
                        replacement: str | None = None) -> None:
         """An edited message forked the conversation: the old branch stops being recalled."""
         at = _now()
+        # Two decisions can share one clock tick, as with access decisions: the id gets its
+        # own random part, and readers take them by time, then by the order written (rowid).
         with self.connection() as connection:
             connection.execute(
                 "INSERT INTO branch_status(disposition_id,branch_id,disposition,"
                 "replacement_branch_id,reason,created_at) VALUES(?,?,?,?,?,?)",
-                (_id("branch_", branch_id, at), branch_id, "abandoned", replacement, reason, at),
+                (_id("branch_", branch_id, at, uuid.uuid4().hex), branch_id, "abandoned",
+                 replacement, reason, at),
             )

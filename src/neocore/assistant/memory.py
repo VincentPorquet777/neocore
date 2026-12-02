@@ -548,6 +548,9 @@ class DevMemory:
         home = home or HOME
         self.home = home
         home.mkdir(parents=True, exist_ok=True)
+        from neocore.assistant.upgrade import redact_old_copies
+
+        redact_old_copies(home)  # once; a stat on every later start
         self.config = _read_json(home / "config.json")
         self.store = Store(home / "neocore.db")
         # Only a memory that loaded its own embedder follows `neocore embedder` switches; a

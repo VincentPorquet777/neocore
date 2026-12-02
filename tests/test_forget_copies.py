@@ -10,6 +10,7 @@ holding a token or password goes too, and new copies never hold one. No model ca
 from __future__ import annotations
 
 import json
+import os
 import time
 from argparse import Namespace
 from pathlib import Path
@@ -577,3 +578,118 @@ def test_a_copy_holding_a_token_goes_and_new_copies_never_hold_it(tmp_path: Path
         assert TOKEN not in text and "push the release branch" not in text
     assert "always use pnpm instead of npm" in (tmp_path / prefs.FILE).read_text(
         encoding="utf-8")  # an unrelated quote stays
+
+
+def _held_up(home: Path) -> tuple[store.Store, str]:
+    """A message in a memory, and another connection reading an older snapshot of its file: a
+    forget's erasure stays pending until that reader lets go."""
+    dev = memory.DevMemory(home, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T08:00:00Z", WITH_TOKEN,
+                            "Noted."))
+    message = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    reader = store.Store(home / "neocore.db")
+    reader._connection.execute("BEGIN")
+    reader._connection.execute("SELECT count(*) FROM evidence").fetchall()
+    return reader, message
+
+
+def test_a_store_closed_twice_while_its_erasure_is_pending(tmp_path: Path) -> None:
+    """The second close finished the erasure on a closed connection and raised
+    sqlite3.ProgrammingError. Closing is idempotent now."""
+    path = tmp_path / "neocore.db"
+    reader, message = _held_up(tmp_path)
+    writer = store.Store(path)
+    writer.forget(message, reason="private")
+    assert writer.settle_erasure() is False and store.erasure_pending(path)
+    writer.close()
+    writer.close()
+    assert store.erasure_pending(path)
+    reader._connection.execute("COMMIT")
+    reader.close()
+    reader.close()
+    assert not store.erasure_pending(path)
+
+
+def test_the_change_log_says_when_a_held_up_erasure_finishes(tmp_path: Path) -> None:
+    """changes.jsonl kept file_clean as it was at forget time: when the erasure a reader held
+    up finishes later, a line says the file is clean now. A forget that was clean at once
+    adds no such line."""
+    path = tmp_path / "neocore.db"
+    reader, message = _held_up(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s2", "t2", "/w", "2026-11-14T09:00:00Z",
+                            "The staging box is called hawthorn in the inventory", "Noted."))
+    other = _ids(dev, "codex:s2")["user"]
+    dev.store.close()
+    assert inspector.apply(tmp_path, "forget", message, reason="secret")["change"][
+        "file_clean"] is False
+    assert [e.get("file_clean") for e in changes.entries(tmp_path)] == [False]
+    reader._connection.execute("COMMIT")
+    reader.close()
+    assert not store.erasure_pending(path)
+    assert [(e["what"], e.get("file_clean")) for e in changes.entries(tmp_path)] == [
+        ("inspector: forget", False), ("erasure finished", True)]
+    assert inspector.apply(tmp_path, "forget", other, reason="stale")["change"]["file_clean"]
+    assert [e["what"] for e in changes.entries(tmp_path)].count("erasure finished") == 1
+
+
+def test_copies_older_versions_wrote_raw_are_redacted_once(tmp_path: Path) -> None:
+    """Before 0.3.15 pending checks, learnt-rule quotes and share rows could be written raw, a
+    token in them. The first start redacts them with the capture redact(), once, and changes
+    nothing else: a line or file with nothing to redact stays byte for byte."""
+    from neocore.assistant import upgrade
+
+    clean = json.dumps({"prompt": "caf\u00e9 notes, nothing secret", "texts": ["\u00e9t\u00e9"],
+                        "host": "codex"})
+    pending = tmp_path / "pending.jsonl"
+    pending.write_bytes((clean + "\r\n" + json.dumps(
+        {"at": "2026-11-14T09:00:01Z", "prompt": WITH_TOKEN, "texts": [WITH_TOKEN, "Fine."],
+         "ids": ["ev_1"]}) + "\r\n" + '{"half": "writ').encode())
+    signal = {"quote": WITH_TOKEN, "conversation": "codex:s7", "rule": "Ask before pushing."}
+    rules = {"signals": [signal, {"quote": "always use pnpm"}],
+             "prefs": {"pref-1": {"quote": WITH_TOKEN, "rule": "Ask before pushing."}}}
+    (tmp_path / prefs.FILE).write_text(json.dumps(rules), encoding="utf-8")
+    (tmp_path / prefs.LOG).write_text(json.dumps({"do": "signal", **signal}) + "\n"
+                                      + json.dumps({"do": "settle", "rule": "Use pnpm."}) + "\n",
+                                      encoding="utf-8")
+    run = tmp_path / changes.UNDO / "20261114T090000000000-abc123"
+    run.mkdir(parents=True)
+    os.link(tmp_path / prefs.FILE, run / prefs.FILE)  # undo copies are hard links
+    queued = {"prompt": WITH_TOKEN, "user_before": "", "reply_before_end": WITH_TOKEN,
+              "items": [{"kind": "fact", "text": WITH_TOKEN, "score": 0.5}],
+              "local": {"conversation": "codex:s1", "ids": ["ev_1"]}}
+    folder = share.folder(tmp_path)
+    folder.mkdir()
+    for name in ("queue.jsonl", "queue.sending"):
+        (folder / name).write_text(json.dumps(queued) + "\n", encoding="utf-8")
+    files = [pending, tmp_path / prefs.FILE, tmp_path / prefs.LOG, run / prefs.FILE,
+             folder / "queue.jsonl", folder / "queue.sending"]
+
+    memory.DevMemory(tmp_path, embedder=None).store.close()  # the first start
+    hidden = memory.redact(WITH_TOKEN)
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        assert TOKEN not in text and hidden in text, path
+    lines = pending.read_bytes().split(b"\r\n")
+    assert lines[0] == clean.encode() and lines[2] == b'{"half": "writ'
+    assert json.loads(lines[1]) == {"at": "2026-11-14T09:00:01Z", "prompt": hidden,
+                                    "texts": [hidden, "Fine."], "ids": ["ev_1"]}
+    assert prefs.load(tmp_path) == {
+        "signals": [{**signal, "quote": hidden}, {"quote": "always use pnpm"}],
+        "prefs": {"pref-1": {"quote": hidden, "rule": "Ask before pushing."}}}
+    assert json.loads((run / prefs.FILE).read_text(encoding="utf-8")) == prefs.load(tmp_path)
+    assert (tmp_path / prefs.LOG).read_text(encoding="utf-8").splitlines()[1] == json.dumps(
+        {"do": "settle", "rule": "Use pnpm."})
+    assert json.loads((folder / "queue.jsonl").read_text(encoding="utf-8")) == {
+        **queued, "prompt": hidden, "reply_before_end": hidden,
+        "items": [{"kind": "fact", "text": hidden, "score": 0.5}]}
+
+    after = {path: path.read_bytes() for path in files}
+    (tmp_path / upgrade.COPIES_REDACTED).unlink()
+    assert upgrade.redact_old_copies(tmp_path)  # run again: nothing changes
+    assert {path: path.read_bytes() for path in files} == after
+    with pending.open("a", encoding="utf-8") as handle:  # once: a later start leaves files be
+        handle.write(json.dumps({"prompt": WITH_TOKEN}) + "\n")
+    memory.DevMemory(tmp_path, embedder=None).store.close()
+    assert TOKEN in pending.read_text(encoding="utf-8")

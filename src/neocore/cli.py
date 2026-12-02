@@ -932,28 +932,35 @@ def correct_command(argv: list[str]) -> None:
               + " to correct it; `neocore undo` takes it back.")
 
 
+# A state the inspector names in one word that needs a few more to read right.
+STATE_WORDS = {"set-aside": "set aside: no longer shown in the chat"}
+
+
 def _tree_lines(node: dict[str, Any], indent: str = "  ") -> list[str]:
     """One supplied item and what was built on it, as plain text."""
     out: list[str] = []
+
+    def said(state: Any) -> str:
+        return STATE_WORDS.get(str(state), str(state))
 
     def short(text: str, size: int = 160) -> str:
         text = " ".join(str(text).split())
         return text if len(text) <= size else text[: size - 1] + "…"
 
     def fact(f: dict[str, Any], pad: str) -> None:
-        out.append(f"{pad}fact {f['id']} [{f['state']}] {short(f.get('text') or f.get('note', ''))}")
+        out.append(f"{pad}fact {f['id']} [{said(f['state'])}] {short(f.get('text') or f.get('note', ''))}")
         if f.get("sources"):
             out.append(pad + "  from " + ", ".join(
-                s["id"] + ("" if s.get("state") in (None, "active") else f" ({s['state']})")
+                s["id"] + ("" if s.get("state") in (None, "active") else f" ({said(s['state'])})")
                 for s in f["sources"]))
         if f.get("sleep"):
             out.append(f"{pad}  sleep: {f['sleep']['status']} {f['sleep'].get('by', '')}".rstrip())
         if f.get("holds"):
             out.append(f"{pad}  holds: {json.dumps(f['holds'])}")
         for twin in f.get("same_claim") or []:
-            out.append(f"{pad}  same claim: {twin['id']} [{twin['state']}] {short(twin['text'], 120)}")
+            out.append(f"{pad}  same claim: {twin['id']} [{said(twin['state'])}] {short(twin['text'], 120)}")
         for older in f.get("replaced") or []:
-            out.append(f"{pad}  replaced: {older['id']} [{older['state']}] {short(older['text'], 120)}")
+            out.append(f"{pad}  replaced: {older['id']} [{said(older['state'])}] {short(older['text'], 120)}")
         for key in f.get("briefings") or []:
             out.append(f"{pad}  briefing: {key}")
 
@@ -962,7 +969,7 @@ def _tree_lines(node: dict[str, Any], indent: str = "  ") -> list[str]:
         src = node.get("source") or {}
         where = " · ".join(x for x in (src.get("host_label") or src.get("host"), src.get("project"),
                                        str(src.get("at") or "")[:16], src.get("conversation")) if x)
-        out.append(f"message {node['id']} [{node['state']}] {where}")
+        out.append(f"message {node['id']} [{said(node['state'])}] {where}")
         if node.get("text"):
             out.append(f"{indent}\"{short(node['text'], 240)}\"")
         for f in node.get("facts") or []:
@@ -972,11 +979,11 @@ def _tree_lines(node: dict[str, Any], indent: str = "  ") -> list[str]:
     elif kind == "fact":
         fact(node, "")
         for s in node.get("sources") or []:
-            out.append(f"{indent}message {s['id']} [{s.get('state')}] "
+            out.append(f"{indent}message {s['id']} [{said(s.get('state'))}] "
                        f"{s.get('host_label') or ''} {str(s.get('at') or '')[:16]}: "
                        f"\"{short(s.get('text', ''), 200)}\"")
         for sib in node.get("siblings") or []:
-            out.append(f"{indent}also from these messages: {sib['id']} [{sib['state']}] "
+            out.append(f"{indent}also from these messages: {sib['id']} [{said(sib['state'])}] "
                        f"{short(sib['text'], 120)}")
     else:
         out.append(f"briefing {node['id']} [{node['state']}] built from {node['facts_used']} facts"

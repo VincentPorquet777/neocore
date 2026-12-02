@@ -353,7 +353,11 @@ next sync. Without `--apply` you see the plan; with it you get a receipt: the qu
 before, then again from a reopened memory with its index brought up to date, and "it holds"
 only if nothing withdrawn and none of its wording comes back. A correction is undoable
 (`neocore undo`); forget is permanent and also clears local copies quoting the text (pending
-checks, the opt-in NeoSift queue, the answers log, learnt-rule quotes).
+checks, the opt-in NeoSift queue, the answers log, learnt-rule quotes). Two limits are
+deliberate, so a common phrase never blanks an unrelated copy: in other chats a quoted piece
+needs 6 words or more, so a shorter fragment there (or a forgotten message under 6 words) is
+not blanked; and wording a message you keep also holds is kept, since the copy may quote that
+message.
 
 `neocore viewer` serves the page on 127.0.0.1 at a random port with a token made for that run,
 refuses requests without it, loads nothing from the internet and stops after 30 idle minutes.
@@ -452,9 +456,13 @@ neocore import claude-mem --since 2025-01-01 --yes             # reads ~/.claude
 - **No model, no network.** The import and recall make no model calls and no network calls.
   Big exports are read one conversation at a time; attachments are never opened (a 205 MB test
   export previewed in 10 s using under 40 MB of memory). If background facts are on, later syncs
-  form facts from these messages a few batches at a time with your model. `--no-facts` keeps an
-  import out of that, for good. A turn that is set aside loses its facts; if it comes back, they
-  are formed again (the import says so), unless it came in with `--no-facts`.
+  form facts from these messages a few batches at a time with your model. `--no-facts` keeps the
+  messages that run adds or brings back out of that, and the mark stays with them when they are
+  set aside and come back. A turn that is set aside loses its facts; if it comes back, they are
+  formed again (the import says so), unless its messages carry that mark. A message a later
+  import adds is new and carries no mark (for example a reply stored again as a new revision
+  when you switch the chat back to it): facts are formed from it unless that import also uses
+  `--no-facts`, and the import says so.
 
 ### Check it stays local: `neocore doctor --network`
 

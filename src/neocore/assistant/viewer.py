@@ -129,8 +129,16 @@ def _handler(app: _App, port_box: list[int]) -> type[BaseHTTPRequestHandler]:
             given = self.headers.get("X-NeoCore-Token") or query.get("t") or ""
             return hmac.compare_digest(given.encode(), app.token.encode())
 
+        def _read_body(self) -> bytes | None:
+            """The request body, read before any answer, refusals included: a connection
+            closed with bytes still unread is reset, and the client can lose the answer.
+            None when it is empty or over ``BODY_BYTES``."""
+            size = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(size) if 0 < size <= BODY_BYTES else None
+
         def _route(self, method: str) -> None:
             app.last = time.monotonic()
+            raw = self._read_body() if method == "POST" else None
             parts = urlsplit(self.path)
             query = {k: v[0] for k, v in parse_qs(parts.query).items()}
             if not self._allowed(query):
@@ -141,13 +149,12 @@ def _handler(app: _App, port_box: list[int]) -> type[BaseHTTPRequestHandler]:
                 return
             body: dict[str, Any] = {}
             if method == "POST":
-                size = int(self.headers.get("Content-Length") or 0)
                 kind = (self.headers.get("Content-Type") or "").split(";")[0].strip()
-                if kind != "application/json" or not 0 < size <= BODY_BYTES:
+                if kind != "application/json" or raw is None:
                     self._json(400, {"error": "bad request"})
                     return
                 try:
-                    body = json.loads(self.rfile.read(size))
+                    body = json.loads(raw)
                 except ValueError:
                     self._json(400, {"error": "bad request"})
                     return
@@ -279,7 +286,7 @@ section#view{min-width:0}
 .kind{font-size:11px;text-transform:uppercase;letter-spacing:1.2px;padding:3px 8px;border-radius:999px;border:1px solid var(--line);color:var(--c2)}
 .pill{font-size:12px;padding:2px 9px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line)}
 .pill.current,.pill.active{color:var(--ok)} .pill.withdrawn,.pill.gone,.pill.forgotten{color:var(--red)}
-.pill.replaced,.pill.duplicate,.pill.withheld{color:var(--warn)}
+.pill.replaced,.pill.duplicate,.pill.withheld,.pill.set-aside{color:var(--warn)}
 .text{white-space:pre-wrap;word-break:break-word;margin:10px 0;padding:10px 12px;border-left:2px solid var(--c2);background:var(--panel-2);border-radius:0 10px 10px 0}
 .src{color:var(--muted);font-size:13px}
 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:var(--faint);word-break:break-all}
@@ -374,7 +381,7 @@ async function call(path, body){
 const HOSTS = {"claude-code":"Claude Code", codex:"Codex", hermes:"Hermes", note:"Saved note", inspector:"Inspector"};
 function day(s){ if(!s) return ""; const d = new Date(s); return isNaN(d) ? s.slice(0,16) : d.toLocaleString(undefined,{day:"numeric",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"}); }
 function short(id){ return id && id.length > 18 ? id.slice(0, 16) + "…" : id; }
-const STATE = {current:"Current", active:"Active", withdrawn:"Withdrawn", forgotten:"Forgotten", gone:"No longer in memory",
+const STATE = {current:"Current", active:"Active", withdrawn:"Withdrawn", "set-aside":"Set aside (no longer shown in the chat)", forgotten:"Forgotten", gone:"No longer in memory",
   replaced:"Replaced", duplicate:"Same as another fact", withheld:"Withheld (a fact it used changed)", missing:"Missing"};
 function pill(state){ return h("span", {class: "pill " + state}, STATE[state] || state); }
 
@@ -449,7 +456,7 @@ function actions(target, small){
   if (["gone","forgotten","missing"].includes(target.state)) return null;
   const cls = small ? "link" : "btn";
   return h("div",{class: small ? "actions mini" : "actions"},
-    target.state === "withdrawn" ? null : h("button",{class:cls, type:"button", onclick: () => openAction("correct", target)}, small ? "Correct" : "Correct this"),
+    ["withdrawn","set-aside"].includes(target.state) ? null : h("button",{class:cls, type:"button", onclick: () => openAction("correct", target)}, small ? "Correct" : "Correct this"),
     h("button",{class:cls + " danger", type:"button", onclick: () => openAction("forget", target)}, small ? "Forget" : "Forget this"));
 }
 
@@ -493,7 +500,6 @@ function render(data){
       add(card, h("div",{class:"row"}, h("span",{class:"kind"},"Briefing"), pill(item.state)),
         item.changed_since ? h("div",{class:"error"}, "It has changed since this answer: this is the briefing as it is now, not exactly what the assistant received.") : null,
         item.text ? h("div",{class:"text"}, item.text) : null,
-        item.profile_state === "withheld" ? h("div",{class:"note"}, "The written part is withheld (a fact it used changed): it is not sent, so it is not shown. " + (rules.length ? "Only the learnt rules below are sent." : "Nothing of it is sent.")) : null,
         rules.length ? h("div",{class:"node"}, h("div",{class:"meta"},"Learnt rules sent with it:"),
           h("div",{class:"tree"}, rules.map(r => h("div",{class:"node"}, h("span",{class:"pill"}, r.status), " ", r.rule, h("div",{class:"mono"}, r.id + " · neocore prefs reject " + r.id))))) : null,
         h("div",{class:"note"}, item.note + " Built from " + item.facts_used + " facts" + (item.written_at ? ", written " + day(item.written_at) : "") + ". Correct or forget a fact above and the briefing is removed until the next sync rewrites it."));

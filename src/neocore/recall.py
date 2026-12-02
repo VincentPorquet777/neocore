@@ -1069,7 +1069,7 @@ class GovernedRecall:
             str(r["branch_id"]): str(r["disposition"])
             for r in self.store.rows(
                 "SELECT branch_id,disposition FROM branch_status "
-                "ORDER BY created_at,disposition_id"
+                "ORDER BY created_at,rowid"
             )
         }
         winners: dict[tuple[str, str, str, str], tuple[str, str, str | None]] = {}

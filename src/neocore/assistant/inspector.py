@@ -170,27 +170,32 @@ def _json_list(values: Iterable[str]) -> str:
 
 
 def _states(memory: Any, ids: Iterable[str]) -> dict[str, str]:
-    """``active``, ``withdrawn``, ``forgotten`` or ``missing`` for each message id."""
+    """``active``, ``withdrawn``, ``set-aside`` (an import set it aside: the chat no longer
+    shows it; the user never withdrew it), ``forgotten`` or ``missing`` for each message id."""
+    from neocore.assistant.importer import IMPORT
+
     ids = sorted(set(ids))
     if not ids:
         return {}
-    latest: dict[str, str] = {}
-    for r in _rows(memory, "SELECT evidence_id,state FROM evidence_access WHERE evidence_id IN "
-                           "(SELECT value FROM json_each(?)) ORDER BY created_at,rowid",
-                   (_json_list(ids),)):
-        latest[str(r["evidence_id"])] = str(r["state"])
+    latest: dict[str, tuple[str, str]] = {}
+    for r in _rows(memory, "SELECT evidence_id,state,authorized_by FROM evidence_access WHERE "
+                           "evidence_id IN (SELECT value FROM json_each(?)) "
+                           "ORDER BY created_at,rowid", (_json_list(ids),)):
+        latest[str(r["evidence_id"])] = (str(r["state"]), str(r["authorized_by"]))
     present = {str(r["evidence_id"]) for r in _rows(
         memory, "SELECT evidence_id FROM evidence WHERE evidence_id IN (SELECT value FROM "
                 "json_each(?))", (_json_list(ids),))}
     out = {}
     for ident in ids:
-        state = latest.get(ident, "active")
+        state, by = latest.get(ident, ("active", ""))
         if state == "forgotten" or (ident not in present and state != "active"):
             out[ident] = "forgotten" if state == "forgotten" else "withdrawn"
         elif ident not in present:
             out[ident] = "missing"
+        elif state == "active":
+            out[ident] = "active"
         else:
-            out[ident] = "active" if state == "active" else "withdrawn"
+            out[ident] = "set-aside" if state == "revoked" and by == IMPORT else "withdrawn"
     return out
 
 
@@ -346,8 +351,10 @@ def _fact_nodes(memory: Any, fact_ids: list[str], *, depth: int = 1) -> list[dic
             continue
         cited = sources.get(fact_id, [])
         verdict = verdicts.get(fact_id)
-        if cited and any(states.get(e) != "active" for e in cited):
-            state = "withdrawn"
+        held = {states.get(e) for e in cited} - {"active"}
+        if held:
+            # Resting only on messages an import set aside: the user withdrew nothing.
+            state = "set-aside" if held == {"set-aside"} else "withdrawn"
         elif verdict and verdict[0] == "duplicate":
             state = "duplicate"
         elif fact_id in replaced:
@@ -553,7 +560,7 @@ def plan(memory: Any, action: str, ident: str, *, sources: bool = True) -> dict[
         messages = _sources(memory, [ident]).get(ident, []) if sources else []
         direct = [ident]
     states = _states(memory, messages)
-    messages = [m for m in messages if states.get(m) in ("active", "withdrawn")]
+    messages = [m for m in messages if states.get(m) in ("active", "withdrawn", "set-aside")]
     resting = _facts_citing(memory, messages)
     retired = sorted(set(resting) | set(direct))
     cited = _sources(memory, retired)
