@@ -11,6 +11,10 @@ retire stale ones and write lessons use one of:
   ``llm_base_url`` and the key in the environment variable named by ``llm_key_env``.
 
 Every call runs without your hooks or session files, so memory never records its own work.
+
+``NEOCORE_NO_MODEL=1`` turns every model off for this process and the ones it starts: no backend
+is found on its own, and each ``ask`` here (and the hosted relevance and outcome checks) refuses
+before it reaches a model. The test suite sets it for the whole session.
 """
 
 from __future__ import annotations
@@ -72,6 +76,20 @@ def key_envs(config: dict[str, Any]) -> list[str]:
     return names
 
 
+NO_MODEL = "NEOCORE_NO_MODEL"
+
+
+def models_off() -> bool:
+    """True when ``NEOCORE_NO_MODEL`` forbids every model call."""
+    return os.environ.get(NO_MODEL, "") not in ("", "0")
+
+
+def refuse_if_off() -> None:
+    """Raise before a model (or a hosted scorer) is reached while ``NEOCORE_NO_MODEL`` is set."""
+    if models_off():
+        raise RuntimeError(f"{NO_MODEL} is set: no model calls")
+
+
 def _quiet() -> dict[str, str]:
     return child_env(NEOCORE_DISABLED="1")  # our own hooks stay out of these calls
 
@@ -96,6 +114,8 @@ def backend(config: dict[str, Any]) -> str:
     chosen = str(config.get("llm") or "")
     if chosen:
         return chosen
+    if models_off():
+        return "none"  # never pick up an installed CLI on our own
     if find_hermes():
         return "hermes"
     if find_codex():
@@ -128,6 +148,7 @@ def asker(config: dict[str, Any]) -> Ask | None:
 
 def codex(executable: str, model: str = "", effort: str = "low") -> Ask:
     def ask(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        refuse_if_off()
         with tempfile.TemporaryDirectory(prefix="neocore-codex-") as temp:
             schema_file, answer = Path(temp) / "schema.json", Path(temp) / "answer.json"
             schema_file.write_text(json.dumps(schema), encoding="utf-8")
@@ -150,6 +171,7 @@ def codex(executable: str, model: str = "", effort: str = "low") -> Ask:
 
 def hermes(executable: str, model: str = "", effort: str = "low") -> Ask:
     def ask(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        refuse_if_off()
         with tempfile.TemporaryDirectory(prefix="neocore-hermes-") as temp:
             query = Path(temp) / "query.txt"
             query.write_text(f"{prompt}\n\nReply with JSON only, matching this JSON Schema:\n"
@@ -180,6 +202,7 @@ def _json_in(text: str) -> dict[str, Any]:
 
 def claude(executable: str, model: str = "haiku") -> Ask:
     def ask(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        refuse_if_off()
         with tempfile.TemporaryDirectory(prefix="neocore-claude-") as temp:
             completed = subprocess.run(  # noqa: S603
                 [executable, "-p", "--model", model, "--output-format", "text",
@@ -195,6 +218,7 @@ def claude(executable: str, model: str = "haiku") -> Ask:
 
 def openai_compatible(base_url: str, key: str, model: str) -> Ask:
     def ask(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        refuse_if_off()
         body = {"model": model, "messages": [{"role": "user", "content": prompt}],
                 "response_format": {"type": "json_schema", "json_schema": {
                     "name": "answer", "schema": schema, "strict": True}}}

@@ -205,6 +205,7 @@ neocore recall "how did we deploy the worker last time"
 neocore status            # counts and configuration
 neocore stats --days 7    # live relevance, latency, errors, and prompt cost (below)
 neocore forget claude-code:<session-id>   # erase a conversation for good (audited)
+neocore forget claude-code:<session-id> --dry-run   # what it would delete; changes nothing
 neocore sift status       # NeoSift: installed, graphics card, in use
 neocore share status      # opt-in sharing: on/off, rows waiting and sent
 ```
@@ -294,10 +295,15 @@ neocore undo --list       # passes that can be taken back
 neocore undo RUN          # delete the facts that pass added and restore the files it changed
 ```
 
-Undo never touches what you said (the turns themselves); `neocore forget` deletes those for good,
-and it deletes every undo copy with them, since a copy may hold text derived from what is being
-forgotten. Passes are undone newest first when they changed the same files. The copies cost no
-disk space until a file changes (hard links), and the last 30 passes are kept.
+Undo never touches what you said (the turns themselves); `neocore forget` deletes those for good.
+The undo runs are kept: forget takes out of them only what would bring the forgotten text back
+(facts an undo would put back, a forgotten message to restore, briefings and learnt-rule quotes
+resting on it), and every other undo still works. An undo waits for a forget that is running
+(and a forget for an undo). It puts back no briefing resting on a message or fact no longer
+live, and no verdict or date on a fact gone for good; a fact a correction withdrew keeps its
+verdict and dates, so undoing that correction brings it back with them. Passes are undone
+newest first when they changed the same files. The copies cost no disk space until a file
+changes (hard links), and the last 30 passes are kept.
 
 ## Hygiene and corrections
 
@@ -353,7 +359,13 @@ next sync. Without `--apply` you see the plan; with it you get a receipt: the qu
 before, then again from a reopened memory with its index brought up to date, and "it holds"
 only if nothing withdrawn and none of its wording comes back. A correction is undoable
 (`neocore undo`); forget is permanent and also clears local copies quoting the text (pending
-checks, the opt-in NeoSift queue, the answers log, learnt-rule quotes).
+checks, the opt-in NeoSift queue, the answers log, learnt-rule quotes). The same claim formed
+from other conversations is deleted with it, and only that can be put back: forget prints the
+`neocore undo <run>` that does it. Limits, so a common phrase never blanks an unrelated copy: a
+message under 12 characters (ignoring spacing, case and punctuation) is not blanked from other
+copies; in other chats a quoted fragment under 6 words (or a forgotten message under 6 words)
+is not blanked; and wording a message you keep also holds is kept, since the copy may quote
+that message.
 
 `neocore viewer` serves the page on 127.0.0.1 at a random port with a token made for that run,
 refuses requests without it, loads nothing from the internet and stops after 30 idle minutes.
@@ -452,9 +464,14 @@ neocore import claude-mem --since 2025-01-01 --yes             # reads ~/.claude
 - **No model, no network.** The import and recall make no model calls and no network calls.
   Big exports are read one conversation at a time; attachments are never opened (a 205 MB test
   export previewed in 10 s using under 40 MB of memory). If background facts are on, later syncs
-  form facts from these messages a few batches at a time with your model. `--no-facts` keeps an
-  import out of that, for good. A turn that is set aside loses its facts; if it comes back, they
-  are formed again (the import says so), unless it came in with `--no-facts`.
+  form facts from these messages a few batches at a time with your model. `--no-facts` keeps the
+  messages that run adds or brings back out of that, and the mark stays with them when they are
+  set aside and come back. A turn that is set aside loses its facts; if it comes back, they are
+  formed again (the import says so), unless its messages carry that mark. A reply stored again
+  when you switch the chat back to it is the same message: it keeps its facts and its mark,
+  and the import says when it kept the mark. Only new text, such as a newly regenerated reply,
+  arrives with no mark: facts are formed from it unless that import also uses `--no-facts`,
+  and the import's `Facts:` line counts it.
 
 ### Check it stays local: `neocore doctor --network`
 

@@ -623,7 +623,10 @@ def prefs_command(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     home = memory.HOME
     if args.action == "list":
-        data = prefs.settle(home) if (home / prefs.FILE).exists() else prefs.load(home)
+        try:
+            data = prefs.settle(home) if (home / prefs.FILE).exists() else prefs.load(home)
+        except TimeoutError:  # a forget holds the copies: list the rules as they stand
+            data = prefs.load(home)
         rows = [p for p in data["prefs"].values() if args.all or p["status"] in prefs.ACTIVE]
         for pref in sorted(rows, key=lambda p: (p["status"] not in prefs.ACTIVE, p["id"])):
             flags = ("pinned, " if pref.get("pinned") else "") + pref["status"]
@@ -653,6 +656,9 @@ def prefs_command(argv: list[str]) -> None:
                                   pinned={"pin": True, "unpin": False}.get(args.action))
         except KeyError:
             sys.exit(f"no learnt rule {args.id} (`neocore prefs list --all`)")
+        except TimeoutError:
+            sys.exit("another NeoCore process is busy with the local copies: run the same "
+                     "command again in a moment")
         print(json.dumps(pref, indent=1))
 
 
@@ -774,12 +780,17 @@ def forget(args: argparse.Namespace) -> None:
         done = inspector.forget_for_good(
             dev, ids, why=args.reason or "forgotten by the user", what="forget", by="cli",
             conversations=conversations, log={"conversation": args.conversation})
+    except (TimeoutError, PermissionError):
+        sys.exit(inspector.busy("forget"))
     finally:
         dev.store.close()
     print(f"forgot {len(ids)} messages of {args.conversation}"
           + (f" and {len(done['facts'])} facts built on them" if done["facts"] else ""))
     _same_claim_lines(done["same_claim"], undo=done["undo"])
     _file_clean_line(done)
+
+
+# What a forget, correction or undo that met a busy lock says: ``inspector.BUSY``.
 
 
 def _file_clean_line(done: dict[str, Any]) -> None:
@@ -868,6 +879,10 @@ def undo_command(argv: list[str]) -> None:
         sys.exit(f"no run {args.run} to undo (`neocore undo --list`)")
     except ValueError as error:
         sys.exit(str(error))
+    except (TimeoutError, PermissionError):  # it finishes a stopped forget first
+        from neocore.assistant import inspector
+
+        sys.exit(inspector.busy("undo"))
 
 
 def hygiene_command(argv: list[str]) -> None:
@@ -932,28 +947,35 @@ def correct_command(argv: list[str]) -> None:
               + " to correct it; `neocore undo` takes it back.")
 
 
+# A state the inspector names in one word that needs a few more to read right.
+STATE_WORDS = {"set-aside": "set aside: no longer shown in the chat"}
+
+
 def _tree_lines(node: dict[str, Any], indent: str = "  ") -> list[str]:
     """One supplied item and what was built on it, as plain text."""
     out: list[str] = []
+
+    def said(state: Any) -> str:
+        return STATE_WORDS.get(str(state), str(state))
 
     def short(text: str, size: int = 160) -> str:
         text = " ".join(str(text).split())
         return text if len(text) <= size else text[: size - 1] + "…"
 
     def fact(f: dict[str, Any], pad: str) -> None:
-        out.append(f"{pad}fact {f['id']} [{f['state']}] {short(f.get('text') or f.get('note', ''))}")
+        out.append(f"{pad}fact {f['id']} [{said(f['state'])}] {short(f.get('text') or f.get('note', ''))}")
         if f.get("sources"):
             out.append(pad + "  from " + ", ".join(
-                s["id"] + ("" if s.get("state") in (None, "active") else f" ({s['state']})")
+                s["id"] + ("" if s.get("state") in (None, "active") else f" ({said(s['state'])})")
                 for s in f["sources"]))
         if f.get("sleep"):
             out.append(f"{pad}  sleep: {f['sleep']['status']} {f['sleep'].get('by', '')}".rstrip())
         if f.get("holds"):
             out.append(f"{pad}  holds: {json.dumps(f['holds'])}")
         for twin in f.get("same_claim") or []:
-            out.append(f"{pad}  same claim: {twin['id']} [{twin['state']}] {short(twin['text'], 120)}")
+            out.append(f"{pad}  same claim: {twin['id']} [{said(twin['state'])}] {short(twin['text'], 120)}")
         for older in f.get("replaced") or []:
-            out.append(f"{pad}  replaced: {older['id']} [{older['state']}] {short(older['text'], 120)}")
+            out.append(f"{pad}  replaced: {older['id']} [{said(older['state'])}] {short(older['text'], 120)}")
         for key in f.get("briefings") or []:
             out.append(f"{pad}  briefing: {key}")
 
@@ -962,7 +984,7 @@ def _tree_lines(node: dict[str, Any], indent: str = "  ") -> list[str]:
         src = node.get("source") or {}
         where = " · ".join(x for x in (src.get("host_label") or src.get("host"), src.get("project"),
                                        str(src.get("at") or "")[:16], src.get("conversation")) if x)
-        out.append(f"message {node['id']} [{node['state']}] {where}")
+        out.append(f"message {node['id']} [{said(node['state'])}] {where}")
         if node.get("text"):
             out.append(f"{indent}\"{short(node['text'], 240)}\"")
         for f in node.get("facts") or []:
@@ -972,11 +994,11 @@ def _tree_lines(node: dict[str, Any], indent: str = "  ") -> list[str]:
     elif kind == "fact":
         fact(node, "")
         for s in node.get("sources") or []:
-            out.append(f"{indent}message {s['id']} [{s.get('state')}] "
+            out.append(f"{indent}message {s['id']} [{said(s.get('state'))}] "
                        f"{s.get('host_label') or ''} {str(s.get('at') or '')[:16]}: "
                        f"\"{short(s.get('text', ''), 200)}\"")
         for sib in node.get("siblings") or []:
-            out.append(f"{indent}also from these messages: {sib['id']} [{sib['state']}] "
+            out.append(f"{indent}also from these messages: {sib['id']} [{said(sib['state'])}] "
                        f"{short(sib['text'], 120)}")
     else:
         out.append(f"briefing {node['id']} [{node['state']}] built from {node['facts_used']} facts"
@@ -1080,6 +1102,10 @@ def inspect_command(argv: list[str], *, viewer: bool = False) -> None:
                  "(`neocore inspect --list` shows recent answers)")
     except ValueError as error:
         sys.exit(str(error))
+    except (TimeoutError, PermissionError):
+        if not (ident and args.apply):
+            raise
+        sys.exit(inspector.busy(action))  # it finishes a stopped forget first, or is one
     finally:
         dev.store.close()
     if args.json:
@@ -1162,7 +1188,7 @@ def valid_command(argv: list[str]) -> None:
         try:
             with changes.run(dev, "validity: " + args.fact, by="cli"):
                 validity.set_range(dev.home, args.fact, start=args.start, until=args.until,
-                                   clear=args.clear)
+                                   clear=args.clear, rows=dev.store.rows)
         except ValueError as error:
             sys.exit(str(error))
     span = validity.ranges(dev.home, dev.store.rows, {args.fact: str(row[0]["occurred_at"])})

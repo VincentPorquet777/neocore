@@ -36,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from neocore.store import revision_family_key, revision_thread_bucket
+from neocore.store import begin_write, not_live, revision_family_key, revision_thread_bucket
 from neocore.temporal import annotate
 
 # The empty bucket preserves older Evidence with missing or non-string turn IDs.
@@ -382,6 +382,14 @@ class GovernedRecall:
                 # An index on turn identity must not reorder the bounded embedding backlog.
                 " ORDER BY e.rowid"
             ).fetchall()
+            if rows:
+                # The write lock first, then the check (store.py, "Late writers"): a message a
+                # forget withdrew or deleted since the read above is never indexed. Indexed
+                # and purged, its words would stay in a full-text segment (a 'delete' leaves
+                # them there until a merge, and the forget's merge has run).
+                begin_write(connection)
+                late = not_live(connection, [str(r["evidence_id"]) for r in rows])
+                rows = [r for r in rows if str(r["evidence_id"]) not in late]
             for row in rows:
                 evidence_id = str(row["evidence_id"])
                 content = str(row["content"])
@@ -532,7 +540,13 @@ class GovernedRecall:
         withdrawn message: the facts it purged come back without a model call)."""
         put = 0
         with self.store.connection() as connection:
+            begin_write(connection)
+            # Only facts whose every source is live now: an undo restores a withdrawn message
+            # before it puts back its facts, and a forgotten one never comes back.
+            dead = not_live(connection, {str(e) for fact in facts for e in fact["sources"]})
             for fact in facts:
+                if not fact["sources"] or dead & {str(e) for e in fact["sources"]}:
+                    continue
                 cursor = connection.execute(
                     "INSERT OR IGNORE INTO recall_facts(fact_id,occurred_at,text,former,formed_at) "
                     "VALUES(?,?,?,?,?)", tuple(fact[k] for k in
@@ -673,11 +687,15 @@ class GovernedRecall:
                 continue
             counts["batches"] += 1
             with self.store.connection() as connection:
+                # The extractor read these messages seconds or minutes ago: a fact resting on
+                # one withdrawn or forgotten since is never written (store.py, "Late writers").
+                begin_write(connection)
+                dead = not_live(connection, supplied)
                 for item in items:
                     text = " ".join(str(item.get("text") or "").split())
                     sources = sorted({str(s) for s in item.get("source_evidence_ids") or []})
                     if (not text or len(text) > FACT_CHARACTERS or not sources
-                            or not set(sources) <= set(supplied)):
+                            or not set(sources) <= set(supplied) or dead & set(sources)):
                         counts["rejected"] += 1
                         continue
                     fact_id = "fact_" + hashlib.sha256(
@@ -712,18 +730,21 @@ class GovernedRecall:
         sources = sorted(set(sources))
         if not text or len(text) > FACT_CHARACTERS or not sources:
             return None
-        found = self.store.rows(
-            f"SELECT evidence_id,timestamp FROM evidence WHERE evidence_id IN "  # noqa: S608
-            f"({','.join('?' * len(sources))})", tuple(sources))
-        if len(found) != len(sources):
-            return None
         fact_id = "fact_" + hashlib.sha256(
             json.dumps([sources, text]).encode()).hexdigest()[:20]
         with self.store.connection() as connection:
+            # Checked in the transaction that writes it: a caller (a lesson pass) read its
+            # sources before a model call, and a forget may have taken one meanwhile.
+            begin_write(connection)
+            if not_live(connection, sources):
+                return None
+            found = connection.execute(
+                "SELECT timestamp FROM evidence WHERE evidence_id IN (SELECT value FROM "
+                "json_each(?))", (json.dumps(sources),)).fetchall()
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO recall_facts(fact_id,occurred_at,text,former,formed_at) "
                 "VALUES(?,?,?,?,?)",
-                (fact_id, max(str(r["timestamp"]) for r in found), text, former,
+                (fact_id, max(str(r[0]) for r in found), text, former,
                  datetime.now().astimezone().isoformat()),
             )
             if not cursor.rowcount:
@@ -736,8 +757,18 @@ class GovernedRecall:
         return fact_id
 
     def _mark_formed(self, evidence_ids: list[str], status: str) -> None:
+        """Mark messages formed, failed or skipped while they are live. "skipped" stays on a
+        withdrawn message still held (a restore spends no model call on it); a formed or failed
+        mark on a withdrawn one would stop a restore forming it again."""
         now = datetime.now().astimezone().isoformat()
         with self.store.connection() as connection:
+            begin_write(connection)
+            dead = not_live(connection, evidence_ids)
+            if status == "skipped":
+                dead -= {str(r[0]) for r in connection.execute(
+                    "SELECT evidence_id FROM evidence WHERE evidence_id IN (SELECT value FROM "
+                    "json_each(?))", (json.dumps(sorted(dead)),))}
+            evidence_ids = [e for e in evidence_ids if e not in dead]
             connection.executemany(
                 "INSERT INTO recall_fact_formed(evidence_id,status,attempts,updated_at) "
                 "VALUES(?,?,1,?) ON CONFLICT(evidence_id) DO UPDATE SET status=excluded.status,"
@@ -1069,7 +1100,7 @@ class GovernedRecall:
             str(r["branch_id"]): str(r["disposition"])
             for r in self.store.rows(
                 "SELECT branch_id,disposition FROM branch_status "
-                "ORDER BY created_at,disposition_id"
+                "ORDER BY created_at,rowid"
             )
         }
         winners: dict[tuple[str, str, str, str], tuple[str, str, str | None]] = {}

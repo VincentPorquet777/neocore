@@ -12,6 +12,7 @@ that file undoes the pass. Dev memory only.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -56,16 +57,23 @@ def _read(path: Path) -> dict[str, Any]:
 
 def backfill(rows: Callable[..., Any], add_fact: AddFact, home: Path, ask: Ask,
              max_calls: int = 2) -> dict[str, int]:
-    """Write lessons for up to ``max_calls`` packs of failure facts not yet considered."""
+    """Write lessons for up to ``max_calls`` packs of failure facts not yet considered. Only
+    facts every source of which is live are read (``store.dead_source``): a fact resting on a
+    withdrawn, forgotten or moved message is never sent to the model. A lesson is written by
+    ``add_fact``, which checks its sources again as it commits."""
+    from neocore.store import dead_source
+
     path = home / "lessons.json"
     state = _read(path)
-    seen: set[str] = set(state.get("seen", []))
+    before: set[str] = set(state.get("seen", []))
+    seen = set(before)
     sources: dict[str, list[str]] = {}
     for row in rows("SELECT fact_id,evidence_id FROM recall_fact_sources"):
         sources.setdefault(str(row["fact_id"]), []).append(str(row["evidence_id"]))
     facts = [
         {"id": str(r["fact_id"]), "at": str(r["occurred_at"]), "text": str(r["text"])}
-        for r in rows("SELECT fact_id,occurred_at,text FROM recall_facts ORDER BY occurred_at")
+        for r in rows("SELECT f.fact_id,f.occurred_at,f.text FROM recall_facts f WHERE NOT "
+                      f"{dead_source('f.fact_id')} ORDER BY f.occurred_at")
         if str(r["fact_id"]) not in seen and not str(r["text"]).lower().startswith("lesson:")
     ]
     todo = [f for f in facts if FAILURE.search(f["text"])]
@@ -93,8 +101,23 @@ def backfill(rows: Callable[..., Any], add_fact: AddFact, home: Path, ask: Ask,
             if cited and add_fact(text, cited, former="lesson-backfill"):
                 counts["lessons"] += 1
         seen.update(f["id"] for f in pack)
-    state["seen"] = sorted(seen)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        _save(rows, path, state, before, seen)
+    except TimeoutError:  # a forget holds the copies: the next sync considers them again
+        counts["busy"] = 1
     return counts
+
+
+def _save(rows: Callable[..., Any], path: Path, state: dict[str, Any], before: set[str],
+          seen: set[str]) -> None:
+    """Write the facts seen holding the copies lock: an id this pass added is kept only for a
+    fact still held with every source live then (``store.live_facts``)."""
+    from neocore.assistant import copies
+    from neocore.store import live_facts
+
+    with copies.held(path.parent):
+        live = live_facts(rows, seen - before)
+        state["seen"] = sorted(f for f in seen if f in before or f in live)
+        temporary = path.with_name(f"lessons.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(state), encoding="utf-8")
+        copies.replace(temporary, path)  # a reader may have it open for a moment (Windows)

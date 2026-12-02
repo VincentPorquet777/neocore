@@ -18,7 +18,9 @@ ones. ``learning`` in ``config.json``: ``shadow`` (default) logs what the nudge 
 from __future__ import annotations
 
 import json
+import os
 import time
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -103,45 +105,79 @@ def remember(home: Path, *, host: str, session: str, prompt: str, items: list[di
         "via": [str(i.get("via") or "") for i in items]})
 
 
-def _reply(rows: Any, thread: str, at: datetime) -> str | None:
-    """The stored reply to the prompt recalled at ``at``: that turn is stamped with the prompt's
-    own time, a second or so before its recall."""
-    best: tuple[float, str] | None = None
-    for row in rows("SELECT timestamp, metadata_json FROM evidence WHERE thread_id=? AND "
-                    "speaker='User'", (thread,)):
+def _reply(rows: Any, thread: str, at: datetime) -> tuple[str, list[str]] | None:
+    """The stored reply to the prompt recalled at ``at``, with the ids of that turn's prompt and
+    reply: that turn is stamped with the prompt's own time, a second or so before its recall."""
+    best: tuple[float, str, str] | None = None
+    for row in rows("SELECT evidence_id, timestamp, metadata_json FROM evidence WHERE "
+                    "thread_id=? AND speaker='User'", (thread,)):
         when = _at(str(row["timestamp"]))
         if when is None:
             continue
         gap = (at - when).total_seconds()
         if -5 <= gap <= 120 and (best is None or abs(gap) < best[0]):
-            best = (abs(gap), json.loads(row["metadata_json"]).get("turn_id"))
+            best = (abs(gap), json.loads(row["metadata_json"]).get("turn_id"),
+                    str(row["evidence_id"]))
     if best is None:
         return None
-    for row in rows("SELECT content, metadata_json FROM evidence WHERE thread_id=? AND "
-                    "speaker!='User'", (thread,)):
+    for row in rows("SELECT evidence_id, content, metadata_json FROM evidence WHERE "
+                    "thread_id=? AND speaker!='User'", (thread,)):
         if json.loads(row["metadata_json"]).get("turn_id") == best[1]:
-            return str(row["content"])
+            return str(row["content"]), [best[2], str(row["evidence_id"])]
     return None
 
 
+def _key(record: dict[str, Any]) -> str:
+    return json.dumps(record, sort_keys=True)
+
+
 def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
-          max_turns: int = 20) -> dict[str, int]:
-    """Judge pending recalls whose reply is stored. ``ask(prompt, reply, texts) -> [P(needed)]``."""
+          max_turns: int = 20, readable: Any = None) -> dict[str, int]:
+    """Judge pending recalls whose reply is stored. ``ask(prompt, reply, texts) -> [P(needed)]``.
+    Each ask takes seconds, and a forget meanwhile scrubs ``pending.jsonl``: a record it took
+    out is never asked about after that, and never written back. Nothing withdrawn or forgotten
+    is ever asked about: a forget that stopped after withdrawing (or whose scrub waited too long
+    for the copies) has not taken its records out yet, so a record whose memories, prompt or
+    reply recall can no longer read (``readable(ids) -> ids``; default ``share._readable``)
+    leaves the file unasked. What it learnt (``outcomes.jsonl``, ``usage.json``) and the file
+    less what it judged are written together at the end, holding the copies lock, for records
+    still readable then; a judge that cannot take the lock writes nothing (``busy``) and the
+    next sync judges those records again, so nothing is ever counted twice."""
+    from neocore.assistant import copies, share
+
     now = now or datetime.now().astimezone()
-    pending = _lines(home / "pending.jsonl")
+    path = home / "pending.jsonl"
+    pending = _lines(path)
     if not pending:
         return {"judged": 0, "waiting": 0}
-    history = usage(home)
-    keep: list[dict[str, Any]] = []
-    judged = failed = 0
+    readable = readable or (lambda ids: share._readable(home, ids))
+    done: list[dict[str, Any]] = []  # judged, withdrawn or too old: they leave the file
+    learnt: list[tuple[dict[str, Any], set[str], list[float]]] = []
+    judged = failed = withdrawn = 0
     for record in pending:
         at = _at(str(record.get("at") or ""))
         if at is None or now - at > timedelta(hours=PENDING_HOURS):
+            done.append(record)
             continue
-        reply = _reply(rows, f"{record['host']}:{record['session']}", at) \
+        found = _reply(rows, f"{record['host']}:{record['session']}", at) \
             if judged + failed < max_turns else None
-        if reply is None:
-            keep.append(record)
+        if found is None:
+            continue
+        reply, turn = found
+        quoted = {str(i) for i in record.get("ids") or []} | set(turn)
+        try:
+            # Read holding the lock a forget's scrub holds: the file as the scrub left it (and
+            # on Windows a read meanwhile would make the scrub's replace fail).
+            with copies.held(home):
+                there = record in _lines(path)
+                live = readable(quoted) if there else set()
+        except OSError:
+            break  # another process holds the copies, or memory is busy: the next sync
+        if not there:
+            continue  # gone: a forget took it out
+        if not quoted <= live:
+            withdrawn += 1  # withdrawn or forgotten since it was noted: never sent
+            done.append(record)
             continue
         try:
             needed = [float(x) for x in ask(record["prompt"], reply, record["texts"])]
@@ -149,9 +185,37 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
                 raise ValueError("verdict count")
         except Exception:  # noqa: BLE001 - the scorer's errors; try again next sync
             failed += 1
-            keep.append(record)
             continue
         judged += 1
+        done.append(record)
+        learnt.append((record, quoted, needed))
+    counts = {"judged": judged, "failed": failed, **({"withdrawn": withdrawn} if withdrawn else {})}
+    if not done:  # nothing leaves the file: it stays as it is
+        return {**counts, "waiting": len(pending)}
+    try:
+        with copies.held(home):  # the files as they are now: recalls made while judging stay
+            late = _write_judged(home, learnt, readable, now)
+            keep = _write_pending(path, done)
+    except TimeoutError:  # another process holds the copies: the next sync judges them again
+        return {"judged": 0, "failed": failed, "busy": judged, "waiting": len(pending)}
+    if late:  # withdrawn or forgotten while it was asked about: nothing of it was kept
+        counts = {**counts, "judged": judged - late, "withdrawn": withdrawn + late}
+    return {**counts, "waiting": len(keep)}
+
+
+def _write_judged(home: Path, learnt: list[tuple[dict[str, Any], set[str], list[float]]],
+                  readable: Any, now: datetime) -> int:
+    """Holding the copies lock: what the judged records taught (``outcomes.jsonl``,
+    ``usage.json``), for those recall can still read now. Returns how many it left out."""
+    from neocore.assistant import copies
+
+    live = readable(set().union(*(quoted for _, quoted, _ in learnt))) if learnt else set()
+    history = usage(home)
+    late = 0
+    for record, quoted, needed in learnt:
+        if not quoted <= live:
+            late += 1
+            continue
         for item, value in zip(record["ids"], needed, strict=True):
             for name in (item, ALL):
                 shown, total = history.get(name, [0, 0.0])
@@ -162,14 +226,28 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
             "scores": record["scores"], "needed": [round(x, 3) for x in needed],
             "learned_drop": record.get("learned_drop") or [False] * len(needed),
             "via": record.get("via") or [""] * len(needed)})
-    temporary = home / "usage.tmp"
-    temporary.write_text(json.dumps(history), encoding="utf-8")
-    temporary.replace(home / "usage.json")
-    keep += _lines(home / "pending.jsonl")[len(pending):]  # recalls made while judging
-    temporary = home / "pending.tmp"
+    if len(learnt) > late:
+        temporary = home / f"usage.{os.getpid()}.tmp"
+        temporary.write_text(json.dumps(history), encoding="utf-8")
+        copies.replace(temporary, home / "usage.json")
+    return late
+
+
+def _write_pending(path: Path, done: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Holding the copies lock: ``pending.jsonl`` as it is now, less ``done``."""
+    from neocore.assistant import copies
+
+    gone = Counter(_key(r) for r in done)
+    keep = []
+    for record in _lines(path):
+        if gone[_key(record)] > 0:
+            gone[_key(record)] -= 1
+            continue
+        keep.append(record)
+    temporary = path.with_name(f"pending.{os.getpid()}.tmp")
     temporary.write_text("".join(json.dumps(r) + "\n" for r in keep), encoding="utf-8")
-    temporary.replace(home / "pending.jsonl")
-    return {"judged": judged, "failed": failed, "waiting": len(keep)}
+    copies.replace(temporary, path)  # a reader may have it open for a moment (Windows)
+    return keep
 
 
 def jev_needed(key: str, timeout: float = 30.0) -> Any:
@@ -179,6 +257,9 @@ def jev_needed(key: str, timeout: float = 30.0) -> Any:
     from neocore.assistant.filter import _UNTRUSTED, ENDPOINT, MODEL
 
     def ask(prompt: str, reply: str, texts: list[str]) -> list[float]:
+        from neocore import llm
+
+        llm.refuse_if_off()
         body = {
             "model": MODEL,
             "state": {"user_prompt": prompt[:3000], "assistant_reply": reply[:6000],

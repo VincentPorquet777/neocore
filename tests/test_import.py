@@ -8,6 +8,7 @@ import io
 import json
 import socket
 import sqlite3
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -15,8 +16,8 @@ from typing import Any
 
 import pytest
 
-from neocore import cli
-from neocore.assistant import importer, memory, netcheck
+from neocore import cli, llm
+from neocore.assistant import importer, inspector, memory, netcheck
 
 
 def _node(node_id: str, parent: str | None, children: list[str], role: str, text: Any,
@@ -401,6 +402,9 @@ def test_doctor_network_names_the_hosted_relevance_scorer(
     (home / "config.json").write_text(json.dumps(
         {"relevance": "filter", "relevance_scorer": "jev", "relevance_key_file": str(key)}),
         encoding="utf-8")
+    # The scorer must try to reach its host to be counted; the check blocks every connection
+    # itself, so nothing leaves.
+    monkeypatch.delenv(llm.NO_MODEL)
     result = netcheck.check(home, scratch=tmp_path / "scratch")
     assert result["outbound"] > 0 and "openrouter.ai" in result["outbound_hosts"]
     assert any("hosted scorer" in line for line in netcheck.report(result))
@@ -888,3 +892,138 @@ def test_a_withdrawn_reply_stays_withdrawn_when_the_chat_shows_it_again(tmp_path
     assert back["new"] == 0 and back[BACK] == 1
     answer = _recall(home, question)
     assert "1,050 euros" in answer and "900 euros" not in answer
+
+
+def _switched_back(tmp_path: Path) -> tuple[str, Path, Path, Path]:
+    """A reply, regenerated, then the chat switched back to the first reply."""
+    t = MAY_1_2024
+    question = "What rent did we agree for the Porto flat?"
+    asked = [("u", None, "user", question, t),
+             ("a1", "u", "assistant", "You agreed 900 euros a month.", t + 10)]
+    both = asked + [("a2", "u", "assistant", "You agreed 1,050 euros a month.", t + 60)]
+    return (question, _export(tmp_path / "one.json", _chat("c-rent", asked, "a1")),
+            _export(tmp_path / "two.json", _chat("c-rent", both, "a2")),
+            _export(tmp_path / "three.json", _chat("c-rent", both, "a1")))
+
+
+def _held_900(home: Path) -> list[str]:
+    return [str(r["revision"]) for r in _rows(
+        home, "SELECT json_extract(metadata_json,'$.turn_revision_id') AS revision FROM evidence "
+              "WHERE content LIKE '%900%' ORDER BY revision")]
+
+
+def test_a_reply_switched_back_to_is_stored_once_and_forgetting_it_forgets_it_all(
+        tmp_path: Path) -> None:
+    """e1, e2, e3: the first reply, regenerated, then switched back to. The switch stored the
+    first reply again as revision 3 beside revision 1, two rows of one message; forgetting the
+    one shown left the other. Revision 3 replaces revision 1 now, with its fact and its formed
+    mark, and the forget takes every row made from that export message."""
+    from neocore.assistant import inspector
+
+    home = _with_model(tmp_path / "mem")
+    question, first, second, third = _switched_back(tmp_path)
+    importer.run("chatgpt", first, home, apply=True, out=_quiet()[1])
+    assert len(_offered(home)) == 2  # a background sync formed facts from both messages
+    old = _rows(home, "SELECT evidence_id FROM evidence WHERE content LIKE '%900%'")[0][0]
+    dev = memory.DevMemory(home, embedder=None)
+    fact = dev.recall_engine.add_fact("The Porto flat rent is 900 euros a month.", [old],
+                                      former="test")
+    dev.store.close()
+    importer.run("chatgpt", second, home, apply=True, out=_quiet()[1])
+    assert _offered(home) == ["You agreed 1,050 euros a month."]
+    assert importer.run("chatgpt", third, home, apply=True, out=_quiet()[1])["new"] == 1
+    assert _held_900(home) == ["3"]  # one row: the newest revision
+    now = _rows(home, "SELECT evidence_id FROM evidence WHERE content LIKE '%900%'")[0][0]
+    assert [r[0] for r in _rows(home, "SELECT evidence_id FROM recall_fact_sources WHERE "
+                                      "fact_id=?", (fact,))] == [now]
+    assert _offered(home) == []  # its facts were formed already: no second model call
+    answer = _recall(home, question)
+    assert "900 euros" in answer and "1,050 euros" not in answer
+    assert importer.run("chatgpt", third, home, apply=True, out=_quiet()[1])["new"] == 0
+    assert _held_900(home) == ["3"]
+
+    inspector.apply(home, "forget", now, reason="private")
+    assert _held_900(home) == [] and not _rows(home, "SELECT 1 FROM recall_facts WHERE "
+                                                     "fact_id=?", (fact,))
+    for export in (first, third):
+        again = importer.run("chatgpt", export, home, apply=True, out=_quiet()[1])
+        assert again["new"] == 0 and again["forgotten earlier (stay forgotten)"] == 1
+    assert _held_900(home) == [] and "900 euros" not in _recall(home, question)
+
+
+@pytest.mark.parametrize("forgotten", ["1", "3"])
+def test_rows_an_older_version_stored_twice_are_all_forgotten(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forgotten: str) -> None:
+    """A memory imported with 0.3.14 holds both rows of a reply switched back to (revisions 1
+    and 3, from the same export message). Forgetting either one forgets both."""
+    home = tmp_path / "mem"
+    question, first, second, third = _switched_back(tmp_path)
+    with monkeypatch.context() as patch:  # not monkeypatch.undo(): the conftest guard stays
+        patch.setattr(importer, "_replace_older", lambda *args: None)  # 0.3.14
+        for export in (first, second, third):
+            importer.run("chatgpt", export, home, apply=True, out=_quiet()[1])
+    assert _held_900(home) == ["1", "3"]
+    which = _rows(home, "SELECT evidence_id FROM evidence WHERE content LIKE '%900%' AND "
+                        "json_extract(metadata_json,'$.turn_revision_id')=?", (forgotten,))[0][0]
+    dev = inspector.open_memory(home)
+    try:
+        assert len(inspector.plan(dev, "forget", which)["messages"]) == 2  # the plan says so
+    finally:
+        dev.store.close()
+    inspector.apply(home, "forget", which, reason="private")
+    assert _held_900(home) == []
+    assert _rows(home, "SELECT count(*) FROM evidence WHERE content LIKE '%1,050%'")[0][0] == 1
+    assert "900 euros" not in _recall(home, question)
+
+
+# -- review fixes before 0.3.15, round 5 ---------------------------------------------------
+
+
+def test_finding_the_copies_of_a_long_imported_chat_reads_it_once(tmp_path: Path) -> None:
+    """Forget, its plan and its dry run look for other rows made from the same export message.
+    That compared every row of a chat with every other: 5,000 messages took 57 s, these
+    3,000 about 14 s."""
+    t, nodes, parent = MAY_1_2024, [], None
+    for k in range(1500):
+        for role in ("user", "assistant"):
+            node = f"{role[0]}{k}"
+            nodes.append((node, parent, role, f"{role} line {k} about topic {k % 97}",
+                          t + 2 * k + (role == "assistant")))
+            parent = node
+    home = tmp_path / "mem"
+    importer.run("chatgpt", _export(tmp_path / "long.json", _chat("c-long", nodes, str(parent))),
+                 home, apply=True, facts=False, out=_quiet()[1])
+    dev = memory.DevMemory(home, embedder=None)
+    try:
+        ids = [str(r["evidence_id"]) for r in dev.store.rows("SELECT evidence_id FROM evidence")]
+        started = time.perf_counter()
+        assert inspector.same_export(dev, ids) == sorted(ids) and len(ids) == 3000
+        assert time.perf_counter() - started < 2.0
+    finally:
+        dev.store.close()
+
+
+def test_a_reply_switched_back_to_keeps_its_no_facts_mark_and_the_import_says_so(
+        tmp_path: Path) -> None:
+    """Imported with --no-facts, regenerated, then switched back to: the reply stored again is
+    the same message and keeps its mark. Only the regenerated reply is new text, counted by the
+    import's Facts line and offered to the model."""
+    home = _with_model(tmp_path / "mem")
+    _, one, regenerated, switched = _switched_back(tmp_path)
+    importer.run("chatgpt", one, home, apply=True, facts=False, out=_quiet()[1])
+    lines, out = _quiet()
+    assert importer.run("chatgpt", regenerated, home, apply=True, out=out)["new"] == 1
+    assert [line for line in lines if line.startswith("Facts:")] == [
+        "Facts: later background syncs form facts from new messages with claude, a few "
+        "batches per sync (model calls, none during the import). --no-facts keeps these out "
+        "of that."]
+    for apply in (False, True):  # previewed, then imported, facts on
+        lines, out = _quiet()
+        assert importer.run("chatgpt", switched, home, apply=apply, out=out)["new"] == 1
+        assert [line for line in lines if line.startswith("Facts:")] == [
+            "Facts: 1 messages the chat shows again keep the --no-facts mark an earlier import "
+            "gave them; no facts are formed from them."]
+    assert {r["status"] for r in _rows(
+        home, "SELECT f.status FROM evidence e JOIN recall_fact_formed f USING(evidence_id) "
+              "WHERE e.content LIKE '%900%'")} == {"skipped"}
+    assert _offered(home) == ["You agreed 1,050 euros a month."]

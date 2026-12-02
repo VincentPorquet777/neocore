@@ -361,3 +361,87 @@ def test_viewer_binds_loopback_and_needs_the_token(tmp_path: Path) -> None:
         page.stop()
         thread.join(timeout=10)
     assert not thread.is_alive()
+
+
+def test_the_viewer_reads_a_body_it_refuses_before_answering(tmp_path: Path) -> None:
+    """The guard test failed now and then: a POST refused (no token, or not JSON) was answered
+    with its body unread, and a socket closed over unread bytes is reset, so the client could
+    lose the answer. The handler reads the body first. Run on in-memory streams: no socket, no
+    timing. A body over the limit: the limit is read, then a 413 that closes the connection; a
+    Content-Length that is not a number: a 400 that closes it, never a traceback."""
+    import io
+
+    w = _world(tmp_path)
+    page = viewer.Viewer(tmp_path, embedder=None)
+
+    class Streams(page.server.RequestHandlerClass):  # type: ignore[name-defined,misc]
+        def setup(self) -> None:
+            self.rfile, self.wfile = self.request, io.BytesIO()
+
+        def finish(self) -> None:
+            return
+
+    answers: list[bytes] = []
+
+    def post(headers: dict[str, str], body: bytes) -> tuple[int, bytes]:
+        head = {"Host": f"127.0.0.1:{page.port}", "Content-Length": str(len(body)), **headers}
+        stream = io.BytesIO(b"POST /api/plan HTTP/1.1\r\n" + "".join(
+            f"{k}: {v}\r\n" for k, v in head.items()).encode() + b"\r\n" + body)
+        handler = Streams(stream, ("127.0.0.1", 0), page.server)
+        answers.append(handler.wfile.getvalue())
+        return int(answers[-1].split(b" ", 2)[1]), stream.read()
+
+    body = json.dumps({"action": "forget", "id": w["b"]}).encode()
+    token = {"X-NeoCore-Token": page.app.token}
+    try:
+        assert post({"Content-Type": "application/json"}, body) == (403, b"")
+        assert post({**token, "Content-Type": "text/plain"}, body) == (400, b"")
+        assert post({**token, "Content-Type": "application/json"}, body) == (200, b"")
+        assert b"Connection: close" not in answers[-1]
+        big = b"x" * (viewer.BODY_BYTES + 100)
+        json_type = {"Content-Type": "application/json"}
+        assert post({**token, **json_type}, big) == (413, b"x" * 100)
+        assert b"Connection: close" in answers[-1]
+        assert post(json_type, big) == (403, b"x" * 100)  # refused, the limit read first
+        assert b"Connection: close" in answers[-1]
+        for length in ("ten", "-5", "1e3", "+9"):
+            assert post({**token, **json_type, "Content-Length": length}, body) == (400, body)
+            assert b"Connection: close" in answers[-1]
+    finally:
+        page.server.server_close()
+        page.app.close()
+
+
+def test_the_viewer_says_once_that_a_briefing_is_withheld() -> None:
+    """The page added its own "written part is withheld" line under the briefing's note, which
+    says the same (``inspector._briefing_node``): the viewer showed it twice. The note is the
+    one place now."""
+    page = viewer.PAGE.lower()
+    assert "written part is withheld" not in page and "profile_state" not in page
+    assert 'h("div",{class:"note"}, item.note + " built from' in page
+
+
+def test_a_message_an_import_set_aside_reads_set_aside_not_withdrawn(tmp_path: Path) -> None:
+    """A message a later import set aside (its chat no longer shows it) read "withdrawn", as if
+    the user had withdrawn it. The inspector, its text tree and the viewer say set aside; a
+    fact resting on it too. What the user withdrew still reads withdrawn."""
+    from neocore.assistant.importer import IMPORT
+
+    w = _world(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.store.revoke(w["wrong"], reason="no longer in the chat", by=IMPORT)
+    dev.store.revoke(w["twin_message"], reason="wrong", by="user")
+    try:
+        assert inspector._states(dev, [w["wrong"], w["twin_message"], w["user1"]]) == {
+            w["wrong"]: "set-aside", w["twin_message"]: "withdrawn", w["user1"]: "active"}
+        aside, withdrawn = inspector.explain(dev, [{"kind": "fact", "id": w["b"]},
+                                                   {"kind": "fact", "id": w["c"]}])
+    finally:
+        dev.store.close()
+    assert aside["state"] == "set-aside" and aside["sources"][0]["state"] == "set-aside"
+    assert withdrawn["state"] == "withdrawn"
+    lines = "\n".join(cli._tree_lines(aside))
+    # The fact, its message and the other fact formed from that message.
+    assert lines.count("[set aside: no longer shown in the chat]") == 3
+    assert "withdrawn" not in lines
+    assert '"set-aside":"Set aside (no longer shown in the chat)"' in viewer.PAGE

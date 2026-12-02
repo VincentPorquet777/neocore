@@ -121,6 +121,9 @@ def jev_scores(
     prompt: str, context: list[dict[str, str]], texts: list[str], *, key: str, timeout: float
 ) -> list[float]:
     """P(item would help respond to ``prompt``) for each text (at most one request's worth)."""
+    from neocore import llm
+
+    llm.refuse_if_off()
     question = {
         "type": "noul",
         "criteria": {"true": "Relevant and useful for responding to this prompt.",
@@ -256,6 +259,9 @@ def _save_health(home: Path, health: dict[str, Any]) -> None:
 
 def credit_left(key: str, timeout: float = 10.0) -> float:
     """USD left on the OpenRouter account (credits bought minus used)."""
+    from neocore import llm
+
+    llm.refuse_if_off()
     request = urllib.request.Request(CREDITS, headers={"Authorization": f"Bearer {key}"})
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
         data = json.load(response)["data"]

@@ -1,16 +1,26 @@
 """Tests never reach a real model: on a machine with the Codex or Claude Code CLI installed,
 ``neocore.llm`` would otherwise pick it up and every ``maintain()`` in a test would spend the
 user's allowance on facts, sleep, lessons and briefings. A test that wants a model passes one
-(``_ask`` stand-ins) or names a backend in its config explicitly."""
+(``_ask`` stand-ins) or names a backend in its config explicitly.
+
+Two guards. ``NEOCORE_NO_MODEL`` is set for the whole session, before any test runs: the model
+code itself refuses on it (no backend found on its own, every ``ask`` and hosted scorer raises,
+no detached sync starts), and processes the tests start inherit it. ``monkeypatch.undo()`` in a
+test cannot take it away. A test that checks a real ``ask`` builds its command with
+``subprocess.run`` stubbed and clears the flag for itself only (``monkeypatch.delenv``). The
+fixture below adds the stand-ins on top."""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import pytest
 
 from neocore import llm
 from neocore.assistant import memory as dev_memory
+
+os.environ[llm.NO_MODEL] = "1"
 
 
 @pytest.fixture(autouse=True)

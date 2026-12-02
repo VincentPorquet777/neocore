@@ -170,28 +170,64 @@ def _json_list(values: Iterable[str]) -> str:
 
 
 def _states(memory: Any, ids: Iterable[str]) -> dict[str, str]:
-    """``active``, ``withdrawn``, ``forgotten`` or ``missing`` for each message id."""
+    """``active``, ``withdrawn``, ``set-aside`` (an import set it aside: the chat no longer
+    shows it; the user never withdrew it), ``forgotten`` or ``missing`` for each message id."""
+    from neocore.assistant.importer import IMPORT
+
     ids = sorted(set(ids))
     if not ids:
         return {}
-    latest: dict[str, str] = {}
-    for r in _rows(memory, "SELECT evidence_id,state FROM evidence_access WHERE evidence_id IN "
-                           "(SELECT value FROM json_each(?)) ORDER BY created_at,rowid",
-                   (_json_list(ids),)):
-        latest[str(r["evidence_id"])] = str(r["state"])
+    latest: dict[str, tuple[str, str]] = {}
+    for r in _rows(memory, "SELECT evidence_id,state,authorized_by FROM evidence_access WHERE "
+                           "evidence_id IN (SELECT value FROM json_each(?)) "
+                           "ORDER BY created_at,rowid", (_json_list(ids),)):
+        latest[str(r["evidence_id"])] = (str(r["state"]), str(r["authorized_by"]))
     present = {str(r["evidence_id"]) for r in _rows(
         memory, "SELECT evidence_id FROM evidence WHERE evidence_id IN (SELECT value FROM "
                 "json_each(?))", (_json_list(ids),))}
     out = {}
     for ident in ids:
-        state = latest.get(ident, "active")
-        if state == "forgotten" or (ident not in present and state != "active"):
+        state, by = latest.get(ident, ("active", ""))
+        if state == "moved":  # a later revision holds the same message (``Store.move``)
+            out[ident] = "missing"
+        elif state == "forgotten" or (ident not in present and state != "active"):
             out[ident] = "forgotten" if state == "forgotten" else "withdrawn"
         elif ident not in present:
             out[ident] = "missing"
+        elif state == "active":
+            out[ident] = "active"
         else:
-            out[ident] = "active" if state == "active" else "withdrawn"
+            out[ident] = "set-aside" if state == "revoked" and by == IMPORT else "withdrawn"
     return out
+
+
+def same_export(memory: Any, ids: Iterable[str]) -> list[str]:
+    """``ids`` and every other stored row made from the same export messages in the same chat,
+    turn and role: an imported reply switched back after a regenerate was stored twice before
+    0.3.15. Forgetting or withdrawing one takes them all, so no copy of its words stays."""
+    wanted = set(ids)
+    if not wanted:
+        return []
+    # One pass over the chats involved, each row read once and grouped by what it was made
+    # from: a self-join compared every row of a long chat with every other.
+    groups: dict[tuple[Any, ...], list[str]] = {}
+    hit: set[tuple[Any, ...]] = set()
+    for r in _rows(
+            memory, "SELECT evidence_id,thread_id,json_extract(metadata_json,'$.turn_id') AS turn,"
+                    "json_extract(metadata_json,'$.experience_role') AS role,"
+                    "json_extract(metadata_json,'$.source_message_ids') AS sources FROM evidence "
+                    "WHERE thread_id IN (SELECT thread_id FROM evidence WHERE evidence_id IN "
+                    "(SELECT value FROM json_each(?))) AND json_valid(metadata_json) "
+                    "AND json_type(metadata_json,'$.source_message_ids')='array' "
+                    "AND json_array_length(metadata_json,'$.source_message_ids')>0",
+            (_json_list(wanted),)):
+        if r["turn"] is None or r["role"] is None:
+            continue  # no turn or role to match by
+        key = (r["thread_id"], r["turn"], r["role"], r["sources"])
+        groups.setdefault(key, []).append(str(r["evidence_id"]))
+        if str(r["evidence_id"]) in wanted:
+            hit.add(key)
+    return sorted(wanted.union(*(groups[key] for key in hit)))
 
 
 def _messages(memory: Any, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -346,8 +382,10 @@ def _fact_nodes(memory: Any, fact_ids: list[str], *, depth: int = 1) -> list[dic
             continue
         cited = sources.get(fact_id, [])
         verdict = verdicts.get(fact_id)
-        if cited and any(states.get(e) != "active" for e in cited):
-            state = "withdrawn"
+        held = {states.get(e) for e in cited} - {"active"}
+        if held:
+            # Resting only on messages an import set aside: the user withdrew nothing.
+            state = "set-aside" if held == {"set-aside"} else "withdrawn"
         elif verdict and verdict[0] == "duplicate":
             state = "duplicate"
         elif fact_id in replaced:
@@ -552,8 +590,9 @@ def plan(memory: Any, action: str, ident: str, *, sources: bool = True) -> dict[
     else:
         messages = _sources(memory, [ident]).get(ident, []) if sources else []
         direct = [ident]
+    messages = same_export(memory, messages)
     states = _states(memory, messages)
-    messages = [m for m in messages if states.get(m) in ("active", "withdrawn")]
+    messages = [m for m in messages if states.get(m) in ("active", "withdrawn", "set-aside")]
     resting = _facts_citing(memory, messages)
     retired = sorted(set(resting) | set(direct))
     cited = _sources(memory, retired)
@@ -623,12 +662,12 @@ def _drop_briefings(home: Path, keys: Collection[str]) -> None:
     profile._write(home, state)
 
 
-def _repoint(home: Path, facts: Collection[str], to: str) -> None:
+def _repoint(memory: Any, facts: Collection[str], to: str) -> None:
     from neocore.assistant.hygiene import _verdicts as write_verdicts
 
     if facts:
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        write_verdicts(home, {f: ["superseded", to, now] for f in facts})
+        write_verdicts(memory, {f: ["superseded", to, now] for f in facts})
 
 
 def cascade(memory: Any, retired: Collection[str], *, scope: str = "", to: str = "") -> dict[str, Any]:
@@ -643,7 +682,7 @@ def cascade(memory: Any, retired: Collection[str], *, scope: str = "", to: str =
     everything = set(retired) | set(twins)
     older = _replaced_by(verdicts, everything)
     if to:
-        _repoint(memory.home, older, to)
+        _repoint(memory, older, to)
     keys = _briefings(memory.home, everything)
     _drop_briefings(memory.home, keys)
     return {"same_claim": twins, "facts_back": kept, "replaced": older, "briefings": keys}
@@ -796,11 +835,15 @@ def _kept_wording(memory: Any, messages: Collection[str]) -> Callable[[str], boo
 
 def _rewrite_lines(path: Path, keep: Any) -> int:
     """Rewrite a JSON-lines file through ``keep(row) -> row | None``; returns lines changed.
-    Lines it keeps unchanged stay byte for byte."""
+    Lines it keeps unchanged stay byte for byte, a byte that is not UTF-8 (a write cut off)
+    included: such a byte never stops a forget."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        text = path.read_bytes().decode("utf-8", "surrogateescape")
     except OSError:
         return 0
+    lines = text.split("\n")  # only "\n": a quote may hold another line break (U+2028)
+    if lines[-1] == "":
+        lines.pop()
     out, changed = [], 0
     for line in lines:
         try:
@@ -815,11 +858,18 @@ def _rewrite_lines(path: Path, keep: Any) -> int:
         if new != row:
             changed += 1
             line = json.dumps(new, ensure_ascii=False)
+            try:
+                line.encode("utf-8", "surrogateescape")
+            except UnicodeEncodeError:  # a lone surrogate it read from an escape
+                line = json.dumps(new)
         out.append(line)
     if changed:
+        from neocore.assistant import copies
+
         temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text("".join(line + "\n" for line in out), encoding="utf-8")
-        temporary.replace(path)
+        temporary.write_bytes("".join(line + "\n" for line in out).encode(
+            "utf-8", "surrogateescape"))
+        copies.replace(temporary, path)  # a reader may have it open for a moment (Windows)
     return changed
 
 
@@ -843,6 +893,16 @@ def scrub_copies(home: Path, ids: Collection[str], texts: Collection[str], *,
 
 
 def _scrub(home: Path, ids: set[str], whole: set[str], forgotten: Forgotten) -> dict[str, int]:
+    from neocore.assistant import copies
+
+    # Writers check what they copy again holding the same lock (``copies``): one that read the
+    # text before the withdrawal writes before this scrub, which takes it out, or not at all.
+    with copies.held(home):
+        return _scrub_held(home, ids, whole, forgotten)
+
+
+def _scrub_held(home: Path, ids: set[str], whole: set[str],
+                forgotten: Forgotten) -> dict[str, int]:
     from neocore.assistant import share
 
     counts: dict[str, int] = {}
@@ -943,14 +1003,25 @@ def _drop_profiles(data: Any, gone: set[str], forgotten: Forgotten) -> bool:
     return bool(drop)
 
 
+def _drop_live_briefings(home: Path, gone: set[str], forgotten: Forgotten) -> None:
+    """Briefings resting on a forgotten message or fact, or quoting one, as for undo copies."""
+    from neocore.assistant import profile
+
+    state = profile._read(home)
+    if _drop_profiles(state, gone, forgotten):
+        profile._write(home, state)
+
+
 def _forget_in_undo(home: Path, gone: set[str], whole: set[str],
-                    forgotten: Forgotten) -> list[str]:
-    """Undo runs keep only what cannot bring the forgotten text back (``changes``)."""
+                    forgotten: Forgotten, skip: Collection[str] = ()) -> list[str]:
+    """Undo runs keep only what cannot bring the forgotten text back (``changes``), runs still
+    going included. ``skip``: the forget's own undo of the same claim."""
     from neocore.assistant import changes
 
     return changes.forget_in_undo(home, gone, forgotten.quotes, {
         "profile.json": lambda data, ids: _drop_profiles(data, ids, forgotten),
-        "preferences.json": lambda data, ids: _blank_quotes(data, forgotten, whole) > 0})
+        "preferences.json": lambda data, ids: _blank_quotes(data, forgotten, whole) > 0},
+        skip=skip)
 
 
 def _drop_dates(home: Path, facts: Collection[str]) -> None:
@@ -1004,14 +1075,20 @@ JOB = "forget.pending.json"  # a forget that has not finished (ids only, never t
 
 
 def _save_job(home: Path, job: dict[str, Any]) -> None:
-    temporary = home / (JOB + ".tmp")
+    from neocore.assistant import copies
+
+    temporary = home / f"{JOB}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
     temporary.write_text(json.dumps(job), encoding="utf-8")
-    temporary.replace(home / JOB)
+    try:
+        copies.replace(temporary, home / JOB)  # a sync may be reading it (Windows)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def forget_plan(memory: Any, messages: Collection[str]) -> dict[str, Any]:
     """What ``forget_for_good`` would delete with ``messages``, read only (``neocore forget
     --dry-run``): the facts built on them and the same claim formed in other conversations."""
+    messages = same_export(memory, messages)
     facts = _facts_citing(memory, messages)
     verdicts = _verdicts(memory.home)
     twins = _same_claim(verdicts, facts)
@@ -1036,36 +1113,63 @@ def forget_for_good(memory: Any, messages: Collection[str], facts: Collection[st
     whole. Written down first (ids only), so a forget that stops part way is finished by the
     next one (``finish_forget``). The same claim formed from messages that stay is kept in an
     undo run of its own: ``neocore undo RUN`` brings it back."""
-    # The facts and the same claim are written down before anything goes: once the messages are
-    # forgotten, nothing cites them any more to find them by.
-    facts = sorted(set(facts) | set(_facts_citing(memory, messages)))
-    job = {"what": what, "by": by, "why": why, "messages": sorted(set(messages)),
-           "facts": facts, "same_claim": _same_claim(_verdicts(memory.home), facts),
-           "threads": sorted(set(threads) | set(conversations)),
-           "conversations": sorted(set(conversations)), "log": log or {}}
-    _save_job(memory.home, job)
-    return _finish(memory, job)
+    from neocore.assistant import copies
+
+    # One process runs a forget at a time (``copies.owner``): a sync that finds this job file
+    # meanwhile leaves it to this one. Raises TimeoutError while another forget runs.
+    with copies.owner(memory.home):
+        # The facts and the same claim are written down before anything goes: once the
+        # messages are forgotten, nothing cites them any more to find them by. So are the
+        # other rows of the same export messages.
+        messages = same_export(memory, messages)
+        facts = sorted(set(facts) | set(_facts_citing(memory, messages)))
+        job = {"what": what, "by": by, "why": why, "messages": sorted(set(messages)),
+               "facts": facts, "same_claim": _same_claim(_verdicts(memory.home), facts),
+               "threads": sorted(set(threads) | set(conversations)),
+               "conversations": sorted(set(conversations)), "log": log or {},
+               "pid": os.getpid()}
+        _save_job(memory.home, job)
+        return _finish(memory, job)
 
 
-def finish_forget(memory: Any) -> dict[str, Any] | None:
-    """Finish a forget that stopped part way, or None when there is none."""
-    try:
-        job = json.loads((memory.home / JOB).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+def finish_forget(memory: Any, *, wait: float | None = None) -> dict[str, Any] | None:
+    """Finish a forget that stopped part way, or None when there is none. Only a job no
+    process is running: a forget still running in another process holds its owner lock, and
+    this waits ``wait`` seconds for it (default ``copies.WAIT``; 0 for a sync, which leaves it to
+    that process), then raises TimeoutError. A job its owner finished meanwhile is gone."""
+    from neocore.assistant import copies
+
+    if not (memory.home / JOB).exists():
         return None
-    return _finish(memory, job) if isinstance(job, dict) else None
+    with copies.owner(memory.home, copies.WAIT if wait is None else wait):
+        try:
+            job = json.loads((memory.home / JOB).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return _finish(memory, {**job, "pid": os.getpid()}) if isinstance(job, dict) else None
 
 
 def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
     from neocore.assistant import changes
+    from neocore.assistant import copies as local
 
     home, engine = memory.home, memory.recall_engine
     messages = [str(m) for m in job.get("messages") or []]
+    why = str(job.get("why") or "")
+    states = _states(memory, messages)
+    # Recall stops serving them first, all at once: from here on a recall in another process
+    # (a hook, the serve daemon) offers none of them, so it writes no new copy of them, and a
+    # forget that stops part way leaves them withdrawn (no import or undo brings them back)
+    # until the next one finishes it. Every writer checks its sources are live as it commits
+    # (store.py, "Late writers"): from here on none adds anything resting on them.
+    memory.store.revoke_many([m for m in messages if states.get(m) in ("active", "set-aside")],
+                             reason=why, by="user")
+    # Read after the withdrawal: a fact a background pass wrote just before it is found too.
     facts = sorted(set(job.get("facts") or []) | set(_facts_citing(memory, messages)))
     twins = sorted(set(job.get("same_claim") or []) | set(_same_claim(_verdicts(home), facts)))
     elsewhere = _conversations_of(memory, twins)
     texts = _fact_texts(memory, [*facts, *twins])
-    # The copies go first, while the text they may quote can still be read: a stop after this
+    # The copies go next, while the text they may quote can still be read: a stop after this
     # loses nothing, since running it again redoes every step.
     said = [m.get("content", "") for m in _messages(memory, messages).values()]
     whole = set(job.get("conversations") or [])
@@ -1074,22 +1178,37 @@ def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
     gone = {*messages, *facts, *twins}
     copies = _scrub(home, gone, whole, forgotten)
     if "undo" not in job:
-        # Undo runs lose only what would bring the forgotten text back; the others stay. The
+        # Undo runs lose only what would bring the forgotten text back; the others stay. A pass
+        # still running finds the ids written down when it ends (``changes.note_erased``). The
         # same claim formed elsewhere gets an undo of its own before it is deleted.
-        job["undo_runs_changed"] = _forget_in_undo(home, gone, whole, forgotten)
+        with local.held(home):
+            changes.note_erased(home, gone)
+            job["undo_runs_changed"] = _forget_in_undo(home, gone, whole, forgotten)
         job["undo"] = changes.keep_facts(home, engine.fact_records(twins))
         _save_job(home, job)
-    states = _states(memory, messages)
-    for evidence_id in messages:
-        if states.get(evidence_id) != "forgotten":
-            memory.store.forget(evidence_id, reason=str(job.get("why") or ""), by="user",
-                                keep_undo=True)
+    # Deleted a few hundred to a transaction, not one each.
+    memory.store.forget_many([m for m in messages if states.get(m) != "forgotten"], reason=why,
+                             by="user", keep_undo=True)
     engine.refresh()
     engine.delete_facts(facts)
     extra = cascade(memory, facts)
     everything = set(facts) | set(extra["same_claim"]) | set(twins)
     _drop_dates(home, everything)
     _drop_verdicts(home, everything)
+    # Once more, now nothing is left to recall, holding the copies lock every late writer
+    # checks under: a copy, briefing or verdict written while the steps above ran (by a writer
+    # that read before the withdrawal) goes too, and so do the copies of an undo run that
+    # started meanwhile.
+    with local.held(home):
+        for name, count in _scrub_held(home, gone, whole, forgotten).items():
+            copies[name] = copies.get(name, 0) + count
+        _drop_live_briefings(home, gone | everything, forgotten)
+        _drop_dates(home, everything)
+        _drop_verdicts(home, everything)
+        changes.note_erased(home, everything)
+        late = _forget_in_undo(home, gone | everything, whole, forgotten,
+                               skip=[job["undo"]] if job["undo"] else [])
+    job["undo_runs_changed"] = sorted(set(job.get("undo_runs_changed") or []) | set(late))
     # Never waits for another reader: what it still holds is erased once it lets go.
     clean = memory.store.settle_erasure()
     same = [{"id": t, "conversations": elsewhere.get(t, [])} for t in twins]
@@ -1224,6 +1343,26 @@ def _check(before: dict[str, Any] | None, after: dict[str, Any], gone_ids: Colle
         out["removed"] = sorted(set(before["ids"]) - set(after["ids"]))
         out["added"] = sorted(set(after["ids"]) - set(before["ids"]))
     return out
+
+
+# A change that could not take the local copies or a forget's owner lock (another NeoCore
+# process held them too long, or Windows kept a file open) stops with what it says here. A
+# forget stops with its messages withdrawn and its job written down: the next forget,
+# correction, undo or background sync finishes it.
+BUSY = {
+    "forget": "another NeoCore process is busy with the local copies, so the forget stopped part "
+              "way: run the same command again in a moment to finish it",
+    "correct": "another NeoCore process is busy with the local copies or a forget, so the "
+               "correction did not finish: `neocore undo --list` shows whether it changed "
+               "anything; run the same command again in a moment",
+    "undo": "another NeoCore process is busy with the local copies or a forget, so the undo did "
+            "not finish: run the same command again in a moment",
+}
+
+
+def busy(action: str) -> str:
+    """What a forget, correction or undo that met a busy lock or file tells the user."""
+    return BUSY.get(action, BUSY["forget"])
 
 
 def apply(home: Path, action: str, ident: str, *, to: str = "", reason: str = "",

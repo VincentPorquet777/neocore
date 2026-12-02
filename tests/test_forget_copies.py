@@ -5,13 +5,19 @@ stored changes nothing; and a receipt never says "it holds" while the claim is s
 Round 2: a failed send keeps its rows findable, fragments go but shared wording stays, undo
 runs lose only what would bring the text back, and a reader never stalls a forget.
 Round 3: copies cut mid-word from a long one-paragraph message go too. Round 4: a copy
-holding a token or password goes too, and new copies never hold one. No model call."""
+holding a token or password goes too, and new copies never hold one. Round 5: a recall or a
+judge that read a message before a forget and writes after it never brings it back. Round 6:
+a row quoting the chat's turn before goes when that turn is forgotten, and a forget that
+stops before its scrub never lets a judge send the text. No model call."""
 
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 from argparse import Namespace
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -68,6 +74,17 @@ def _share_world(home: Path) -> dict[str, str]:
     return ids
 
 
+def _other_turn(home: Path) -> str:
+    """An unrelated message, in another chat: the id a kept row quotes."""
+    dev = memory.DevMemory(home, embedder=None)
+    dev.capture(memory.Turn("codex", "s9", "t9", "/work/app", "2026-11-14T09:30:00Z",
+                            "How often do the web server logs rotate?",
+                            "Logs rotate weekly on the web server."))
+    other = _ids(dev, "codex:s9")["assistant"]
+    dev.store.close()
+    return other
+
+
 def _row(prompt: str, item: str, local: dict[str, object] | None = None) -> dict[str, object]:
     row: dict[str, object] = {"at": "2026-11-14T10:00:00Z", "prompt": prompt, "user_before": "",
                               "reply_before_end": "", "scorer": "none",
@@ -81,6 +98,7 @@ def test_share_queue_rows_go_by_ids_or_wording_and_unrelated_rows_stay(
     queued before rows carried ids; an unrelated row stays byte for byte; send strips ``local``.
     """
     ids = _share_world(tmp_path)
+    other = _other_turn(tmp_path)  # a send drops a row quoting what recall cannot read
     folder = share.folder(tmp_path)
     folder.mkdir()
     reordered = ("The old host db-3 is retired. [= 13 Nov 2026]\n"
@@ -92,7 +110,7 @@ def test_share_queue_rows_go_by_ids_or_wording_and_unrelated_rows_stay(
         + unrelated + "\n", encoding="utf-8")
     kept_local = json.dumps(_row("how often do the web server logs rotate again",
                                  "Logs rotate weekly on the web server.",
-                                 {"conversation": "codex:s9", "ids": ["other"]}))
+                                 {"conversation": "codex:s9", "ids": [other]}))
     (folder / "queue.jsonl").write_text(
         json.dumps(_row("what changed on staging this week", "db notes",
                         {"conversation": "codex:s8", "ids": [ids["assistant"]]})) + "\n"
@@ -577,3 +595,654 @@ def test_a_copy_holding_a_token_goes_and_new_copies_never_hold_it(tmp_path: Path
         assert TOKEN not in text and "push the release branch" not in text
     assert "always use pnpm instead of npm" in (tmp_path / prefs.FILE).read_text(
         encoding="utf-8")  # an unrelated quote stays
+
+
+def _held_up(home: Path) -> tuple[store.Store, str]:
+    """A message in a memory, and another connection reading an older snapshot of its file: a
+    forget's erasure stays pending until that reader lets go."""
+    dev = memory.DevMemory(home, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T08:00:00Z", WITH_TOKEN,
+                            "Noted."))
+    message = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    reader = store.Store(home / "neocore.db")
+    reader._connection.execute("BEGIN")
+    reader._connection.execute("SELECT count(*) FROM evidence").fetchall()
+    return reader, message
+
+
+def test_a_store_closed_twice_while_its_erasure_is_pending(tmp_path: Path) -> None:
+    """The second close finished the erasure on a closed connection and raised
+    sqlite3.ProgrammingError. Closing is idempotent now."""
+    path = tmp_path / "neocore.db"
+    reader, message = _held_up(tmp_path)
+    writer = store.Store(path)
+    writer.forget(message, reason="private")
+    assert writer.settle_erasure() is False and store.erasure_pending(path)
+    writer.close()
+    writer.close()
+    assert store.erasure_pending(path)
+    reader._connection.execute("COMMIT")
+    reader.close()
+    reader.close()
+    assert not store.erasure_pending(path)
+
+
+def test_the_change_log_says_when_a_held_up_erasure_finishes(tmp_path: Path) -> None:
+    """changes.jsonl kept file_clean as it was at forget time: when the erasure a reader held
+    up finishes later, a line says the file is clean now. A forget that was clean at once
+    adds no such line."""
+    path = tmp_path / "neocore.db"
+    reader, message = _held_up(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s2", "t2", "/w", "2026-11-14T09:00:00Z",
+                            "The staging box is called hawthorn in the inventory", "Noted."))
+    other = _ids(dev, "codex:s2")["user"]
+    dev.store.close()
+    assert inspector.apply(tmp_path, "forget", message, reason="secret")["change"][
+        "file_clean"] is False
+    assert [e.get("file_clean") for e in changes.entries(tmp_path)] == [False]
+    reader._connection.execute("COMMIT")
+    reader.close()
+    assert not store.erasure_pending(path)
+    assert [(e["what"], e.get("file_clean")) for e in changes.entries(tmp_path)] == [
+        ("inspector: forget", False), ("erasure finished", True)]
+    assert inspector.apply(tmp_path, "forget", other, reason="stale")["change"]["file_clean"]
+    assert [e["what"] for e in changes.entries(tmp_path)].count("erasure finished") == 1
+
+
+def test_copies_older_versions_wrote_raw_are_redacted_once(tmp_path: Path) -> None:
+    """Before 0.3.15 pending checks, learnt-rule quotes and share rows could be written raw, a
+    token in them. The first start redacts them with the capture redact(), once, and changes
+    nothing else: a line or file with nothing to redact stays byte for byte."""
+    from neocore.assistant import upgrade
+
+    clean = json.dumps({"prompt": "caf\u00e9 notes, nothing secret", "texts": ["\u00e9t\u00e9"],
+                        "host": "codex"})
+    pending = tmp_path / "pending.jsonl"
+    pending.write_bytes((clean + "\r\n" + json.dumps(
+        {"at": "2026-11-14T09:00:01Z", "prompt": WITH_TOKEN, "texts": [WITH_TOKEN, "Fine."],
+         "ids": ["ev_1"]}) + "\r\n" + '{"half": "writ').encode())
+    signal = {"quote": WITH_TOKEN, "conversation": "codex:s7", "rule": "Ask before pushing."}
+    rules = {"signals": [signal, {"quote": "always use pnpm"}],
+             "prefs": {"pref-1": {"quote": WITH_TOKEN, "rule": "Ask before pushing."}}}
+    (tmp_path / prefs.FILE).write_text(json.dumps(rules), encoding="utf-8")
+    (tmp_path / prefs.LOG).write_text(json.dumps({"do": "signal", **signal}) + "\n"
+                                      + json.dumps({"do": "settle", "rule": "Use pnpm."}) + "\n",
+                                      encoding="utf-8")
+    run = tmp_path / changes.UNDO / "20261114T090000000000-abc123"
+    run.mkdir(parents=True)
+    os.link(tmp_path / prefs.FILE, run / prefs.FILE)  # undo copies are hard links
+    queued = {"prompt": WITH_TOKEN, "user_before": "", "reply_before_end": WITH_TOKEN,
+              "items": [{"kind": "fact", "text": WITH_TOKEN, "score": 0.5}],
+              "local": {"conversation": "codex:s1", "ids": ["ev_1"]}}
+    folder = share.folder(tmp_path)
+    folder.mkdir()
+    for name in ("queue.jsonl", "queue.sending"):
+        (folder / name).write_text(json.dumps(queued) + "\n", encoding="utf-8")
+    files = [pending, tmp_path / prefs.FILE, tmp_path / prefs.LOG, run / prefs.FILE,
+             folder / "queue.jsonl", folder / "queue.sending"]
+
+    memory.DevMemory(tmp_path, embedder=None).store.close()  # the first start
+    hidden = memory.redact(WITH_TOKEN)
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        assert TOKEN not in text and hidden in text, path
+    lines = pending.read_bytes().split(b"\r\n")
+    assert lines[0] == clean.encode() and lines[2] == b'{"half": "writ'
+    assert json.loads(lines[1]) == {"at": "2026-11-14T09:00:01Z", "prompt": hidden,
+                                    "texts": [hidden, "Fine."], "ids": ["ev_1"]}
+    assert prefs.load(tmp_path) == {
+        "signals": [{**signal, "quote": hidden}, {"quote": "always use pnpm"}],
+        "prefs": {"pref-1": {"quote": hidden, "rule": "Ask before pushing."}}}
+    assert json.loads((run / prefs.FILE).read_text(encoding="utf-8")) == prefs.load(tmp_path)
+    assert (tmp_path / prefs.LOG).read_text(encoding="utf-8").splitlines()[1] == json.dumps(
+        {"do": "settle", "rule": "Use pnpm."})
+    assert json.loads((folder / "queue.jsonl").read_text(encoding="utf-8")) == {
+        **queued, "prompt": hidden, "reply_before_end": hidden,
+        "items": [{"kind": "fact", "text": hidden, "score": 0.5}]}
+
+    after = {path: path.read_bytes() for path in files}
+    (tmp_path / upgrade.COPIES_REDACTED).unlink()
+    assert upgrade.redact_old_copies(tmp_path)  # run again: nothing changes
+    assert {path: path.read_bytes() for path in files} == after
+    with pending.open("a", encoding="utf-8") as handle:  # once: a later start leaves files be
+        handle.write(json.dumps({"prompt": WITH_TOKEN}) + "\n")
+    memory.DevMemory(tmp_path, embedder=None).store.close()
+    assert TOKEN in pending.read_text(encoding="utf-8")
+
+
+def test_a_recall_while_a_forget_runs_never_brings_the_text_back(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The race: copies were scrubbed first and the messages deleted after, one transaction
+    each, so a recall in another process (a hook, the serve daemon) in between still offered a
+    message about to go and queued it for NeoSift, and nothing took that row out. Every message
+    is withdrawn first now, all at once, and the copies are scrubbed again at the end; a
+    forget that stops part way leaves them withdrawn until the next one finishes it."""
+    ids = _share_world(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.recall_engine.backfill(None)
+    dev.store.close()
+    question = "which host is the staging database on now after the move"
+    sessions: list[str] = []
+
+    def recall_elsewhere() -> str:
+        sessions.append(f"live{len(sessions)}")  # a new chat each time: nothing held back
+        live = memory.DevMemory(tmp_path, embedder=None)
+        live.config["share"] = True
+        try:
+            return live.recall(question, host="claude-code", exclude_session=sessions[-1]) or ""
+        finally:
+            live.store.close()
+
+    assert "db-7" in recall_elsewhere()  # offered and queued before the forget
+    real, offered = store.Store.forget_many, []
+
+    def in_the_window(self: store.Store, evidence_ids: list[str], **kwargs: object) -> int:
+        offered.append(recall_elsewhere())
+        # A recall that began before the withdrawal writes its copies now.
+        item = {"id": ids["assistant"], "kind": "excerpt",
+                "text": "Yesterday I moved the staging database to host db-7."}
+        share.add(tmp_path, prompt=question, context=[], items=[item], scores=None,
+                  model="none", conversation="claude-code:late")
+        outcomes.remember(tmp_path, host="claude-code", session="late", prompt=question,
+                          items=[item], at="2026-11-14T10:00:00Z")
+        if len(offered) == 1:
+            raise KeyboardInterrupt  # stopped part way, before a message was deleted
+        return real(self, evidence_ids, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store.Store, "forget_many", in_the_window)
+    with pytest.raises(KeyboardInterrupt):
+        _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    assert (tmp_path / inspector.JOB).exists()
+    assert "db-7" not in recall_elsewhere()  # withdrawn until the next forget finishes it
+    _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    assert len(offered) >= 2 and not any("db-7" in text for text in offered)
+    assert not (tmp_path / inspector.JOB).exists()
+    assert not _row_count(tmp_path, "codex:s5")
+    for path in (share.folder(tmp_path) / "queue.jsonl", tmp_path / "pending.jsonl"):
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        assert "db-7" not in text and not any(i in text for i in ids.values()), path
+
+
+def _row_count(home: Path, thread: str) -> int:
+    dev = memory.DevMemory(home, embedder=None)
+    try:
+        return len(dev.store.rows("SELECT 1 FROM evidence WHERE thread_id=?", (thread,)))
+    finally:
+        dev.store.close()
+
+
+def test_a_byte_that_is_not_utf8_never_stops_a_forget_and_stays(tmp_path: Path) -> None:
+    """A local copy with a byte that is not UTF-8 (a write cut off, a hand edit) made the
+    forget's rewrite raise UnicodeDecodeError. That line stays byte for byte now; the row
+    quoting the forgotten message still goes."""
+    ids = _share_world(tmp_path)
+    odd = b'{"prompt": "na\xefve question about the web logs", "ids": ["other"]}'
+    quoting = json.dumps({"prompt": "where is staging", "ids": [ids["assistant"]],
+                          "texts": ["db-7"]}).encode()
+    (tmp_path / "pending.jsonl").write_bytes(odd + b"\n" + quoting + b"\n")
+    inspector.apply(tmp_path, "forget", ids["assistant"], reason="moved")
+    assert (tmp_path / "pending.jsonl").read_bytes() == odd + b"\n"
+
+
+def test_the_redaction_pass_keeps_bad_bytes_and_lines_appended_meanwhile(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A byte that is not UTF-8 in a copy stopped memory from starting (UnicodeDecodeError).
+    Now it stays byte for byte and the token beside it is redacted; a line another process
+    appends while the pass runs is kept (and redacted); and a file the pass cannot read leaves
+    the pass to the next start, never stops this one."""
+    from neocore.assistant import upgrade
+
+    hidden = memory.redact(WITH_TOKEN)
+    odd = b'{"prompt": "na\xefve notes", "host": "codex"}'
+    folder = share.folder(tmp_path)
+    folder.mkdir()
+    # Each file with the field its pass redacts.
+    files = {tmp_path / "pending.jsonl": "prompt", tmp_path / prefs.LOG: "quote",
+             folder / "queue.jsonl": "prompt"}
+    for path, field in files.items():
+        raw = f'{{"{field}": "{WITH_TOKEN} '.encode() + b'\xff\xfe", "ids": ["ev_1"]}'
+        path.write_bytes(odd + b"\n" + raw + b"\n")
+    rules = b'{"signals": [{"quote": "caf\xe9"}]}'
+    (tmp_path / prefs.FILE).write_bytes(rules)
+    real_write, appended = Path.write_bytes, set()
+
+    def append_meanwhile(self: Path, data: bytes) -> int:
+        if self.name.endswith(".redact-tmp") and self.name not in appended:
+            appended.add(self.name)
+            target = self.with_name(self.name[:-len(".redact-tmp")])
+            with target.open("ab") as handle:  # another process appends a line meanwhile
+                handle.write((json.dumps({files[target]: WITH_TOKEN, "late": True}) + "\n")
+                             .encode())
+        return real_write(self, data)
+
+    with monkeypatch.context() as patch:  # not monkeypatch.undo(): the conftest guard stays
+        patch.setattr(Path, "write_bytes", append_meanwhile)
+        memory.DevMemory(tmp_path, embedder=None).store.close()  # the first start
+    assert len(appended) == len(files)
+    for path, field in files.items():
+        data = path.read_bytes()
+        lines = data.split(b"\n")
+        assert TOKEN.encode() not in data and lines[0] == odd and lines[3] == b"", path
+        assert lines[1] == f'{{"{field}": "{hidden} '.encode() + b'\xff\xfe", "ids": ["ev_1"]}'
+        assert json.loads(lines[2]) == {field: hidden, "late": True}, path
+    assert (tmp_path / prefs.FILE).read_bytes() == rules  # not UTF-8: left as it is
+    assert (tmp_path / upgrade.COPIES_REDACTED).exists()
+
+    other = tmp_path / "other"
+    (other / "pending.jsonl").mkdir(parents=True)  # cannot be read as a file
+    memory.DevMemory(other, embedder=None).store.close()  # starts all the same
+    assert not (other / upgrade.COPIES_REDACTED).exists()  # tried again at the next start
+
+    def broken(home: Path) -> bool:
+        raise RuntimeError("a copy no version ever wrote")
+
+    monkeypatch.setattr(upgrade, "_redact_all", broken)
+    memory.DevMemory(other, embedder=None).store.close()
+    assert upgrade.redact_old_copies(other) is False
+
+
+def test_a_library_store_keeps_no_change_log_and_a_log_it_cannot_write_is_no_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An erasure finished later wrote ``changes.jsonl`` beside any Store's file, a library's
+    included, and an error writing it failed the call that finished the erasure. Only a home
+    that keeps the log gets the line now, and an OSError writing it is ignored."""
+
+    def full(*args: object) -> None:
+        raise OSError("disk full")
+
+    for keeps_a_log in (False, True):
+        home = tmp_path / ("home" if keeps_a_log else "library")
+        home.mkdir()
+        if keeps_a_log:
+            (home / changes.LOG).write_text("", encoding="utf-8")
+            monkeypatch.setattr(changes, "log", full)
+        path = home / "evidence.db"
+        first = store.Store(path)
+        message = first.capture("The staging box is called hawthorn in the inventory",
+                                role="user", thread_id="t", turn_id="a")
+        first.close()
+        assert message
+        reader = store.Store(path)  # reads an older snapshot: the erasure waits for it
+        reader._connection.execute("BEGIN")
+        reader._connection.execute("SELECT count(*) FROM evidence").fetchall()
+        writer = store.Store(path)
+        writer.forget(message, reason="private")
+        assert writer.settle_erasure() is False
+        writer.close()
+        assert store.erasure_pending(path)
+        reader._connection.execute("COMMIT")
+        reader.close()  # finishes the erasure; says so only where a log is kept
+        assert not store.erasure_pending(path)
+        assert (home / changes.LOG).exists() is keeps_a_log
+        if keeps_a_log:
+            assert (home / changes.LOG).read_text(encoding="utf-8") == ""
+
+
+# -- review fixes before 0.3.15, round 5: writers that read before a forget --------------------
+
+def _queued(home: Path) -> str:
+    queue = share.folder(home) / "queue.jsonl"
+    return queue.read_text(encoding="utf-8") if queue.exists() else ""
+
+
+def test_a_recall_scoring_slowly_through_a_forget_never_queues_the_text(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A recall reads its items, then its scorer takes seconds (up to 4.5 s hosted) and a forget
+    runs meanwhile. The recall reads them again holding the lock the forget's scrub holds, so
+    nothing it read before the forget is queued for NeoSift or sent."""
+    ids = _share_world(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.recall_engine.backfill(None)
+    dev.store.close()
+    scoring, forgotten = threading.Event(), threading.Event()
+
+    def recall() -> None:
+        live = memory.DevMemory(tmp_path, embedder=None)
+        live.config["share"] = True
+        select = live.gate.select
+
+        def slow(*args: object, **kwargs: object) -> object:
+            scoring.set()
+            forgotten.wait(30)  # the scorer takes its time: the forget runs meanwhile
+            return select(*args, **kwargs)
+
+        live.gate.select = slow  # type: ignore[method-assign]
+        try:
+            live.recall("which host is the staging database on now after the move",
+                        host="claude-code", exclude_session="live")
+        finally:
+            live.store.close()
+
+    thread = threading.Thread(target=recall)
+    thread.start()
+    try:
+        assert scoring.wait(30)
+        _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    finally:
+        forgotten.set()
+        thread.join(30)
+    assert "db-7" not in _queued(tmp_path)
+    assert not any(i in _queued(tmp_path) for i in ids.values())
+    server = _Server()
+    share.send(tmp_path, force=True, opener=server)
+    assert not any("db-7" in json.dumps(row) for row in server.rows())
+
+
+def test_a_send_drops_a_row_quoting_what_was_forgotten_since_it_was_queued(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A row queued after the forget's scrub quotes a message that is gone: the send takes it
+    out of the queue and never sends it. A row quoting a kept message goes as before."""
+    ids = _share_world(tmp_path)
+    other = _other_turn(tmp_path)
+    _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    for item, prompt in (
+            ({"id": ids["assistant"], "kind": "excerpt",
+              "text": "Yesterday I moved the staging database to host db-7."},
+             "which host is the staging database on now"),
+            ({"id": other, "kind": "excerpt", "text": "Logs rotate weekly on the web server."},
+             "how often do the web server logs rotate")):
+        assert share.add(tmp_path, prompt=prompt, context=[], items=[item], scores=None,
+                         model="none", conversation="claude-code:late")
+    assert "db-7" in _queued(tmp_path)
+    server = _Server()
+    assert share.send(tmp_path, force=True, opener=server) == {"sent": 1}
+    assert [row["items"][0]["text"] for row in server.rows()] == [
+        "Logs rotate weekly on the web server."]
+    assert not list(share.folder(tmp_path).glob("queue.*"))  # the dropped row is gone too
+
+
+def test_a_judge_asking_slowly_through_a_forget_never_writes_its_rows_back(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``outcomes.judge`` asks the scorer for seconds a turn; a forget meanwhile scrubs
+    ``pending.jsonl``. The judge writes back the file as it is then, less what it judged, and
+    never asks about a row the forget took out."""
+    ids = _share_world(tmp_path)
+    other = _other_turn(tmp_path)  # a judge asks only about what recall can still read
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    for session, at, prompt, reply in (
+            ("live", "2026-11-14T10:00:00Z", "How often do the logs rotate?", "Weekly."),
+            ("live2", "2026-11-14T10:00:29Z", "Which host is staging on?", "Host db-7.")):
+        dev.capture(memory.Turn("claude-code", session, "t1", "/work/app", at, prompt, reply))
+    dev.store.close()
+    outcomes.remember(tmp_path, host="claude-code", session="live",
+                      prompt="How often do the logs rotate?", at="2026-11-14T10:00:01Z",
+                      items=[{"id": other, "kind": "excerpt", "text": "Weekly rotation."}])
+    outcomes.remember(tmp_path, host="claude-code", session="live2",
+                      prompt="Which host is staging on?", at="2026-11-14T10:00:30Z",
+                      items=[{"id": ids["assistant"], "kind": "excerpt",
+                              "text": "Yesterday I moved the staging database to host db-7."}])
+    outcomes.remember(tmp_path, host="claude-code", session="live3",  # its reply not stored yet
+                      prompt="When do the backups run?", at="2026-11-14T10:00:40Z",
+                      items=[{"id": ids["assistant"], "kind": "excerpt",
+                              "text": "Backups now run from db-7 every night at 3am."}])
+    asking, forgotten = threading.Event(), threading.Event()
+    asked: list[list[str]] = []
+    result: dict[str, int] = {}
+
+    def ask(prompt: str, reply: str, texts: list[str]) -> list[float]:
+        asked.append(texts)
+        asking.set()
+        forgotten.wait(30)  # the hosted scorer takes seconds: the forget runs meanwhile
+        return [0.5] * len(texts)
+
+    reader = memory.DevMemory(tmp_path, embedder=None)
+    now = datetime.fromisoformat("2026-11-14T10:01:00+00:00")
+    thread = threading.Thread(target=lambda: result.update(
+        outcomes.judge(tmp_path, reader.store.rows, ask, now=now)))
+    thread.start()
+    try:
+        assert asking.wait(30)
+        _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    finally:
+        forgotten.set()
+        thread.join(30)
+        reader.store.close()
+    assert "db-7" not in (tmp_path / "pending.jsonl").read_text(encoding="utf-8")  # not restored
+    assert asked == [["Weekly rotation."]]  # the scrubbed row was never sent to the scorer
+    assert result == {"judged": 1, "failed": 0, "waiting": 0}
+
+
+# -- review fixes before 0.3.15, round 6: the turn before, a forget that stopped part way -------
+
+PIN = "my bank PIN is PRIVTOK4471, never repeat it to anyone at all please"
+PIN_REPLY = "Understood: I will keep PRIVTOK4471 to myself and never repeat it to anyone."
+LOGS = "how often do the web server logs rotate in production"
+
+
+def _live_chat(home: Path) -> tuple[memory.Turn, dict[str, str]]:
+    """Live chat S, whose turn before holds a private token, and another chat recall finds."""
+    _other_turn(home)
+    turn = memory.Turn("claude-code", "S", "t1", "/work/app", "2026-11-14T10:00:00Z", PIN,
+                       PIN_REPLY)
+    dev = memory.DevMemory(home, embedder=None)
+    dev.capture(turn)
+    dev.recall_engine.backfill(None)
+    ids = _ids(dev, "claude-code:S")
+    dev.store.close()
+    return turn, ids
+
+
+@pytest.mark.parametrize("how", ["chat", "turn"])
+def test_a_recall_quoting_the_turn_before_never_queues_it_once_forgotten(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str) -> None:
+    """The daemon gives recall the chat's turn before from the host's transcript (``last``),
+    and its NeoSift row quotes that turn. Forgotten while the scorer runs (the chat whole, or
+    that turn), or before the next prompt in the same chat: no row quoting it is queued or
+    sent."""
+    turn, ids = _live_chat(tmp_path)
+    scoring, forgotten = threading.Event(), threading.Event()
+
+    def recall(slow: bool) -> None:
+        live = memory.DevMemory(tmp_path, embedder=None)
+        live.config["share"] = True
+        select = live.gate.select
+
+        def wait(*args: object, **kwargs: object) -> object:
+            scoring.set()
+            forgotten.wait(30)  # the scorer takes its time: the forget runs meanwhile
+            return select(*args, **kwargs)
+
+        if slow:
+            live.gate.select = wait  # type: ignore[method-assign]
+        try:
+            live.recall(LOGS, host="claude-code", exclude_session="S", last=turn)
+        finally:
+            live.store.close()
+
+    thread = threading.Thread(target=recall, args=(True,))
+    thread.start()
+    try:
+        assert scoring.wait(30)
+        if how == "chat":
+            _cli_forget(tmp_path, monkeypatch, "claude-code:S")
+        else:
+            for message in ids.values():
+                inspector.apply(tmp_path, "forget", message, reason="private")
+    finally:
+        forgotten.set()
+        thread.join(30)
+    recall(slow=False)  # the next prompt: the host's transcript still holds the turn
+    assert "PRIVTOK4471" not in _queued(tmp_path)
+    server = _Server()
+    share.send(tmp_path, force=True, opener=server)
+    assert not any("PRIVTOK4471" in json.dumps(row) for row in server.rows())
+
+
+def test_a_row_quotes_the_turn_before_by_id_so_a_later_withdrawal_keeps_it_back(
+        tmp_path: Path) -> None:
+    """The row notes the ids of the turn before it quotes: withdrawn after it was queued (a
+    withdrawal scrubs nothing), the send drops it."""
+    turn, ids = _live_chat(tmp_path)
+    live = memory.DevMemory(tmp_path, embedder=None)
+    live.config["share"] = True
+    try:
+        live.recall(LOGS, host="claude-code", exclude_session="S", last=turn)
+        [row] = [json.loads(line) for line in _queued(tmp_path).splitlines()]
+        assert "PRIVTOK4471" in row["user_before"]
+        assert set(ids.values()) <= set(row["local"]["ids"])
+        live.store.revoke(ids["user"], reason="private")
+    finally:
+        live.store.close()
+    server = _Server()
+    assert share.send(tmp_path, force=True, opener=server) == {"sent": 0}
+    assert server.rows() == [] and not list(share.folder(tmp_path).glob("queue.*"))
+
+
+def _judge_world(home: Path) -> dict[str, str]:
+    """Two live turns whose recalls wait for their judge: one injected the staging message
+    (``_share_world``), one an unrelated message. A NeoSift row quotes the staging one too."""
+    ids = _share_world(home)
+    other = _other_turn(home)
+    dev = memory.DevMemory(home, embedder=None)
+    for session, at, prompt, reply in (
+            ("live", "2026-11-14T10:00:00Z", "How often do the logs rotate?", "Weekly."),
+            ("live2", "2026-11-14T10:00:29Z", "Which host is staging on?", "Host db-7.")):
+        dev.capture(memory.Turn("claude-code", session, "t1", "/work/app", at, prompt, reply))
+    dev.store.close()
+    outcomes.remember(home, host="claude-code", session="live",
+                      prompt="How often do the logs rotate?", at="2026-11-14T10:00:01Z",
+                      items=[{"id": other, "kind": "excerpt", "text": "Weekly rotation."}])
+    staging = {"id": ids["assistant"], "kind": "excerpt",
+               "text": "Yesterday I moved the staging database to host db-7."}
+    outcomes.remember(home, host="claude-code", session="live2", at="2026-11-14T10:00:30Z",
+                      prompt="Which host is staging on?", items=[staging])
+    assert share.add(home, prompt="which host is the staging database on now", context=[],
+                     items=[staging], scores=None, model="none", conversation="claude-code:live2")
+    return ids
+
+
+def _judge(home: Path, rows: object = None) -> tuple[dict[str, int], list[list[str]]]:
+    asked: list[list[str]] = []
+
+    def ask(prompt: str, reply: str, texts: list[str]) -> list[float]:
+        asked.append(texts)
+        return [0.5] * len(texts)
+
+    reader = memory.DevMemory(home, embedder=None)
+    try:
+        result = outcomes.judge(home, rows or reader.store.rows, ask,
+                                now=datetime.fromisoformat("2026-11-14T10:01:00+00:00"))
+    finally:
+        reader.store.close()
+    return result, asked
+
+
+@pytest.mark.parametrize("error", [TimeoutError("another process holds the local copies"),
+                                   PermissionError(13, "Access is denied")])
+def test_a_forget_stopped_before_its_scrub_never_lets_judge_send_the_text(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: OSError) -> None:
+    """A forget whose scrub cannot take the copies (another process holds them, or Windows
+    keeps a file open) stops with its messages withdrawn and its job written down, and says
+    so in a line, not a traceback. Its records still wait for the judge, which never sends
+    what was withdrawn to the hosted scorer and takes the record out."""
+    ids = _judge_world(tmp_path)
+
+    def busy(*args: object, **kwargs: object) -> object:
+        raise error
+
+    monkeypatch.setattr(inspector, "_scrub", busy)
+    with pytest.raises(SystemExit) as stopped:
+        _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    assert "run the same command again" in str(stopped.value.code)
+    assert (tmp_path / inspector.JOB).exists()
+    assert "db-7" in (tmp_path / "pending.jsonl").read_text(encoding="utf-8")
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    assert inspector._states(dev, [ids["assistant"]]) == {ids["assistant"]: "withdrawn"}
+    dev.store.close()
+
+    result, asked = _judge(tmp_path)
+    assert asked == [["Weekly rotation."]]
+    assert result == {"judged": 1, "failed": 0, "withdrawn": 1, "waiting": 0}
+    assert "db-7" not in (tmp_path / "pending.jsonl").read_text(encoding="utf-8")
+
+
+def test_the_next_sync_finishes_a_stopped_forget_before_it_sends_anything(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A forget stopped after the withdrawal (killed) is finished by the next background pass
+    before it judges or sends: the copies are scrubbed and the messages deleted first."""
+    ids = _judge_world(tmp_path)
+    real = inspector._scrub
+
+    def killed(*args: object, **kwargs: object) -> object:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(inspector, "_scrub", killed)
+    with pytest.raises(KeyboardInterrupt):
+        _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    # Not monkeypatch.undo(): that would undo the conftest guard too and reach a real model.
+    monkeypatch.setattr(inspector, "_scrub", real)
+    seen: list[tuple[bool, str]] = []
+
+    def send(home: Path, **kwargs: object) -> dict[str, int]:
+        seen.append(((home / inspector.JOB).exists(), _queued(home)))
+        return {"sent": 0}
+
+    monkeypatch.setattr(share, "send", send)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.config["share"] = True
+    try:
+        receipt = dev.maintain()
+        assert not dev.store.rows("SELECT 1 FROM evidence WHERE evidence_id IN (?,?)",
+                                  (ids["user"], ids["assistant"]))
+    finally:
+        dev.store.close()
+    assert receipt["forget_finished"] == {"messages": 2}
+    assert seen == [(False, "")]  # finished, and the row quoting it gone, before the send
+    assert not (tmp_path / inspector.JOB).exists()
+    assert "db-7" not in (tmp_path / "pending.jsonl").read_text(encoding="utf-8")
+
+
+def test_a_judge_waits_for_a_forget_holding_the_copies_and_reads_what_it_left(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A judge reads ``pending.jsonl`` holding the lock a forget's scrub holds: it waits for
+    the scrub and never asks about a record the scrub took out."""
+    _judge_world(tmp_path)
+    reading, scrubbing = threading.Event(), threading.Event()
+    real = inspector._scrub_held
+
+    def scrub(*args: object, **kwargs: object) -> object:
+        scrubbing.set()
+        time.sleep(0.3)  # the judge is at the lock now
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(inspector, "_scrub_held", scrub)
+    reader = memory.DevMemory(tmp_path, embedder=None)
+
+    def rows(sql: str, params: tuple[object, ...] = ()) -> object:
+        if params and params[0] == "claude-code:live2" and not reading.is_set():
+            reading.set()
+            scrubbing.wait(30)  # the staging record: its reply is read, then the lock
+        return reader.store.rows(sql, params)
+
+    out: list[tuple[dict[str, int], list[list[str]]]] = []
+    thread = threading.Thread(target=lambda: out.append(_judge(tmp_path, rows)))
+    thread.start()
+    try:
+        assert reading.wait(30)
+        _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    finally:
+        scrubbing.set()
+        thread.join(30)
+        reader.store.close()
+    [(result, asked)] = out
+    assert asked == [["Weekly rotation."]]
+    assert result == {"judged": 1, "failed": 0, "waiting": 0}  # gone, not read as withdrawn
+
+
+def test_a_scrub_waits_a_moment_for_a_reader_holding_a_copy_open(tmp_path: Path) -> None:
+    """Windows refuses to replace a file another process has open (a reader without the lock,
+    a log being appended to): the scrub tries again for a moment instead of stopping the
+    forget part way."""
+    path = tmp_path / "pending.jsonl"
+    keep = json.dumps({"prompt": "keep me"})
+    path.write_text(json.dumps({"prompt": "drop me"}) + "\n" + keep + "\n", encoding="utf-8")
+    reader = path.open("rb")
+    threading.Timer(0.2, reader.close).start()
+    try:
+        assert inspector._rewrite_lines(
+            path, lambda row: None if row["prompt"] == "drop me" else row) == 1
+    finally:
+        reader.close()
+    assert path.read_text(encoding="utf-8") == keep + "\n"
