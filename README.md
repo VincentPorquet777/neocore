@@ -422,13 +422,17 @@ neocore import claude-mem --since 2025-01-01 --yes             # reads ~/.claude
   counts, the date range and a few sample lines.
 - **Safe to run again.** Each message keeps its id from the export, so a second run adds
   nothing. A newer export adds only what is new, and a reply you regenerated since replaces the
-  old one in recall.
+  old one in recall. When you edited a prompt since, the turns of the old branch are set aside
+  (kept, but out of recall); they come back if a later export shows that branch again. Dates
+  given with `--since` or `--until` never set aside a turn the chat still shows. A message you
+  forgot never comes back, whatever export, branch or dates you import.
 - **What comes in.** The words you and the assistant said, with the original times. For
   ChatGPT, only the branch the chat showed (an edited message leaves the old branch out), and
   voice-mode transcripts as text. Images, files, tool calls and their output, and hidden
-  reasoning are skipped and counted; a prompt that was only an image, a file or a recording
-  comes in as `[image]`, `[file]` or `[voice]`, so its reply stays its own turn. Secrets are
-  scrubbed as for live capture, and a broken character (half of an emoji) is replaced.
+  reasoning are skipped and counted; a prompt with no words (only an image, a file or a
+  recording) still opens its own turn, so its reply stays apart, but nothing is stored for it.
+  Secrets are scrubbed as for live capture, and a broken character (half of an emoji) is
+  replaced.
 - **claude-mem.** Opened read-only. Your prompts come in as yours. Its observations and session
   summaries come in as notes from claude-mem, labelled `[claude-mem observation]` and
   `[claude-mem session summary]`. A prompt NeoCore already captured from Claude Code, word

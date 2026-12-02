@@ -13,13 +13,16 @@ Sources:
 
 Every message keeps its speaker and its original time. Attachments, images, tool calls and
 their output, and hidden reasoning are skipped and counted; a prompt that was only an image, a
-file or a recording is kept as ``[image]``, ``[file]`` or ``[voice]``, so its reply stays its own
-turn. Each conversation is stored as ``import:<source>:<conversation id>``, so it is recalled,
-scoped, revoked and forgotten like any other conversation (``neocore forget 'import:chatgpt:*'``
-removes a whole source). Message ids come from the source and a turn is always imported whole
-(``--since``/``--until`` included), so importing the same export twice adds nothing, and a
-message you forgot stays forgotten. A reply regenerated since the last import becomes the newer
-revision of its turn: recall serves it in place of the old one.
+file or a recording still opens its own turn, so its reply is never joined to the turn before,
+but nothing is stored for the prompt itself. Each conversation is stored as
+``import:<source>:<conversation id>``, so it is recalled, scoped, revoked and forgotten like any
+other conversation (``neocore forget 'import:chatgpt:*'`` removes a whole source). Message ids
+come from the source and a turn is always imported whole (``--since``/``--until`` included), so
+importing the same export twice adds nothing, and a message you forgot stays forgotten whatever
+is imported later. A reply regenerated since the last import becomes the newer revision of its
+turn: recall serves it in place of the old one. A turn the chat no longer shows (its prompt was
+edited, so it is on another branch now) is set aside: recall stops serving it, and an export
+that shows it again brings it back.
 
 Import makes no model calls and no network calls. Large exports are read one conversation at a
 time and attachments are never opened. Nothing is written without ``--yes``. A device connected
@@ -52,6 +55,11 @@ ALIASES = {"chatgpt": "chatgpt", "openai": "chatgpt", "claude": "claude-ai",
 SPEAKERS = {"chatgpt": "ChatGPT", "claude-ai": "Claude", "claude-mem": "claude-mem"}
 BRANCH = "main"
 SAMPLES = 5
+# Who made the access decisions the import makes itself (``authorized_by``): setting aside a
+# turn the chat no longer shows, and bringing it back when an export shows it again.
+IMPORT = "import"
+_ASIDE = "no longer shown in the chat (set aside)"
+_BACK = "shown in the chat again (back in recall)"
 # ChatGPT's inline citation markers: private-use characters around a reference.
 _CITATION = re.compile("[^]*")
 _CLAUDE_ROOT = "00000000-0000-4000-8000-000000000000"
@@ -75,6 +83,8 @@ class Conversation:
     skipped: Counter[str] = field(default_factory=Counter)
     # A chat pairs each prompt with the replies after it; claude-mem's notes stand alone.
     paired: bool = True
+    # Ids of the export's messages on branches the chat no longer shows (edited or regenerated).
+    elsewhere: set[str] = field(default_factory=set)
 
     @property
     def thread_id(self) -> str:
@@ -208,29 +218,11 @@ _CHATGPT_SKIPS = {"thoughts": "reasoning", "reasoning_recap": "reasoning",
                   "user_editable_context": "custom instructions"}
 # ChatGPT parts that hold a voice recording; its words come as an ``audio_transcription`` part.
 _VOICE = {"audio_asset_pointer", "real_time_user_audio_video_asset_pointer"}
-_IMAGE_NAME = re.compile(r"\.(png|jpe?g|gif|webp|heic|bmp|svg)$", re.I)
 
 
-def _file_kind(item: Any) -> str:
-    """"image" or "file": what an attachment or a part was, for a prompt's stand-in text."""
-    if not isinstance(item, dict):
-        return "file"
-    hint = " ".join(str(item.get(key) or "") for key in
-                    ("content_type", "file_kind", "mime_type", "mimeType", "file_type"))
-    name = str(item.get("file_name") or item.get("name") or "")
-    return "image" if "image" in hint or _IMAGE_NAME.search(name) else "file"
-
-
-def _stand_in(kinds: Sequence[str]) -> str:
-    """The text of a prompt with no words: "[image]", "[voice]", "[image, file]". It keeps the
-    prompt a turn of its own, so the reply to a screenshot never joins the turn before."""
-    return "[" + ", ".join(dict.fromkeys(kinds)) + "]" if kinds else ""
-
-
-def _chatgpt_text(parts: list[Any], skipped: Counter[str]) -> tuple[str, list[str]]:
-    """A message's words (voice transcripts included) and the kinds of what else it held."""
+def _chatgpt_text(parts: list[Any], skipped: Counter[str]) -> str:
+    """A message's words, voice transcripts included; what else it held is counted."""
     texts: list[str] = []
-    other: list[str] = []
     for part in parts:
         kind = str(part.get("content_type") or "") if isinstance(part, dict) else ""
         if isinstance(part, str):
@@ -239,11 +231,9 @@ def _chatgpt_text(parts: list[Any], skipped: Counter[str]) -> tuple[str, list[st
             texts.append(str(part.get("text") or ""))
         elif kind in _VOICE:
             skipped["voice recordings"] += 1
-            other.append("voice")
         else:
             skipped["images and files"] += 1
-            other.append(_file_kind(part))
-    return _CITATION.sub("", "\n".join(texts)).strip(), other
+    return _CITATION.sub("", "\n".join(texts)).strip()
 
 
 def _chatgpt_message(entry: dict[str, Any], conversation: Conversation,
@@ -270,14 +260,17 @@ def _chatgpt_message(entry: dict[str, Any], conversation: Conversation,
     if kind not in ("text", "multimodal_text"):
         conversation.skipped["tool calls and output"] += 1  # code, browsing, execution
         return None
-    text, other = _chatgpt_text(list(content.get("parts") or []), conversation.skipped)
-    if role == "user" and not text:
-        text = _stand_in(other + [_file_kind(a) for a in attachments])
+    text = _chatgpt_text(list(content.get("parts") or []), conversation.skipped)
     if not text and role != "user":
         return None
-    # A prompt always opens its turn, even with no words at all.
-    return Message(str(message.get("id") or entry.get("id")), role, text,
-                   _iso(message.get("create_time")) or created)
+    # A prompt always opens its turn, even with no words (only an image, a file or a
+    # recording): its reply is never joined to the turn before. Wordless, it is not stored.
+    return Message(_chatgpt_id(entry), role, text, _iso(message.get("create_time")) or created)
+
+
+def _chatgpt_id(entry: dict[str, Any]) -> str:
+    message = entry.get("message")
+    return str((message.get("id") if isinstance(message, dict) else None) or entry.get("id"))
 
 
 def chatgpt_conversation(item: dict[str, Any]) -> Conversation:
@@ -301,9 +294,10 @@ def chatgpt_conversation(item: dict[str, Any]) -> Conversation:
         chain.append(mapping[node] or {})
         node = (mapping[node] or {}).get("parent")
     chain.reverse()
-    conversation.skipped["messages on other branches"] = sum(
-        1 for key, value in mapping.items()
-        if key not in seen and (value or {}).get("message"))
+    others = [value for key, value in mapping.items()
+              if key not in seen and isinstance(value, dict) and value.get("message")]
+    conversation.skipped["messages on other branches"] = len(others)
+    conversation.elsewhere = {_chatgpt_id(entry) for entry in others}
     for entry in chain:
         _add(conversation, _chatgpt_message, entry, conversation, created)
     return conversation
@@ -321,12 +315,14 @@ def _add(conversation: Conversation, read: Callable[..., Message | None], *args:
         conversation.messages.append(message)
 
 
-def _claude_chain(messages: list[dict[str, Any]], leaf: str) -> tuple[list[dict[str, Any]], int]:
-    """The branch Claude.ai showed, when the export records branches (parent ids)."""
+def _claude_chain(messages: list[dict[str, Any]],
+                  leaf: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The branch Claude.ai showed, when the export records branches (parent ids), and the
+    messages on other branches."""
     by_id = {str(m.get("uuid")): m for m in messages if m.get("uuid")}
     parents = [m.get("parent_message_uuid") for m in messages]
     if not by_id or not any(p and p != _CLAUDE_ROOT for p in parents):
-        return messages, 0  # one line of messages, in order
+        return messages, []  # one line of messages, in order
     if leaf not in by_id:
         leaf = str(max(messages, key=lambda m: (str(m.get("created_at") or ""),
                                                 int(m.get("index") or 0))).get("uuid"))
@@ -336,7 +332,8 @@ def _claude_chain(messages: list[dict[str, Any]], leaf: str) -> tuple[list[dict[
         chain.append(by_id[leaf])
         leaf = str(by_id[leaf].get("parent_message_uuid") or "")
     chain.reverse()
-    return chain, len(messages) - len(chain)
+    shown = {id(m) for m in chain}
+    return chain, [m for m in messages if id(m) not in shown]
 
 
 def claude_conversation(item: dict[str, Any], projects: dict[str, str]) -> Conversation:
@@ -347,9 +344,10 @@ def claude_conversation(item: dict[str, Any], projects: dict[str, str]) -> Conve
         str(item.get("name") or item.get("title") or "").strip() or "Untitled",
         project=str(project.get("name") or projects.get(project_id) or ""))
     created = _iso(item.get("created_at"))
-    messages, other = _claude_chain(list(item.get("chat_messages") or []),
-                                    str(item.get("current_leaf_message_uuid") or ""))
-    conversation.skipped["messages on other branches"] = other
+    messages, others = _claude_chain(list(item.get("chat_messages") or []),
+                                     str(item.get("current_leaf_message_uuid") or ""))
+    conversation.skipped["messages on other branches"] = len(others)
+    conversation.elsewhere = {str(m.get("uuid") or m.get("id")) for m in others}
     for message in messages:
         _add(conversation, _claude_message, message, conversation, created)
     return conversation
@@ -366,7 +364,6 @@ def _claude_message(message: dict[str, Any], conversation: Conversation,
         return None
     blocks = message.get("content")
     texts: list[str] = []
-    other: list[str] = []
     if isinstance(blocks, list) and blocks:
         for block in blocks:
             kind = str((block or {}).get("type") or "")
@@ -379,15 +376,13 @@ def _claude_message(message: dict[str, Any], conversation: Conversation,
                 conversation.skipped["reasoning"] += 1
             else:
                 conversation.skipped["images and files"] += 1
-                other.append("image" if "image" in kind else "file")
     else:
         texts.append(str(message.get("text") or ""))
     text = "\n\n".join(t.strip() for t in texts if t.strip())
-    if role == "user" and not text:
-        text = _stand_in(other + [_file_kind(f) for f in files])
     if not text and role != "user":
         return None
-    # A prompt always opens its turn, even with no words at all.
+    # A prompt always opens its turn, even with no words (only an image or a file): its reply
+    # is never joined to the turn before. Wordless, it is not stored.
     return Message(str(message.get("uuid") or message.get("id")), role, text,
                    _iso(message.get("created_at")) or created)
 
@@ -470,7 +465,8 @@ def claude_mem_conversations(path: Path) -> Iterator[Conversation]:
     # Text that is not valid UTF-8 is read with the broken bytes replaced, never refused.
     db.text_factory = lambda raw: raw.decode("utf-8", "replace")
     try:
-        tables ={str(r[0]) for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        tables = {str(r[0]) for r in
+                  db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         known = {"sdk_sessions", "user_prompts", "observations", "session_summaries"} & tables
         if not known:
             raise ValueError(f"{path} does not look like a claude-mem store (no sessions, "
@@ -563,6 +559,8 @@ def _repaired(conversation: Conversation) -> Conversation:
     conversation.project = _repair(conversation.project)
     for message in conversation.messages:
         message.id, message.text = _repair(message.id), _repair(message.text)
+    conversation.elsewhere = ({_repair(i) for i in conversation.elsewhere}
+                              - {m.id for m in conversation.messages})
     return conversation
 
 
@@ -583,11 +581,13 @@ def chosen(conversation: Conversation, only: Sequence[str]) -> bool:
     return False
 
 
-def within(conversation: Conversation, since: str, until: str) -> Conversation:
+def within(conversation: Conversation, since: str, until: str) -> set[str]:
     """Only the turns with a message said from ``since`` to ``until`` (dates, both included).
     A turn is kept whole, its prompt with all its replies, so its ids and text are those of a
     full import whatever the dates: a reply just after midnight is never stored twice, and a
-    forgotten one never comes back under another id."""
+    forgotten one never comes back under another id. Returns the ids of the turns it left out:
+    the chat still shows them, so they are never set aside."""
+    left: set[str] = set()
     if since or until:
         def inside(message: Message) -> bool:
             return ((not since or message.at[:10] >= since)
@@ -598,8 +598,10 @@ def within(conversation: Conversation, since: str, until: str) -> Conversation:
             said = ([turn.user] if turn.user else []) + turn.replies
             if any(inside(m) for m in said):
                 kept += said
+            else:
+                left.add(turn.id)
         conversation.messages = kept
-    return conversation
+    return left
 
 
 def turns(conversation: Conversation) -> list[Turn]:
@@ -629,12 +631,16 @@ class Record:
     revision: int = 1  # a later one when the turn's stored message was regenerated since
 
     def id_at(self, revision: int) -> str:
-        return evidence_id_for(self.thread, branch_id=f"{self.thread}:{BRANCH}",
-                               turn_id=self.turn, revision=str(revision), role=self.role)
+        return _evidence_id(self.thread, self.turn, self.role, revision)
 
     @property
     def evidence_id(self) -> str:
         return self.id_at(self.revision)
+
+
+def _evidence_id(thread: str, turn: str, role: str, revision: int) -> str:
+    return evidence_id_for(thread, branch_id=f"{thread}:{BRANCH}", turn_id=turn,
+                           revision=str(revision), role=role)
 
 
 def records(conversation: Conversation) -> list[Record]:
@@ -670,13 +676,16 @@ class _Existing:
         if db_path.exists():
             self.db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
 
-    def split(self, ids: list[str]) -> tuple[dict[str, list[str] | None], set[str]]:
+    def split(self, ids: list[str]) -> tuple[dict[str, list[str] | None], dict[str, str],
+                                             dict[str, tuple[str, str]]]:
         """Of ``ids``: those the memory holds, each with the export message ids it was made
-        from (None when unknown), and those it forgot."""
+        from (None when unknown); those it forgot, each with the hash of the words it held;
+        and the latest access decision on each that has one, as (state, by whom)."""
         present: dict[str, list[str] | None] = {}
-        forgotten: set[str] = set()
+        forgotten: dict[str, str] = {}
+        decided: dict[str, tuple[str, str]] = {}
         if self.db is None or not ids:
-            return present, forgotten
+            return present, forgotten, decided
         for start in range(0, len(ids), 500):
             batch = ids[start:start + 500]
             marks = ",".join("?" * len(batch))
@@ -685,37 +694,94 @@ class _Existing:
                         "SELECT evidence_id,metadata_json FROM evidence "
                         f"WHERE evidence_id IN ({marks})", batch):
                     present[str(evidence_id)] = _source_ids(meta)
-                forgotten |= {str(r[0]) for r in self.db.execute(
-                    "SELECT evidence_id FROM evidence_access WHERE state='forgotten' "
-                    f"AND evidence_id IN ({marks})", batch)}
+                for evidence_id, state, by, words in self.db.execute(
+                        "SELECT evidence_id,state,authorized_by,tombstone_hash FROM "
+                        f"evidence_access WHERE evidence_id IN ({marks}) "
+                        "ORDER BY created_at,disposition_id", batch):
+                    if state == "forgotten":
+                        forgotten[str(evidence_id)] = str(words or "")
+                    decided[str(evidence_id)] = (str(state), str(by))
             except sqlite3.Error:
-                return {}, set()  # a memory not set up yet holds nothing
-        return present, forgotten
+                return {}, {}, {}  # a memory not set up yet holds nothing
+        return present, forgotten, decided
 
     def place(self, stored: list[Record]) -> list[str]:
-        """Each record's state: "new", "present" (already in memory) or "forgotten". The turn's
-        latest stored revision decides. Made from other export messages (the reply was
-        regenerated, so the chat now shows another), the record becomes the next revision and
-        recall serves it in place of the old one. A forgotten latest revision stays forgotten,
-        and so does anything said in its place."""
+        """Each record's state: "new", "present" (already in memory), "aside" (in memory, set
+        aside by an earlier import while the chat showed another branch: it comes back) or
+        "forgotten". The turn's latest stored revision decides. Made from other export messages
+        (the reply was regenerated, so the chat now shows another), the record becomes the next
+        revision and recall serves it in place of the old one. A forgotten latest revision stays
+        forgotten, and so does anything said in its place. Words forgotten in any earlier
+        revision of the turn stay forgotten too, whichever branch shows them again."""
         latest: dict[int, tuple[str, list[str] | None, int]] = {}
+        gone: dict[int, set[str]] = {}  # each record's forgotten revisions, by their words
         waiting, revision = list(range(len(stored))), 1
         while waiting:  # revision 1, then 2, ... until each record's turn has no more
             ids = {i: stored[i].id_at(revision) for i in waiting}
-            present, forgotten = self.split(list(ids.values()))
+            present, forgotten, decided = self.split(list(ids.values()))
             waiting = [i for i, ident in ids.items() if ident in present or ident in forgotten]
             for i in waiting:
-                latest[i] = (("present", present[ids[i]], revision) if ids[i] in present
-                             else ("forgotten", None, revision))
+                ident = ids[i]
+                if ident in forgotten:
+                    latest[i] = ("forgotten", None, revision)
+                    gone.setdefault(i, set()).add(forgotten[ident])
+                else:
+                    held = "aside" if decided.get(ident) == ("revoked", IMPORT) else "present"
+                    latest[i] = (held, present[ident], revision)
             revision += 1
         states = []
         for i, record in enumerate(stored):
             state, sources, at = latest.get(i, ("new", None, 0))
-            if state == "present" and sources is not None and sources != record.source_ids:
+            if state != "forgotten" and sources is not None and sources != record.source_ids:
                 state = "new"  # regenerated since: the next revision, served in its place
+            if state == "new" and _sha(record.text) in gone.get(i, ()):
+                state = "forgotten"  # an older revision, forgotten: it never comes back
             record.revision = at + 1 if state == "new" else at
             states.append(state)
         return states
+
+    def sides(self, thread: str) -> dict[tuple[str, str], tuple[int, str, list[str] | None]]:
+        """Each side of a turn stored for ``thread``, as (turn id, role): its latest stored
+        revision, that revision's id and the export message ids it was made from."""
+        found: dict[tuple[str, str], tuple[int, str, list[str] | None]] = {}
+        if self.db is None:
+            return found
+        try:
+            rows = self.db.execute("SELECT evidence_id,metadata_json FROM evidence "
+                                   "WHERE thread_id=?", (thread,)).fetchall()
+        except sqlite3.Error:
+            return found
+        for evidence_id, meta in rows:
+            data = _meta(meta)
+            label = str(data.get("turn_revision_id") or "")
+            if not (label.isascii() and label.isdecimal()):
+                continue
+            side = (str(data.get("turn_id") or ""), str(data.get("experience_role") or ""))
+            if side not in found or int(label) > found[side][0]:
+                found[side] = (int(label), str(evidence_id), _source_ids(meta))
+        return found
+
+    def no_longer_shown(self, conversation: Conversation, stored: list[Record],
+                        states: list[str], left_out: set[str]) -> list[str]:
+        """The stored messages to set aside: each side of a turn whose latest revision was made
+        only from messages this export holds on a branch the chat no longer shows (its prompt
+        was edited, or its reply regenerated with nothing in its place), and that nothing
+        stored now replaces. A turn the chat shows but ``--since``/``--until`` left out is not
+        one of them, and a message someone withdrew or forgot stays as they left it."""
+        if self.db is None or not conversation.elsewhere:
+            return []
+        thread = conversation.thread_id
+        replaced = {(r.turn, r.role) for r, s in zip(stored, states) if s != "forgotten"}
+        newer: dict[str, str] = {}  # candidate id -> the id its next revision would have
+        for (turn, role), (revision, ident, sources) in self.sides(thread).items():
+            if (turn, role) in replaced or turn in left_out or not sources:
+                continue
+            if all(source in conversation.elsewhere for source in sources):
+                newer[ident] = _evidence_id(thread, turn, role, revision + 1)
+        _, forgotten, decided = self.split([*newer, *newer.values()])
+        # A forgotten newer revision keeps the side out already.
+        return [ident for ident, after in newer.items()
+                if after not in forgotten and decided.get(ident, ("active", ""))[0] == "active"]
 
     def live_prompts(self) -> set[str]:
         """Hashes of the prompts NeoCore already captured from Claude Code itself."""
@@ -733,11 +799,16 @@ class _Existing:
             self.db.close()
 
 
-def _source_ids(meta: Any) -> list[str] | None:
+def _meta(meta: Any) -> dict[str, Any]:
     try:
-        found = json.loads(str(meta or "{}")).get("source_message_ids")
-    except (ValueError, AttributeError):
-        return None
+        found = json.loads(str(meta or "{}"))
+    except ValueError:
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def _source_ids(meta: Any) -> list[str] | None:
+    found = _meta(meta).get("source_message_ids")
     return [str(i) for i in found] if isinstance(found, list) else None
 
 
@@ -806,6 +877,29 @@ def _not_connected(home: Path) -> None:
             "~/.neocore/server) and --scope set to a scope its keys read. --list works here.")
 
 
+def _follow_branch(existing: _Existing, dev: Any, conversation: Conversation,
+                   stored: list[Record], states: list[str], left_out: set[str],
+                   moved: dict[str, list[str]]) -> None:
+    """Recall follows the branch the chat shows now, as it does for a regenerated reply: what
+    the chat no longer shows is set aside (kept, but no longer recalled; facts formed from it
+    go), and what an export shows again comes back. Only an import's own decisions are undone:
+    a message someone withdrew stays withdrawn. ``moved`` collects the ids."""
+    aside = existing.no_longer_shown(conversation, stored, states, left_out)
+    back = [r.evidence_id for r, state in zip(stored, states) if state == "aside"]
+    moved["aside"] += aside
+    moved["back"] += back
+    if dev is None:
+        return
+    for evidence_id in aside:
+        dev.store.revoke(evidence_id, by=IMPORT,
+                         reason=f"{SOURCES[conversation.source]} no longer shows it (the prompt "
+                                "was edited or the reply regenerated); an import that shows it "
+                                "again brings it back")
+    for evidence_id in back:
+        dev.store.restore(evidence_id, by=IMPORT,
+                          reason=f"{SOURCES[conversation.source]} shows it again")
+
+
 def run(source: str, path: Path | None, home: Path, *, only: Sequence[str] = (),
         since: str = "", until: str = "", apply: bool = False, scope: str = "internal",
         facts: bool = True, out: Callable[[str], None] = print) -> dict[str, Any]:
@@ -836,23 +930,26 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
     first, last = "", ""
     samples: list[str] = []
     added_ids: list[str] = []
+    moved: dict[str, list[str]] = {"aside": [], "back": []}
     try:
         for conversation in conversations(source, path):
             totals["conversations seen"] += 1
             if not chosen(conversation, only):
                 continue
-            within(conversation, since, until)
+            left_out = within(conversation, since, until)
+            stored = records(conversation)
+            states = existing.place(stored)
+            _follow_branch(existing, dev, conversation, stored, states, left_out, moved)
             if not conversation.messages:
                 continue
             totals["conversations"] += 1
             skipped.update(conversation.skipped)
-            stored = records(conversation)
-            for record, state in zip(stored, existing.place(stored)):
+            for record, state in zip(stored, states):
                 totals["messages"] += 1
                 if state == "forgotten":
                     totals["forgotten earlier (stay forgotten)"] += 1
                     continue
-                if state == "present":
+                if state in ("present", "aside"):
                     totals["already in memory"] += 1
                     continue
                 if record.role == "user" and _sha(record.text) in live:
@@ -889,6 +986,9 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
                     "messages added")
     finally:
         existing.close()
+    for what, ids in ((_ASIDE, moved["aside"]), (_BACK, moved["back"])):
+        if ids:
+            totals[what] += len(ids)
     name = SOURCES[source]
     out(f"{name}: {totals['conversations']:,} of {totals['conversations seen']:,} "
         f"conversations chosen, {totals['messages']:,} messages.")
@@ -897,7 +997,7 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
     out(f"{'Added' if apply else 'Would add'}: {totals['new']:,} messages."
         + "".join(f" {what.capitalize()}: {totals[what]:,}." for what in (
             "already in memory", "already captured from Claude Code",
-            "forgotten earlier (stay forgotten)") if totals[what]))
+            "forgotten earlier (stay forgotten)", _BACK, _ASIDE) if totals[what]))
     out(f"Skipped (not text): {_counts(skipped)}.")
     if samples:
         out("Sample:")
@@ -913,14 +1013,17 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
     if not apply:
         out("Nothing was written (a preview). Add --yes to import.")
         return {**totals, "skipped": dict(+skipped)}
-    if added_ids and not facts:
+    if (added_ids or moved["back"]) and not facts:
         # Kept out of fact formation: the background syncs spend no model calls on them.
-        dev.recall_engine._mark_formed(added_ids, "skipped")
-    indexed = dev.recall_engine.backfill(2048) if added_ids else {}
+        dev.recall_engine._mark_formed(added_ids + moved["back"], "skipped")
+    # The index takes in what is new or back, and lets go of what was set aside.
+    changed = added_ids or moved["aside"] or moved["back"]
+    indexed = dev.recall_engine.backfill(2048) if changed else {}
     from neocore.assistant import changes
 
     changes.log(home, {"what": "import", "by": "cli", "source": source,
                        "conversations": totals["conversations"], "messages": totals["new"],
+                       "set_aside": len(moved["aside"]), "back": len(moved["back"]),
                        "scope": scope, "facts": facts,
                        "note": f"neocore forget 'import:{source}:*' removes them"})
     out("Imported. Recall finds them now, in every assistant that shares this memory.")
