@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -124,24 +125,33 @@ def _reply(rows: Any, thread: str, at: datetime) -> str | None:
     return None
 
 
+def _key(record: dict[str, Any]) -> str:
+    return json.dumps(record, sort_keys=True)
+
+
 def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
           max_turns: int = 20) -> dict[str, int]:
-    """Judge pending recalls whose reply is stored. ``ask(prompt, reply, texts) -> [P(needed)]``."""
+    """Judge pending recalls whose reply is stored. ``ask(prompt, reply, texts) -> [P(needed)]``.
+    Each ask takes seconds, and a forget meanwhile scrubs ``pending.jsonl``: a record it took
+    out is never asked about after that, and never written back."""
+    from neocore.assistant import copies
+
     now = now or datetime.now().astimezone()
-    pending = _lines(home / "pending.jsonl")
+    path = home / "pending.jsonl"
+    pending = _lines(path)
     if not pending:
         return {"judged": 0, "waiting": 0}
     history = usage(home)
-    keep: list[dict[str, Any]] = []
+    done: list[dict[str, Any]] = []  # judged, or too old: they leave the file
     judged = failed = 0
     for record in pending:
         at = _at(str(record.get("at") or ""))
         if at is None or now - at > timedelta(hours=PENDING_HOURS):
+            done.append(record)
             continue
         reply = _reply(rows, f"{record['host']}:{record['session']}", at) \
             if judged + failed < max_turns else None
-        if reply is None:
-            keep.append(record)
+        if reply is None or record not in _lines(path):  # gone: a forget took it out
             continue
         try:
             needed = [float(x) for x in ask(record["prompt"], reply, record["texts"])]
@@ -149,9 +159,9 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
                 raise ValueError("verdict count")
         except Exception:  # noqa: BLE001 - the scorer's errors; try again next sync
             failed += 1
-            keep.append(record)
             continue
         judged += 1
+        done.append(record)
         for item, value in zip(record["ids"], needed, strict=True):
             for name in (item, ALL):
                 shown, total = history.get(name, [0, 0.0])
@@ -165,10 +175,17 @@ def judge(home: Path, rows: Any, ask: Any, *, now: datetime | None = None,
     temporary = home / "usage.tmp"
     temporary.write_text(json.dumps(history), encoding="utf-8")
     temporary.replace(home / "usage.json")
-    keep += _lines(home / "pending.jsonl")[len(pending):]  # recalls made while judging
-    temporary = home / "pending.tmp"
-    temporary.write_text("".join(json.dumps(r) + "\n" for r in keep), encoding="utf-8")
-    temporary.replace(home / "pending.jsonl")
+    with copies.held(home):  # the file as it is now: recalls made while judging stay
+        gone = Counter(_key(r) for r in done)
+        keep = []
+        for record in _lines(path):
+            if gone[_key(record)] > 0:
+                gone[_key(record)] -= 1
+                continue
+            keep.append(record)
+        temporary = home / "pending.tmp"
+        temporary.write_text("".join(json.dumps(r) + "\n" for r in keep), encoding="utf-8")
+        temporary.replace(path)
     return {"judged": judged, "failed": failed, "waiting": len(keep)}
 
 

@@ -8,7 +8,8 @@ first, as everywhere in NeoCore. The reply to the prompt itself, tool output and
 conversations are never shared. A background sync sends the queue at most once every few hours,
 compressed, over HTTPS, in small batches. Each queued row also notes, for this computer only,
 its conversation and the ids of what it quotes, so ``neocore forget`` can remove it before it
-is sent; that note is stripped from every row sent.
+is sent, and a send drops a row quoting what was forgotten or withdrawn since it was queued;
+that note is stripped from every row sent.
 
 On our side the rows are stored encrypted, graded by an AI model, and used only to train
 NeoSift. NeoSift outputs one number per memory and cannot reproduce text. Rows are kept so
@@ -23,9 +24,11 @@ import gzip
 import hashlib
 import json
 import secrets
+import sqlite3
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -135,46 +138,119 @@ def _post(path: str, body: bytes, headers: dict[str, str], opener: Any) -> dict[
 Line = tuple[bytes, bytes]  # a queued row as kept on this computer, and as sent
 
 
-def _lines(sending: Path) -> list[Line]:
-    """Each row of ``sending`` as kept and as sent: ``local`` (what forget finds a row by) is
-    stripped from the copy that is sent only, so it never leaves this computer and a row that
-    waits for the next try is still found by it."""
-    lines = []
+def _readable(home: Path, ids: set[str]) -> set[str]:
+    """Of ``ids`` (what queued rows quote: messages and facts), those recall can still read: a
+    message whose latest access decision is active, or a fact none of whose sources is withdrawn
+    or gone. A forgotten message is deleted, and so are the facts formed from it."""
+    from neocore.assistant.render import WITHDRAWN
+
+    path = home / "neocore.db"
+    if not ids or not path.exists():
+        return set()
+    wanted = json.dumps(sorted(ids))
+    db = sqlite3.connect(str(path), timeout=30)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        tables = {str(r[0]) for r in db.execute("SELECT name FROM sqlite_master")}
+        found = {str(r[0]) for r in db.execute(
+            "SELECT evidence_id FROM evidence WHERE evidence_id IN (SELECT value FROM "
+            f"json_each(?)) AND evidence_id NOT IN ({WITHDRAWN})", (wanted,))}
+        if {"recall_facts", "recall_fact_sources"} <= tables:
+            found |= {str(r[0]) for r in db.execute(
+                "SELECT fact_id FROM recall_facts f WHERE fact_id IN (SELECT value FROM "
+                "json_each(?)) AND NOT EXISTS (SELECT 1 FROM recall_fact_sources s LEFT JOIN "
+                "evidence e ON e.evidence_id=s.evidence_id WHERE s.fact_id=f.fact_id AND "
+                f"(e.evidence_id IS NULL OR e.evidence_id IN ({WITHDRAWN})))", (wanted,))}
+        return found
+    except sqlite3.Error as error:  # tried again at the next sync
+        raise OSError(f"memory could not be read ({error})") from error
+    finally:
+        db.close()
+
+
+def _quoted(row: Any) -> set[str]:
+    """The ids of the messages and facts a queued row quotes (none for a row queued before rows
+    carried them: forget finds those by their wording)."""
+    local = row.get("local") if isinstance(row, dict) else None
+    return {str(i) for i in local.get("ids") or []} if isinstance(local, dict) else set()
+
+
+def _next_batch(home: Path, sending: Path) -> list[Line]:
+    """The next batch, from ``sending`` as it is now: a forget may have taken rows out since the
+    last one. Each row as kept and as sent: ``local`` (what forget finds a row by) is stripped
+    from the copy that is sent only, so it never leaves this computer and a row that waits for
+    the next try is still found by it. A row quoting what recall can no longer read (forgotten,
+    withdrawn, gone: a recall that read it before a forget may have queued it after the forget's
+    scrub) leaves the file here and is never sent, and so does a line half-written by a process
+    that was stopped. Called holding the copies lock."""
+    try:
+        lines = sending.read_bytes().splitlines()
+    except OSError:
+        return []
+    batch: list[Line] = []
+    dropped: set[int] = set()
+    size, start = 0, 0
+    while start < len(lines) and not batch:
+        rows: dict[int, Any] = {}  # the next rows, as many as a batch holds
+        end, read = start, 0
+        while end < len(lines) and len(rows) < BATCH_ROWS and read <= BATCH_BYTES:
+            try:
+                rows[end] = json.loads(lines[end])
+                read += len(lines[end])
+            except ValueError:
+                dropped.add(end)
+            end += 1
+        start = end
+        live = _readable(home, set().union(*map(_quoted, rows.values())))
+        for k, row in rows.items():
+            if not _quoted(row) <= live:
+                dropped.add(k)
+                continue
+            sent = lines[k]
+            if isinstance(row, dict) and "local" in row:
+                row.pop("local")
+                sent = json.dumps(row).encode()
+            if batch and size + len(sent) > BATCH_BYTES:
+                break  # the next batch starts here
+            batch.append((lines[k] + b"\n", sent + b"\n"))
+            size += len(sent)
+    if dropped:
+        _write(sending, [line + b"\n" for k, line in enumerate(lines) if k not in dropped])
+    elif not batch:
+        sending.unlink(missing_ok=True)  # all sent: the next send takes the queue
+    return batch
+
+
+def _take_out(sending: Path, batch: list[Line]) -> None:
+    """Rows sent (or refused) leave ``sending``; what a forget took out meanwhile stays out.
+    Called holding the copies lock."""
+    done = Counter(kept for kept, _ in batch)
+    left = []
     for line in sending.read_bytes().splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue  # half-written by a process that was stopped
-        sent = line
-        if isinstance(row, dict) and "local" in row:
-            row.pop("local")
-            sent = json.dumps(row).encode()
-        lines.append((line + b"\n", sent + b"\n"))
-    return lines
+        if done[line + b"\n"] > 0:
+            done[line + b"\n"] -= 1
+            continue
+        left.append(line + b"\n")
+    _write(sending, left)
 
 
-def _batches(lines: list[Line]) -> list[list[Line]]:
-    """Batches sized by what is sent."""
-    out: list[list[Line]] = [[]]
-    size = 0
-    for line in lines:
-        if out[-1] and (len(out[-1]) >= BATCH_ROWS or size + len(line[1]) > BATCH_BYTES):
-            out.append([])
-            size = 0
-        out[-1].append(line)
-        size += len(line[1])
-    return [batch for batch in out if batch]
-
-
-def _keep(sending: Path, batches: list[list[Line]]) -> None:
-    """The rows still to send, as kept (with ``local``)."""
-    sending.write_bytes(b"".join(kept for batch in batches for kept, _ in batch))
+def _write(sending: Path, lines: list[bytes]) -> None:
+    if not lines:
+        sending.unlink(missing_ok=True)
+        return
+    temporary = sending.with_suffix(".tmp")
+    temporary.write_bytes(b"".join(lines))
+    temporary.replace(sending)
 
 
 def send(home: Path, *, force: bool = False, opener: Any = None) -> dict[str, Any]:
     """Send the queue in small batches (at most every ``SEND_EVERY`` seconds unless ``force``).
     A batch the receiver refuses is dropped; a network failure keeps the rest for the next try.
-    Raises OSError when the receiver cannot be reached."""
+    Each batch is read just before it goes, holding the copies lock a forget's scrub holds too,
+    and only what recall can still read goes. Raises OSError when the receiver cannot be
+    reached."""
+    from neocore.assistant import copies
+
     queue = folder(home) / "queue.jsonl"
     sending = queue.with_suffix(".sending")  # rows from an interrupted send go first
     state = _state(home)
@@ -184,13 +260,17 @@ def send(home: Path, *, force: bool = False, opener: Any = None) -> dict[str, An
         return {"sent": 0, "waiting": True}
     state["tried_at"] = time.time()
     _save_state(home, state)
-    if not sending.exists():
-        queue.replace(sending)  # new rows go to a fresh queue meanwhile
+    with copies.held(home):
+        if not sending.exists():
+            queue.replace(sending)  # new rows go to a fresh queue meanwhile
     sent = refused = 0
     headers = {"Content-Type": "application/x-ndjson", "Content-Encoding": "gzip",
                "Authorization": f"Bearer {install_id(home)}"}
-    batches = _batches(_lines(sending))
-    for k, batch in enumerate(batches):
+    while True:
+        with copies.held(home):
+            batch = _next_batch(home, sending)
+        if not batch:
+            break
         try:
             # The receiver names a batch after its content, so a resend never duplicates it.
             body = gzip.compress(b"".join(line for _, line in batch), mtime=0)
@@ -200,14 +280,11 @@ def send(home: Path, *, force: bool = False, opener: Any = None) -> dict[str, An
             sent += len(batch)
         except urllib.error.HTTPError as error:
             if error.code in (408, 429) or error.code >= 500:
-                _keep(sending, batches[k:])
                 raise OSError(f"receiver busy (HTTP {error.code})") from error
             refused += len(batch)  # it will never take this batch: don't retry it for ever
-        except OSError:
-            _keep(sending, batches[k:])
-            raise
-        _keep(sending, batches[k + 1:])
-    sending.unlink(missing_ok=True)
+        # A failure above leaves the batch in ``sending`` for the next try.
+        with copies.held(home):
+            _take_out(sending, batch)
     state = _state(home)
     state["sent_total"] = int(state.get("sent_total") or 0) + sent
     state["refused_total"] = int(state.get("refused_total") or 0) + refused

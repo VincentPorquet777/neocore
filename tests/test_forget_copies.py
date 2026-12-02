@@ -5,14 +5,18 @@ stored changes nothing; and a receipt never says "it holds" while the claim is s
 Round 2: a failed send keeps its rows findable, fragments go but shared wording stays, undo
 runs lose only what would bring the text back, and a reader never stalls a forget.
 Round 3: copies cut mid-word from a long one-paragraph message go too. Round 4: a copy
-holding a token or password goes too, and new copies never hold one. No model call."""
+holding a token or password goes too, and new copies never hold one. Round 5: a recall or a
+judge that read a message before a forget and writes after it never brings it back. No model
+call."""
 
 from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from argparse import Namespace
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -69,6 +73,17 @@ def _share_world(home: Path) -> dict[str, str]:
     return ids
 
 
+def _other_turn(home: Path) -> str:
+    """An unrelated message, in another chat: the id a kept row quotes."""
+    dev = memory.DevMemory(home, embedder=None)
+    dev.capture(memory.Turn("codex", "s9", "t9", "/work/app", "2026-11-14T09:30:00Z",
+                            "How often do the web server logs rotate?",
+                            "Logs rotate weekly on the web server."))
+    other = _ids(dev, "codex:s9")["assistant"]
+    dev.store.close()
+    return other
+
+
 def _row(prompt: str, item: str, local: dict[str, object] | None = None) -> dict[str, object]:
     row: dict[str, object] = {"at": "2026-11-14T10:00:00Z", "prompt": prompt, "user_before": "",
                               "reply_before_end": "", "scorer": "none",
@@ -82,6 +97,7 @@ def test_share_queue_rows_go_by_ids_or_wording_and_unrelated_rows_stay(
     queued before rows carried ids; an unrelated row stays byte for byte; send strips ``local``.
     """
     ids = _share_world(tmp_path)
+    other = _other_turn(tmp_path)  # a send drops a row quoting what recall cannot read
     folder = share.folder(tmp_path)
     folder.mkdir()
     reordered = ("The old host db-3 is retired. [= 13 Nov 2026]\n"
@@ -93,7 +109,7 @@ def test_share_queue_rows_go_by_ids_or_wording_and_unrelated_rows_stay(
         + unrelated + "\n", encoding="utf-8")
     kept_local = json.dumps(_row("how often do the web server logs rotate again",
                                  "Logs rotate weekly on the web server.",
-                                 {"conversation": "codex:s9", "ids": ["other"]}))
+                                 {"conversation": "codex:s9", "ids": [other]}))
     (folder / "queue.jsonl").write_text(
         json.dumps(_row("what changed on staging this week", "db notes",
                         {"conversation": "codex:s8", "ids": [ids["assistant"]]})) + "\n"
@@ -861,3 +877,126 @@ def test_a_library_store_keeps_no_change_log_and_a_log_it_cannot_write_is_no_err
         assert (home / changes.LOG).exists() is keeps_a_log
         if keeps_a_log:
             assert (home / changes.LOG).read_text(encoding="utf-8") == ""
+
+
+# -- review fixes before 0.3.15, round 5: writers that read before a forget --------------------
+
+def _queued(home: Path) -> str:
+    queue = share.folder(home) / "queue.jsonl"
+    return queue.read_text(encoding="utf-8") if queue.exists() else ""
+
+
+def test_a_recall_scoring_slowly_through_a_forget_never_queues_the_text(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A recall reads its items, then its scorer takes seconds (up to 4.5 s hosted) and a forget
+    runs meanwhile. The recall reads them again holding the lock the forget's scrub holds, so
+    nothing it read before the forget is queued for NeoSift or sent."""
+    ids = _share_world(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.recall_engine.backfill(None)
+    dev.store.close()
+    scoring, forgotten = threading.Event(), threading.Event()
+
+    def recall() -> None:
+        live = memory.DevMemory(tmp_path, embedder=None)
+        live.config["share"] = True
+        select = live.gate.select
+
+        def slow(*args: object, **kwargs: object) -> object:
+            scoring.set()
+            forgotten.wait(30)  # the scorer takes its time: the forget runs meanwhile
+            return select(*args, **kwargs)
+
+        live.gate.select = slow  # type: ignore[method-assign]
+        try:
+            live.recall("which host is the staging database on now after the move",
+                        host="claude-code", exclude_session="live")
+        finally:
+            live.store.close()
+
+    thread = threading.Thread(target=recall)
+    thread.start()
+    try:
+        assert scoring.wait(30)
+        _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    finally:
+        forgotten.set()
+        thread.join(30)
+    assert "db-7" not in _queued(tmp_path)
+    assert not any(i in _queued(tmp_path) for i in ids.values())
+    server = _Server()
+    share.send(tmp_path, force=True, opener=server)
+    assert not any("db-7" in json.dumps(row) for row in server.rows())
+
+
+def test_a_send_drops_a_row_quoting_what_was_forgotten_since_it_was_queued(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A row queued after the forget's scrub quotes a message that is gone: the send takes it
+    out of the queue and never sends it. A row quoting a kept message goes as before."""
+    ids = _share_world(tmp_path)
+    other = _other_turn(tmp_path)
+    _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    for item, prompt in (
+            ({"id": ids["assistant"], "kind": "excerpt",
+              "text": "Yesterday I moved the staging database to host db-7."},
+             "which host is the staging database on now"),
+            ({"id": other, "kind": "excerpt", "text": "Logs rotate weekly on the web server."},
+             "how often do the web server logs rotate")):
+        assert share.add(tmp_path, prompt=prompt, context=[], items=[item], scores=None,
+                         model="none", conversation="claude-code:late")
+    assert "db-7" in _queued(tmp_path)
+    server = _Server()
+    assert share.send(tmp_path, force=True, opener=server) == {"sent": 1}
+    assert [row["items"][0]["text"] for row in server.rows()] == [
+        "Logs rotate weekly on the web server."]
+    assert not list(share.folder(tmp_path).glob("queue.*"))  # the dropped row is gone too
+
+
+def test_a_judge_asking_slowly_through_a_forget_never_writes_its_rows_back(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``outcomes.judge`` asks the scorer for seconds a turn; a forget meanwhile scrubs
+    ``pending.jsonl``. The judge writes back the file as it is then, less what it judged, and
+    never asks about a row the forget took out."""
+    ids = _share_world(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    for session, at, prompt, reply in (
+            ("live", "2026-11-14T10:00:00Z", "How often do the logs rotate?", "Weekly."),
+            ("live2", "2026-11-14T10:00:29Z", "Which host is staging on?", "Host db-7.")):
+        dev.capture(memory.Turn("claude-code", session, "t1", "/work/app", at, prompt, reply))
+    dev.store.close()
+    outcomes.remember(tmp_path, host="claude-code", session="live",
+                      prompt="How often do the logs rotate?", at="2026-11-14T10:00:01Z",
+                      items=[{"id": "ev_other", "kind": "excerpt", "text": "Weekly rotation."}])
+    outcomes.remember(tmp_path, host="claude-code", session="live2",
+                      prompt="Which host is staging on?", at="2026-11-14T10:00:30Z",
+                      items=[{"id": ids["assistant"], "kind": "excerpt",
+                              "text": "Yesterday I moved the staging database to host db-7."}])
+    outcomes.remember(tmp_path, host="claude-code", session="live3",  # its reply not stored yet
+                      prompt="When do the backups run?", at="2026-11-14T10:00:40Z",
+                      items=[{"id": ids["assistant"], "kind": "excerpt",
+                              "text": "Backups now run from db-7 every night at 3am."}])
+    asking, forgotten = threading.Event(), threading.Event()
+    asked: list[list[str]] = []
+    result: dict[str, int] = {}
+
+    def ask(prompt: str, reply: str, texts: list[str]) -> list[float]:
+        asked.append(texts)
+        asking.set()
+        forgotten.wait(30)  # the hosted scorer takes seconds: the forget runs meanwhile
+        return [0.5] * len(texts)
+
+    reader = memory.DevMemory(tmp_path, embedder=None)
+    now = datetime.fromisoformat("2026-11-14T10:01:00+00:00")
+    thread = threading.Thread(target=lambda: result.update(
+        outcomes.judge(tmp_path, reader.store.rows, ask, now=now)))
+    thread.start()
+    try:
+        assert asking.wait(30)
+        _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    finally:
+        forgotten.set()
+        thread.join(30)
+        reader.store.close()
+    assert "db-7" not in (tmp_path / "pending.jsonl").read_text(encoding="utf-8")  # not restored
+    assert asked == [["Weekly rotation."]]  # the scrubbed row was never sent to the scorer
+    assert result == {"judged": 1, "failed": 0, "waiting": 0}

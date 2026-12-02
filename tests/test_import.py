@@ -8,6 +8,7 @@ import io
 import json
 import socket
 import sqlite3
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Any
 import pytest
 
 from neocore import cli
-from neocore.assistant import importer, memory, netcheck
+from neocore.assistant import importer, inspector, memory, netcheck
 
 
 def _node(node_id: str, parent: str | None, children: list[str], role: str, text: Any,
@@ -952,8 +953,6 @@ def test_rows_an_older_version_stored_twice_are_all_forgotten(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forgotten: str) -> None:
     """A memory imported with 0.3.14 holds both rows of a reply switched back to (revisions 1
     and 3, from the same export message). Forgetting either one forgets both."""
-    from neocore.assistant import inspector
-
     home = tmp_path / "mem"
     question, first, second, third = _switched_back(tmp_path)
     monkeypatch.setattr(importer, "_replace_older", lambda *args: None)  # 0.3.14
@@ -972,3 +971,56 @@ def test_rows_an_older_version_stored_twice_are_all_forgotten(
     assert _held_900(home) == []
     assert _rows(home, "SELECT count(*) FROM evidence WHERE content LIKE '%1,050%'")[0][0] == 1
     assert "900 euros" not in _recall(home, question)
+
+
+# -- review fixes before 0.3.15, round 5 ---------------------------------------------------
+
+
+def test_finding_the_copies_of_a_long_imported_chat_reads_it_once(tmp_path: Path) -> None:
+    """Forget, its plan and its dry run look for other rows made from the same export message.
+    That compared every row of a chat with every other: 5,000 messages took 57 s, these
+    3,000 about 14 s."""
+    t, nodes, parent = MAY_1_2024, [], None
+    for k in range(1500):
+        for role in ("user", "assistant"):
+            node = f"{role[0]}{k}"
+            nodes.append((node, parent, role, f"{role} line {k} about topic {k % 97}",
+                          t + 2 * k + (role == "assistant")))
+            parent = node
+    home = tmp_path / "mem"
+    importer.run("chatgpt", _export(tmp_path / "long.json", _chat("c-long", nodes, str(parent))),
+                 home, apply=True, facts=False, out=_quiet()[1])
+    dev = memory.DevMemory(home, embedder=None)
+    try:
+        ids = [str(r["evidence_id"]) for r in dev.store.rows("SELECT evidence_id FROM evidence")]
+        started = time.perf_counter()
+        assert inspector.same_export(dev, ids) == sorted(ids) and len(ids) == 3000
+        assert time.perf_counter() - started < 2.0
+    finally:
+        dev.store.close()
+
+
+def test_a_reply_switched_back_to_keeps_its_no_facts_mark_and_the_import_says_so(
+        tmp_path: Path) -> None:
+    """Imported with --no-facts, regenerated, then switched back to: the reply stored again is
+    the same message and keeps its mark. Only the regenerated reply is new text, counted by the
+    import's Facts line and offered to the model."""
+    home = _with_model(tmp_path / "mem")
+    _, one, regenerated, switched = _switched_back(tmp_path)
+    importer.run("chatgpt", one, home, apply=True, facts=False, out=_quiet()[1])
+    lines, out = _quiet()
+    assert importer.run("chatgpt", regenerated, home, apply=True, out=out)["new"] == 1
+    assert [line for line in lines if line.startswith("Facts:")] == [
+        "Facts: later background syncs form facts from new messages with claude, a few "
+        "batches per sync (model calls, none during the import). --no-facts keeps these out "
+        "of that."]
+    for apply in (False, True):  # previewed, then imported, facts on
+        lines, out = _quiet()
+        assert importer.run("chatgpt", switched, home, apply=apply, out=out)["new"] == 1
+        assert [line for line in lines if line.startswith("Facts:")] == [
+            "Facts: 1 messages the chat shows again keep the --no-facts mark an earlier import "
+            "gave them; no facts are formed from them."]
+    assert {r["status"] for r in _rows(
+        home, "SELECT f.status FROM evidence e JOIN recall_fact_formed f USING(evidence_id) "
+              "WHERE e.content LIKE '%900%'")} == {"skipped"}
+    assert _offered(home) == ["You agreed 1,050 euros a month."]

@@ -205,23 +205,29 @@ def same_export(memory: Any, ids: Iterable[str]) -> list[str]:
     """``ids`` and every other stored row made from the same export messages in the same chat,
     turn and role: an imported reply switched back after a regenerate was stored twice before
     0.3.15. Forgetting or withdrawing one takes them all, so no copy of its words stays."""
-    ids = sorted(set(ids))
-    if not ids:
+    wanted = set(ids)
+    if not wanted:
         return []
-    found = {str(r["evidence_id"]) for r in _rows(
-        memory, "SELECT DISTINCT o.evidence_id FROM evidence m JOIN evidence o "
-                "ON o.thread_id=m.thread_id AND o.evidence_id<>m.evidence_id "
-                "WHERE m.evidence_id IN (SELECT value FROM json_each(?)) "
-                "AND json_valid(m.metadata_json) AND json_valid(o.metadata_json) "
-                "AND json_type(m.metadata_json,'$.source_message_ids')='array' "
-                "AND json_array_length(m.metadata_json,'$.source_message_ids')>0 "
-                "AND json_extract(o.metadata_json,'$.source_message_ids')="
-                "json_extract(m.metadata_json,'$.source_message_ids') "
-                "AND json_extract(o.metadata_json,'$.turn_id')="
-                "json_extract(m.metadata_json,'$.turn_id') "
-                "AND json_extract(o.metadata_json,'$.experience_role')="
-                "json_extract(m.metadata_json,'$.experience_role')", (_json_list(ids),))}
-    return sorted(set(ids) | found)
+    # One pass over the chats involved, each row read once and grouped by what it was made
+    # from: a self-join compared every row of a long chat with every other.
+    groups: dict[tuple[Any, ...], list[str]] = {}
+    hit: set[tuple[Any, ...]] = set()
+    for r in _rows(
+            memory, "SELECT evidence_id,thread_id,json_extract(metadata_json,'$.turn_id') AS turn,"
+                    "json_extract(metadata_json,'$.experience_role') AS role,"
+                    "json_extract(metadata_json,'$.source_message_ids') AS sources FROM evidence "
+                    "WHERE thread_id IN (SELECT thread_id FROM evidence WHERE evidence_id IN "
+                    "(SELECT value FROM json_each(?))) AND json_valid(metadata_json) "
+                    "AND json_type(metadata_json,'$.source_message_ids')='array' "
+                    "AND json_array_length(metadata_json,'$.source_message_ids')>0",
+            (_json_list(wanted),)):
+        if r["turn"] is None or r["role"] is None:
+            continue  # no turn or role to match by
+        key = (r["thread_id"], r["turn"], r["role"], r["sources"])
+        groups.setdefault(key, []).append(str(r["evidence_id"]))
+        if str(r["evidence_id"]) in wanted:
+            hit.add(key)
+    return sorted(wanted.union(*(groups[key] for key in hit)))
 
 
 def _messages(memory: Any, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -885,6 +891,16 @@ def scrub_copies(home: Path, ids: Collection[str], texts: Collection[str], *,
 
 
 def _scrub(home: Path, ids: set[str], whole: set[str], forgotten: Forgotten) -> dict[str, int]:
+    from neocore.assistant import copies
+
+    # Writers check what they copy again holding the same lock (``copies``): one that read the
+    # text before the withdrawal writes before this scrub, which takes it out, or not at all.
+    with copies.held(home):
+        return _scrub_held(home, ids, whole, forgotten)
+
+
+def _scrub_held(home: Path, ids: set[str], whole: set[str],
+                forgotten: Forgotten) -> dict[str, int]:
     from neocore.assistant import share
 
     counts: dict[str, int] = {}

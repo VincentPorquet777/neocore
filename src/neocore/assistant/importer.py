@@ -836,6 +836,20 @@ class _Existing:
             pass  # no facts formed yet
         return [i for i in ids if i not in settled]
 
+    def carried(self, ids: list[str]) -> str:
+        """The fact formation mark ``Store.move`` carries from the rows ``ids`` into the row that
+        replaces them: "formed" (their facts move with it), "skipped" (``--no-facts``), another
+        status, or "" when none of them has one."""
+        if self.db is None or not ids:
+            return ""
+        try:
+            found = {str(e): str(s) for e, s in self.db.execute(
+                "SELECT evidence_id,status FROM recall_fact_formed WHERE evidence_id IN "
+                f"({','.join('?' * len(ids))})", ids)}
+        except sqlite3.Error:
+            return ""  # no facts formed yet
+        return next((found[i] for i in dict.fromkeys(ids) if i in found), "")
+
     def close(self) -> None:
         if self.db is not None:
             self.db.close()
@@ -992,6 +1006,7 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
     first, last = "", ""
     samples: list[str] = []
     added_ids: list[str] = []
+    carried: Counter[str] = Counter()  # new rows' marks moved in from older rows (``carried``)
     moved: dict[str, list[str]] = {"aside": [], "back": [], "unformed": []}
     try:
         for conversation in conversations(source, path):
@@ -1030,6 +1045,7 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
                                    + " ".join(record.text.split())[:100])
                 if dev is None:
                     totals["new"] += 1
+                    carried[existing.carried(record.replaces)] += 1
                     continue
                 new = dev.store.capture(
                     record.text, role=record.role, thread_id=conversation.thread_id,
@@ -1046,6 +1062,7 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
                 if new:
                     totals["new"] += 1
                     added_ids.append(new)
+                    carried[existing.carried(record.replaces)] += 1
                     _replace_older(dev, record, new)
                 else:
                     totals["already in memory"] += 1
@@ -1076,14 +1093,20 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
         f"`neocore forget 'import:{source}:*'` removes them all again.")
     # What background syncs will form facts from: the new messages, and those back in recall
     # that did not come in with --no-facts (facts formed before went when they were set aside).
-    forming = [what for what, count in (("new messages", totals["new"]),
+    # A reply stored again as the turn's newest revision is the same message: it keeps the
+    # older row's facts, or its --no-facts mark (``Store.move``).
+    unmarked = totals["new"] - carried["formed"] - carried["skipped"]
+    forming = [what for what, count in (("new messages", unmarked),
                                         ("messages back in recall", len(moved["unformed"])))
                if count]
-    model = _fact_model(home) if facts and forming else ""
-    if model:
+    model = _fact_model(home) if facts and (forming or carried["skipped"]) else ""
+    if model and forming:
         out(f"Facts: later background syncs form facts from {' and '.join(forming)} with "
             f"{model}, a few batches per sync (model calls, none during the import). "
             "--no-facts keeps these out of that.")
+    if model and carried["skipped"]:
+        out(f"Facts: {carried['skipped']:,} messages the chat shows again keep the --no-facts "
+            "mark an earlier import gave them; no facts are formed from them.")
     if not apply:
         out("Nothing was written (a preview). Add --yes to import.")
         return {**totals, "skipped": dict(+skipped)}

@@ -999,17 +999,10 @@ class DevMemory:
             raise TimeoutError("recall deadline")
         lap("select")
         if self.config.get("share") is True:
-            from neocore.assistant import share as dev_share
-
             # Opt-in only: the prompt, what recall offered and the scores, to train NeoSift.
-            try:
-                dev_share.add(self.home, prompt=query, context=context, items=items,
-                              scores=record.get("scores"),
-                              model=self.gate.scorer if record.get("scores") else "none",
-                              conversation=f"{host}:{exclude_session}" if exclude_session
-                              else "", context_ids=sorted(context_ids))
-            except (OSError, ValueError):
-                pass
+            self._share(query, context, items, record.get("scores"), allowed, excluded,
+                        conversation=f"{host}:{exclude_session}" if exclude_session else "",
+                        context_ids=context_ids)
         sources = self.gate.hop_sources(items, record) if keep is not None else []
         pool_items = list(items)
         hop_allowance = float(self.config.get("hop_allowance_seconds", 0.75 + HOP["timeout"]))
@@ -1103,6 +1096,33 @@ class DevMemory:
         self.gate.log(record)
         return rendered
 
+    def _share(self, query: str, context: list[dict[str, str]], items: list[dict[str, Any]],
+               scores: list[float] | None, allowed: set[str], excluded: list[str], *,
+               conversation: str, context_ids: set[str]) -> None:
+        """Queue this recall for NeoSift. Its items were read before scoring, which can take
+        seconds: a forget meanwhile withdrew them and scrubbed the queue. So they are read again
+        while the copies lock is held, which the forget's scrub holds too: the row lands before
+        the scrub, which takes it out, or quotes only what recall can still read. A row whose
+        chat lost its earlier turns meanwhile is not queued."""
+        from neocore.assistant import copies
+        from neocore.assistant import share as dev_share
+
+        try:
+            with copies.held(self.home, wait=copies.RECALL_WAIT):
+                still = {i["id"] for i in self.recall_engine.authorized_items(
+                    items, allowed, excluded=excluded)}
+                if context_ids and self.recall_engine.authorized_support(
+                        sorted(context_ids), (), allowed)[0] != context_ids:
+                    return
+                kept = [k for k, item in enumerate(items) if item["id"] in still]
+                dev_share.add(self.home, prompt=query, context=context,
+                              items=[items[k] for k in kept],
+                              scores=[scores[k] for k in kept] if scores else None,
+                              model=self.gate.scorer if scores else "none",
+                              conversation=conversation, context_ids=sorted(context_ids))
+        except (OSError, ValueError):
+            pass
+
     # -- what each chat already holds -----------------------------------------------------
 
     HELD_CHATS = 300
@@ -1144,13 +1164,20 @@ class DevMemory:
         self._hold(entry["host"], entry["session"], entry["since"], entry["ids"],
                    entry["hashes"])
         if entry["learn"]:
+            from neocore.assistant import copies
             from neocore.assistant import outcomes as dev_outcomes
 
-            # sync asks, once the reply is stored, which of these the reply needed
-            dev_outcomes.remember(self.home, host=entry["host"], session=entry["session"],
-                                  prompt=entry["prompt"],
-                                  items=self.recall_engine.authorized_items(
-                                      entry["items"], entry["scopes"]), at=entry["at"])
+            # sync asks, once the reply is stored, which of these the reply needed. Read again
+            # holding the copies lock, as for NeoSift (``_share``): nothing a forget scrubbed
+            # meanwhile is written back.
+            try:
+                with copies.held(self.home, wait=copies.RECALL_WAIT):
+                    dev_outcomes.remember(self.home, host=entry["host"],
+                                          session=entry["session"], prompt=entry["prompt"],
+                                          items=self.recall_engine.authorized_items(
+                                              entry["items"], entry["scopes"]), at=entry["at"])
+            except TimeoutError:
+                pass  # a forget is scrubbing the copies: this turn is not learnt from
 
     def _entry(self, host: str, session: str, since: str) -> dict[str, Any]:
         if not session:

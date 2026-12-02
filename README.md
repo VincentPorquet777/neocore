@@ -464,10 +464,11 @@ neocore import claude-mem --since 2025-01-01 --yes             # reads ~/.claude
   form facts from these messages a few batches at a time with your model. `--no-facts` keeps the
   messages that run adds or brings back out of that, and the mark stays with them when they are
   set aside and come back. A turn that is set aside loses its facts; if it comes back, they are
-  formed again (the import says so), unless its messages carry that mark. A message a later
-  import adds is new and carries no mark (for example a reply stored again as a new revision
-  when you switch the chat back to it): facts are formed from it unless that import also uses
-  `--no-facts`, and the import says so.
+  formed again (the import says so), unless its messages carry that mark. A reply stored again
+  when you switch the chat back to it is the same message: it keeps its facts and its mark,
+  and the import says when it kept the mark. Only new text, such as a newly regenerated reply,
+  arrives with no mark: facts are formed from it unless that import also uses `--no-facts`,
+  and the import's `Facts:` line counts it.
 
 ### Check it stays local: `neocore doctor --network`
 
