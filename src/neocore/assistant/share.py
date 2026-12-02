@@ -132,20 +132,43 @@ def _post(path: str, body: bytes, headers: dict[str, str], opener: Any) -> dict[
         return json.load(response)
 
 
-def _batches(lines: list[bytes]) -> list[list[bytes]]:
-    out: list[list[bytes]] = [[]]
+Line = tuple[bytes, bytes]  # a queued row as kept on this computer, and as sent
+
+
+def _lines(sending: Path) -> list[Line]:
+    """Each row of ``sending`` as kept and as sent: ``local`` (what forget finds a row by) is
+    stripped from the copy that is sent only, so it never leaves this computer and a row that
+    waits for the next try is still found by it."""
+    lines = []
+    for line in sending.read_bytes().splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # half-written by a process that was stopped
+        sent = line
+        if isinstance(row, dict) and "local" in row:
+            row.pop("local")
+            sent = json.dumps(row).encode()
+        lines.append((line + b"\n", sent + b"\n"))
+    return lines
+
+
+def _batches(lines: list[Line]) -> list[list[Line]]:
+    """Batches sized by what is sent."""
+    out: list[list[Line]] = [[]]
     size = 0
     for line in lines:
-        if out[-1] and (len(out[-1]) >= BATCH_ROWS or size + len(line) > BATCH_BYTES):
+        if out[-1] and (len(out[-1]) >= BATCH_ROWS or size + len(line[1]) > BATCH_BYTES):
             out.append([])
             size = 0
         out[-1].append(line)
-        size += len(line)
+        size += len(line[1])
     return [batch for batch in out if batch]
 
 
-def _keep(sending: Path, batches: list[list[bytes]]) -> None:
-    sending.write_bytes(b"".join(line for batch in batches for line in batch))
+def _keep(sending: Path, batches: list[list[Line]]) -> None:
+    """The rows still to send, as kept (with ``local``)."""
+    sending.write_bytes(b"".join(kept for batch in batches for kept, _ in batch))
 
 
 def send(home: Path, *, force: bool = False, opener: Any = None) -> dict[str, Any]:
@@ -163,24 +186,15 @@ def send(home: Path, *, force: bool = False, opener: Any = None) -> dict[str, An
     _save_state(home, state)
     if not sending.exists():
         queue.replace(sending)  # new rows go to a fresh queue meanwhile
-    lines = []
-    for line in sending.read_bytes().splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue  # half-written by a process that was stopped
-        if isinstance(row, dict) and "local" in row:
-            row.pop("local")  # what forget finds a row by never leaves this computer
-            line = json.dumps(row).encode()
-        lines.append(line + b"\n")
     sent = refused = 0
     headers = {"Content-Type": "application/x-ndjson", "Content-Encoding": "gzip",
                "Authorization": f"Bearer {install_id(home)}"}
-    batches = _batches(lines)
+    batches = _batches(_lines(sending))
     for k, batch in enumerate(batches):
         try:
             # The receiver names a batch after its content, so a resend never duplicates it.
-            answer = _post("/v1/rows", gzip.compress(b"".join(batch), mtime=0), headers, opener)
+            body = gzip.compress(b"".join(line for _, line in batch), mtime=0)
+            answer = _post("/v1/rows", body, headers, opener)
             if answer.get("stored") is not True:
                 raise OSError(f"receiver answered {answer}")
             sent += len(batch)

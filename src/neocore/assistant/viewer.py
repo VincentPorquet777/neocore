@@ -493,6 +493,7 @@ function render(data){
       add(card, h("div",{class:"row"}, h("span",{class:"kind"},"Briefing"), pill(item.state)),
         item.changed_since ? h("div",{class:"error"}, "It has changed since this answer: this is the briefing as it is now, not exactly what the assistant received.") : null,
         item.text ? h("div",{class:"text"}, item.text) : null,
+        item.profile_state === "withheld" ? h("div",{class:"note"}, "The written part is withheld (a fact it used changed): it is not sent, so it is not shown. " + (rules.length ? "Only the learnt rules below are sent." : "Nothing of it is sent.")) : null,
         rules.length ? h("div",{class:"node"}, h("div",{class:"meta"},"Learnt rules sent with it:"),
           h("div",{class:"tree"}, rules.map(r => h("div",{class:"node"}, h("span",{class:"pill"}, r.status), " ", r.rule, h("div",{class:"mono"}, r.id + " · neocore prefs reject " + r.id))))) : null,
         h("div",{class:"note"}, item.note + " Built from " + item.facts_used + " facts" + (item.written_at ? ", written " + day(item.written_at) : "") + ". Correct or forget a fact above and the briefing is removed until the next sync rewrites it."));
@@ -584,6 +585,8 @@ function receiptStep(action, r){
   (ch.briefings_removed || []).forEach(k => done.push(li("Briefing removed until the next sync", k)));
   if (ch.correction) done.push(li("Correction saved as a fact", ch.correction.fact));
   if (ch.copies_scrubbed){ const n = Object.values(ch.copies_scrubbed).reduce((a,b) => a + b, 0); if (n) done.push(li("Local copies that quoted it removed: " + n)); }
+  if (ch.file_clean === false) done.push(li("Memory file: another program is reading it, so its freed pages are erased as soon as it lets go (the next NeoCore write or start finishes it)"));
+  else if (ch.file_clean) done.push(li("Memory file: freed pages erased"));
   parts.push(h("div",{class:"label"},"What changed"), h("ul",{class:"plan"}, done));
   parts.push(h("div",{class:"note"}, action === "correct" ? (ch.undo ? "Undo: neocore undo " + ch.undo : "") : "Permanent: cannot be undone." + (ch.same_claim_undo ? " The same claim from other conversations can come back: neocore undo " + ch.same_claim_undo : "")));
   parts.push(h("div",{class:"label"},"Outside NeoCore: not verified"), h("ul",{class:"plan"}, (r.outside || []).map(o => li(o.what + ": " + o.detail))));

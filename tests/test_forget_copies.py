@@ -2,6 +2,8 @@
 memory file's freed pages; a forget that stops part way is finished by the next one; the same
 claim formed elsewhere is listed, can be previewed and undone; a correction that cannot be
 stored changes nothing; and a receipt never says "it holds" while the claim is still supplied.
+Round 2: a failed send keeps its rows findable, fragments go but shared wording stays, undo
+runs lose only what would bring the text back, and a reader never stalls a forget.
 No model call."""
 
 from __future__ import annotations
@@ -13,8 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from neocore import cli
-from neocore.assistant import changes, hygiene, inspector, memory, prefs, share
+from neocore import cli, store
+from neocore.assistant import changes, hygiene, inspector, memory, prefs, profile, share
 from tests.test_inspector import QUESTION, RIGHT, _ids, _world
 from tests.test_share import _Server
 
@@ -267,7 +269,9 @@ def test_the_briefing_node_shows_its_rules_and_whether_it_changed(tmp_path: Path
 
     first = node()
     assert [r["rule"] for r in first["learnt_rules"]] == ["Say which port you checked."]
-    assert first["state"] == "current" and first["changed_since"] is False
+    # The world's briefing rests on a fact sleep set aside: withheld, so only the rules went.
+    assert first["state"] == "withheld" and first["text"] == ""
+    assert first["changed_since"] is False
     for chat in ("codex:c3", "codex:c4"):
         prefs.record(tmp_path, "correction", "deploys", rule="Restart after deploys.",
                      conversation=chat)
@@ -299,3 +303,180 @@ def test_the_cli_cascade_to_the_same_claim_is_listed_previewed_and_undoable(
     assert changes.undo(dev, run)["facts_restored"] == 1
     dev.store.close()
     assert _fact_ids(tmp_path, [w["a"], w["b"], w["c"]]) == {w["c"]}
+
+
+def test_a_failed_send_keeps_the_ids_so_forget_still_finds_the_row(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 2, finding 2: rows a failed send parks keep ``local`` (only the upload loses it);
+    a row with no ids that holds a short forgotten message whole goes as well."""
+    secret = "Visa ref ZQX998877, keep it."
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z", secret, "Noted."))
+    user = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    assert share.add(tmp_path, prompt="what is my visa ref number again please", context=[],
+                     items=[{"kind": "excerpt", "text": secret, "id": user}], scores=None,
+                     model="none", conversation="codex:s9")
+    failed = _Server({1: "down"})
+    with pytest.raises(OSError):
+        share.send(tmp_path, force=True, opener=failed)
+    folder = share.folder(tmp_path)
+    [parked] = (folder / "queue.sending").read_text(encoding="utf-8").splitlines()
+    assert json.loads(parked)["local"]["ids"] == [user]
+    assert failed.rows() and not any("local" in row for row in failed.rows())
+    unrelated = json.dumps(_row("how often do the web server logs rotate again",
+                                "Logs rotate weekly on the web server."))
+    (folder / "queue.jsonl").write_text(json.dumps(_row("my visa ref please", secret)) + "\n"
+                                        + unrelated + "\n", encoding="utf-8")
+
+    _cli_forget(tmp_path, monkeypatch, "codex:s1")
+    left = "".join((folder / name).read_text(encoding="utf-8") for name in
+                   ("queue.jsonl", "queue.sending") if (folder / name).exists())
+    assert "ZQX998877" not in left and left.splitlines() == [unrelated]
+    server = _Server()
+    for _ in range(2):
+        share.send(tmp_path, force=True, opener=server)
+    assert [row["prompt"] for row in server.rows()] == [
+        "how often do the web server logs rotate again"]
+
+
+def test_a_withheld_briefing_shows_only_what_the_assistant_received(tmp_path: Path) -> None:
+    """Round 2, finding 17: the written part was withheld at recall (a fact it used went), so
+    the node says withheld and shows the rules that were sent, never the unsent text."""
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z",
+                            "set up the repo", "Installed deps with npm."))
+    fact = dev.recall_engine.add_fact("The repo installs dependencies with npm.",
+                                      [_ids(dev, "codex:s1")["assistant"]], former="test")
+    dev.recall_engine.backfill(None)
+    for chat in ("codex:c1", "codex:c2", "codex:c3"):
+        prefs.record(tmp_path, "correction", "package manager", rule="Use pnpm, never npm",
+                     conversation=chat)
+    profile.build(dev.store.rows, tmp_path, lambda p, s: {"profile": "UNSENT briefing text."},
+                  ["internal"], fact_support=dev.recall_engine.fact_support, force=True)
+    dev.recall_engine.delete_facts([fact])
+    sent = dev.recall("how do I install the dependencies for this repo", host="codex",
+                      exclude_session="s8")
+    dev.store.close()
+    assert "UNSENT" not in sent and "pnpm" in sent
+    shown = inspector.open_memory(tmp_path)
+    try:
+        node = next(n for n in inspector.inspect(shown, ref="last")["supplied"]
+                    if n["kind"] == "briefing")
+    finally:
+        shown.store.close()
+    assert node["state"] == "withheld" and node["text"] == "" and node["profile_sent"] is False
+    assert [r["rule"] for r in node["learnt_rules"]] == ["Use pnpm, never npm"]
+    assert node["changed_since"] is False
+    lines = "\n".join(cli._tree_lines(node))
+    assert "written part withheld" in lines and "UNSENT" not in lines
+
+
+def _logged(home: Path, prompts: dict[str, str], session: str = "s2") -> None:
+    (home / inspector.LOG).write_text("".join(json.dumps(
+        {"id": key, "host": "codex", "session": session, "prompt": prompt, "items": []}) + "\n"
+        for key, prompt in prompts.items()), encoding="utf-8")
+
+
+def _blanked(home: Path) -> set[str]:
+    return {str(r["id"]) for r in inspector._log_lines(home) if r.get("prompt_forgotten")}
+
+
+def test_a_fragment_of_a_forgotten_message_goes_unless_kept_memory_says_it_too(
+        tmp_path: Path) -> None:
+    """Round 2, privacy regression: a quoted fragment of a forgotten message goes from other
+    chats' copies (answers log, share queue); wording kept memory also holds stays."""
+    private = ("My home address is 14 Larch Close, Bramley. Please run the full test suite on "
+               "the staging branch before merging.")
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s1", "t1", "/w", "2026-11-14T09:00:00Z", private, "Noted."))
+    dev.capture(memory.Turn("codex", "s3", "t3", "/w", "2026-11-14T10:00:00Z",
+                            "Always run the full test suite on the staging branch first.", "OK."))
+    user = _ids(dev, "codex:s1")["user"]
+    dev.store.close()
+    fragment = "address is 14 Larch Close, Bramley"
+    _logged(tmp_path, {"fragment": fragment, "longer": "home address is 14 Larch Close",
+                       "shared": "run the full test suite on the staging branch"})
+    folder = share.folder(tmp_path)
+    folder.mkdir()
+    kept_row = json.dumps(_row("run the full test suite on the staging branch", "notes",
+                               {"conversation": "codex:s2", "ids": ["other"]}))
+    (folder / "queue.jsonl").write_text(json.dumps(_row(fragment, "Unrelated fact.", {
+        "conversation": "codex:s2", "ids": ["other"]})) + "\n" + kept_row + "\n",
+        encoding="utf-8")
+    inspector.apply(tmp_path, "forget", user, reason="private")
+    assert _blanked(tmp_path) == {"fragment", "longer"}
+    assert (folder / "queue.jsonl").read_text(encoding="utf-8").splitlines() == [kept_row]
+
+
+def test_a_shared_line_alone_never_blanks_a_different_text(tmp_path: Path) -> None:
+    """Round 2, over-blanking regression: a prompt holding one whole common line of a forgotten
+    multi-line text is not a copy of it, nor is that line alone when kept memory says it too;
+    the whole text pasted in is."""
+    forgotten = ("Sure! Here is how to fix it.\nRun the migration again with the force flag.\n"
+                 "Let me know if you need anything else!")
+    _logged(tmp_path, {
+        "boilerplate": "thanks, let me know if you need anything else, then I check the logs",
+        "line": "Let me know if you need anything else!",
+        "pasted": "you said: " + forgotten.replace("\n", " ") + " and it failed"})
+    inspector.scrub_copies(tmp_path, set(), [forgotten], threads={"import:chatgpt:c1"},
+                           kept=lambda wording: wording == "let me know if you need anything else")
+    assert _blanked(tmp_path) == {"pasted"}
+
+
+def test_a_fact_only_forget_keeps_every_unrelated_undo(tmp_path: Path) -> None:
+    """Round 2, undo regression: forgetting one fact leaves an earlier, unrelated correction
+    undoable; forgetting a message takes out of an undo only what would bring it back."""
+    w = _world(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s3", "t3", "/w", "2026-11-14T09:00:00Z", "Where do logs go?",
+                            "Logs go to /var/log/app and rotate weekly on the web server."))
+    logs = _ids(dev, "codex:s3")["assistant"]
+    dev.recall_engine.add_fact("Logs rotate weekly on the web server.", [logs], former="test")
+    dev.store.close()
+    unrelated = inspector.apply(tmp_path, "correct", logs,
+                                to="Logs rotate daily on the web server.")["change"]["undo"]
+    related = inspector.apply(tmp_path, "correct", w["wrong"], to=RIGHT)["change"]["undo"]
+    inspector.apply(tmp_path, "forget", w["old"], sources=False, reason="stale")
+    assert {unrelated, related} <= {r["run"] for r in changes.runs(tmp_path)}
+
+    receipt = inspector.apply(tmp_path, "forget", w["wrong"], reason="wrong port")
+    assert related in receipt["change"]["undo_runs_changed"]
+    left = {r["run"]: r for r in changes.runs(tmp_path)}
+    assert unrelated in left and w["wrong"] not in left[related]["withdrawn"] and not any(
+        w["wrong"] in f["sources"] for f in left[related]["facts_back"])
+    for run in (unrelated, related):  # the briefing copy resting on its facts went from both
+        copies = "".join(p.read_text(encoding="utf-8")
+                         for p in (tmp_path / changes.UNDO / run).iterdir())
+        assert "listens on port 8793" not in copies and "Vincent's memory server" not in copies
+        assert "Restart the memory server on port 8793" not in copies
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    assert changes.undo(dev, unrelated)["messages_restored"] == 1
+    assert dev.store.state(logs) == "active"
+    dev.store.close()
+
+
+def test_a_reader_never_stalls_a_forget_and_the_erasure_finishes_after_it(
+        tmp_path: Path) -> None:
+    """Round 2, erasure regression: another connection reading an old snapshot no longer holds
+    the forget (and the store lock) for its busy timeout; the receipt says the file is not
+    clean yet, and the erasure finishes as soon as the reader lets go."""
+    token = "ZQXSECRETPASSPORT998877"
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s6", "t6", "/w", "2026-11-14T09:00:00Z",
+                            f"My passport reference is {token} for the visa form", "Noted."))
+    user = _ids(dev, "codex:s6")["user"]
+    dev.store.close()
+    path = tmp_path / "neocore.db"
+    reader = store.Store(path)
+    reader._connection.execute("BEGIN")
+    reader._connection.execute("SELECT count(*) FROM evidence").fetchall()
+    started = time.perf_counter()
+    receipt = inspector.apply(tmp_path, "forget", user, reason="private")
+    assert time.perf_counter() - started < 10  # it waited 30 s for the reader
+    assert receipt["change"]["file_clean"] is False and store.erasure_pending(path)
+    reader._connection.execute("COMMIT")
+    reader.close()  # the next NeoCore start or write finishes it; here the reader's own close
+    assert not store.erasure_pending(path)
+    data = b"".join(p.read_bytes() for p in tmp_path.glob("neocore.db*") if p.is_file())
+    assert token.encode() not in data and token.lower().encode() not in data

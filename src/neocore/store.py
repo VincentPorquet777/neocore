@@ -20,6 +20,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -86,6 +87,7 @@ CREATE TABLE IF NOT EXISTS branch_status (
 CONVERSATION = "conversation"
 SPEAKERS = {"user": "User", "assistant": "Assistant"}
 FULL_TEXT = ("evidence_fts", "recall_spans_fts", "recall_facts_fts")  # merged after a forget
+ERASE_PENDING = ".erase-pending"  # beside the file while a reader holds up a forget's erasure
 
 
 def _now() -> str:
@@ -135,6 +137,11 @@ def _record_access(
         raise ValueError("forgotten evidence cannot be restored")
 
 
+def erasure_pending(path: str | Path) -> bool:
+    """A forget's freed pages may still be in the write-ahead log (``Store.settle_erasure``)."""
+    return Path(str(path) + ERASE_PENDING).exists()
+
+
 class Store:
     """A thread-safe handle on one memory file."""
 
@@ -143,6 +150,7 @@ class Store:
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._erasure_checked = 0.0  # when a pending erasure was last looked for
         self._connection = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
         self._connection.row_factory = sqlite3.Row
         if self.path != ":memory:":
@@ -163,6 +171,8 @@ class Store:
             except BaseException:
                 self._connection.rollback()
                 raise
+            if time.monotonic() - self._erasure_checked > 1:  # a stat a second at most
+                self.finish_erasure()
 
     @contextmanager
     def read_snapshot(self) -> Iterator[None]:
@@ -197,6 +207,7 @@ class Store:
 
     def close(self) -> None:
         with self._lock:
+            self.finish_erasure()
             self._connection.close()
 
     # -- capture ---------------------------------------------------------------------------
@@ -274,8 +285,11 @@ class Store:
         with self.connection() as db:
             _record_access(db, evidence_id, "active", reason, by)
 
-    def forget(self, evidence_id: str, *, reason: str, by: str = "user") -> None:
-        """Delete the text for good, keeping an audit tombstone (its hash, when and why)."""
+    def forget(self, evidence_id: str, *, reason: str, by: str = "user",
+               keep_undo: bool = False) -> None:
+        """Delete the text for good, keeping an audit tombstone (its hash, when and why).
+        ``keep_undo``: the caller takes what was forgotten out of the undo copies itself
+        (``inspector.forget_for_good`` does); otherwise they all go."""
         with self.connection() as db:
             # Timestamp the terminal disposition after earlier writers have finished.
             if not db.in_transaction:
@@ -298,19 +312,21 @@ class Store:
                     (revision_family_key(family), "" if revision is None else str(revision)),
                 )
             db.execute("DELETE FROM evidence WHERE evidence_id=?", (evidence_id,))
-        if self.path != ":memory:":
+        if self.path != ":memory:" and not keep_undo:
             # Undo copies (``neocore.assistant.changes``) may hold text derived from what is
             # being forgotten: they go too.
             import shutil
 
             shutil.rmtree(Path(self.path).parent / "undo", ignore_errors=True)
 
-    def settle_erasure(self) -> None:
+    def settle_erasure(self) -> bool:
         """After forgetting, once per batch: merge each full-text index (a deleted row's words
         otherwise stay in an old index segment until a merge happens to rewrite it) and empty
         the write-ahead log into the file, so older copies of a page are not left in the log.
-        With ``secure_delete`` the freed space is overwritten. Best effort while another
-        connection is reading: its pages wait for the next checkpoint."""
+        With ``secure_delete`` the freed space is overwritten. Never waits for a reader: while
+        another connection still reads an older snapshot, its pages stay in the log, a marker
+        beside the file says so (``erasure_pending``) and the first write or open after that
+        reader is done finishes it. True when the file is clean now."""
         with self._lock:
             tables = {str(r[0]) for r in self._connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -318,9 +334,36 @@ class Store:
             for table in FULL_TEXT:
                 if table in tables:
                     db.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
-        if self.path != ":memory:":
-            with self._lock:
-                self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        if self.path == ":memory:":
+            return True
+        Path(self.path + ERASE_PENDING).touch()
+        return self.finish_erasure()
+
+    def finish_erasure(self) -> bool:
+        """Finish an erasure a reader held up, if one is pending and no reader holds it up any
+        more. Never waits. True when nothing is pending."""
+        self._erasure_checked = time.monotonic()
+        marker = Path(self.path + ERASE_PENDING)
+        if self.path == ":memory:" or not marker.exists():
+            return True
+        with self._lock:
+            if self._connection.in_transaction or not self._checkpoint():
+                return False
+        marker.unlink(missing_ok=True)
+        return True
+
+    def _checkpoint(self) -> bool:
+        """Empty the write-ahead log into the file and truncate it, without waiting: False
+        while another connection still reads from the log (or writes)."""
+        db = self._connection
+        db.execute("PRAGMA busy_timeout=0")
+        try:
+            busy, _, _ = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.OperationalError:
+            return False
+        finally:
+            db.execute("PRAGMA busy_timeout=30000")
+        return not busy
 
     def state(self, evidence_id: str) -> str:
         found = self.rows(

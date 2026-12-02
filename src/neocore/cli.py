@@ -778,6 +778,17 @@ def forget(args: argparse.Namespace) -> None:
     print(f"forgot {len(ids)} messages of {args.conversation}"
           + (f" and {len(done['facts'])} facts built on them" if done["facts"] else ""))
     _same_claim_lines(done["same_claim"], undo=done["undo"])
+    _file_clean_line(done)
+
+
+def _file_clean_line(done: dict[str, Any]) -> None:
+    """Whether the memory file is clean yet: another program reading it can hold up the
+    erasure of its freed pages, which then finishes as soon as that program lets go."""
+    if done.get("file_clean") is False:
+        print("  memory file: another program is reading it, so the freed pages are erased as "
+              "soon as it lets go (the next NeoCore write or start finishes it)")
+    elif done.get("file_clean"):
+        print("  memory file: freed pages erased")
 
 
 def _same_claim_lines(same: list[dict[str, Any]], undo: str | None = None) -> None:
@@ -971,6 +982,10 @@ def _tree_lines(node: dict[str, Any], indent: str = "  ") -> list[str]:
                    + (f", written {str(node['written_at'])[:16]}" if node.get("written_at") else ""))
         if node.get("changed_since"):
             out.append(f"{indent}changed since this answer: shown as it is now, not as it was sent")
+        if node.get("profile_state") == "withheld":
+            out.append(f"{indent}written part withheld (a fact it used changed): not sent, "
+                       + ("only the learnt rules are" if node.get("learnt_rules") else
+                          "nothing of it is"))
     label = "sent with the briefing" if kind == "briefing" else "same conversation, review"
     for rule in node.get("learnt_rules") or []:
         out.append(f"{indent}learnt rule ({label}): {rule['id']} {short(rule['rule'], 120)}")
@@ -1101,6 +1116,7 @@ def inspect_command(argv: list[str], *, viewer: bool = False) -> None:
         if change.get("same_claim_undo"):
             print(f"  the same claim from other conversations: `neocore undo "
                   f"{change['same_claim_undo']}` brings it back")
+        _file_clean_line(change)
         check = result.get("check")
         if check:
             print(f"\nReceipt (memory reopened, index brought up to date, recalled again): "

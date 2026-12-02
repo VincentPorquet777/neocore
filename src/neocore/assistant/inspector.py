@@ -27,8 +27,10 @@ check. Everything reads the memory file and the state files beside it.
   * briefings resting on a withdrawn fact are removed (the next sync writes them again from what
     is left); with forget, date ranges and the local copies that may quote the text go too
     (pending outcome checks, the opt-in NeoSift share queue and an interrupted send's batch, the
-    answers log, learnt-rule quotes and their log), and the memory file's freed pages are
-    overwritten.
+    answers log, learnt-rule quotes and their log), the undo runs lose what would bring it
+    back (their other contents, and every other run, stay), and the memory file's freed pages
+    are overwritten: at once, or as soon as another program reading the file lets go of it
+    (the receipt's ``file_clean`` says which).
 
   A correction withdraws (reversible: ``neocore undo RUN``); forget deletes for good, keeping only
   the audit tombstone (hash, time, reason) the store keeps for every forgotten message. The same
@@ -52,9 +54,10 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -399,8 +402,9 @@ def briefing_digest(text: str) -> str:
 
 
 def _briefing_node(memory: Any, scope_key: str, digest: str = "") -> dict[str, Any]:
-    """The briefing as recall sends it: the profile text and the learnt rules. ``digest``: what
-    the logged answer received, to say whether it has changed since."""
+    """The briefing as recall sends it: the profile text while it is current (withheld, it is
+    not sent and not shown) and the learnt rules. ``digest``: what the logged answer received,
+    to say whether it has changed since."""
     from neocore.assistant import prefs, profile, render
 
     scopes = scope_key.split(",")
@@ -413,9 +417,11 @@ def _briefing_node(memory: Any, scope_key: str, digest: str = "") -> dict[str, A
     profile_state = "current" if current else ("withheld" if entry else "gone")
     node: dict[str, Any] = {
         "kind": "briefing", "id": "profile:" + scope_key,
-        "state": "current" if current or rules else profile_state,
-        "profile_state": profile_state,
-        "text": str(entry.get("text") or "")[:EXCERPT_CHARACTERS],
+        # Labelled by its written part when there is one: rules alone never make a withheld
+        # profile look sent.
+        "state": profile_state if entry or not rules else "current",
+        "profile_state": profile_state, "profile_sent": bool(current),
+        "text": current[:EXCERPT_CHARACTERS],  # only what is sent
         "learnt_rules": [{"id": p["id"], "topic": p.get("topic", ""), "rule": p.get("rule", ""),
                           "status": p.get("status", "")} for p in rules[:prefs.SHOWN]],
         "written_at": str(entry.get("at") or entry.get("built_at") or ""),
@@ -423,6 +429,10 @@ def _briefing_node(memory: Any, scope_key: str, digest: str = "") -> dict[str, A
         "note": "Written by your own model from the facts at the last sync, with the rules "
                 "learnt from your corrections. NeoCore withholds the written part as soon as any "
                 "fact it used changes."}
+    if profile_state == "withheld":
+        node["note"] = ("The written part is withheld (a fact it used changed), so it is not "
+                        "sent and not shown: " + ("only the learnt rules are sent."
+                                                  if rules else "nothing of it is sent."))
     if digest:
         joined = "\n\n".join(p for p in (current, prefs.block(memory.home, scopes)) if p)
         if memory.config.get("normalize_request_text", True):
@@ -647,105 +657,124 @@ _NOTE = re.compile(r" \[= [^\]\n]*\]")  # the date notes recall adds to excerpts
 
 class Forgotten:
     """The forgotten texts, each normalised once (ignoring spacing, case, punctuation and
-    recall's date notes) and indexed by its first and last words and by its lines, so checking
-    a copy costs about as much as reading the copy, however many texts were forgotten.
+    recall's date notes), with an index of their first words and a filter of every run of
+    ``WORDING`` words in them, so checking a copy costs about as much as reading the copy,
+    however many texts were forgotten.
 
-    A copy (at least 12 characters) quotes them when it holds a whole forgotten text or is one,
-    when it is the cut start or cut end of one (copies are kept cut), or when one of its lines
-    is a whole line of one (recall's excerpts are lines, often reordered). Outside the forgotten
-    messages' own conversations a wording needs ``WORDING`` words, so a common phrase never
-    blanks an unrelated row. Copies are redacted when kept: the redacted wording counts too."""
+    A copy (at least 12 characters) quotes them when it holds a whole forgotten text, or when
+    it, or one of its lines, is a piece of one: a quote taken from it, a copy kept cut, an
+    excerpt (recall's excerpts are lines, often reordered). Sharing a line with one is no proof
+    (a copy holding a common line is not a copy of the text). Outside the forgotten messages'
+    own conversations a piece needs ``WORDING`` words, so a common phrase never blanks an
+    unrelated row. ``kept(words)``: whether memory that stays holds the same words in a row;
+    such wording is no proof either (the copy may quote what stays), so it never counts.
+    Copies are redacted when kept: the redacted wording counts too."""
 
-    def __init__(self, texts: Iterable[str], *, threads: Iterable[str] = ()) -> None:
+    def __init__(self, texts: Iterable[str], *, threads: Iterable[str] = (),
+                 kept: Callable[[str], bool] | None = None) -> None:
         from neocore.assistant.memory import redact
 
         self.threads = set(threads)
-        self.heads: dict[str, list[tuple[str, int]]] = {}
-        self.tails: dict[str, list[tuple[str, int]]] = {}
-        self.lines: set[str] = set()
-        self.normals: list[str] = []
-        self._headed: set[str] = set()
-        self._blob = ""
+        self.kept = kept
+        normals = {_normal(variant) for text in {t for t in texts if t}
+                   for variant in {text, redact(text)}}  # a word never crosses a line
+        normals = sorted(n for n in normals if len(n) >= 12)
+        # Each text with a space at either end, one per line: a piece never spans two.
+        self.blob = "\n".join(f" {n} " for n in normals)
+        self.heads: dict[str, list[tuple[int, int, int]]] = {}  # first words -> (start, size,
+        start = 1                                                 # word count) in the blob
+        # A one-hash Bloom filter of every run of WORDING words in a row, 16 to 32 bits each
+        # (a few percent of false hits per run, far fewer per piece of several runs).
+        runs = sum(max(0, n.count(" ") + 2 - WORDING) for n in normals)
+        mask = self._mask = (1 << max(16, (16 * runs).bit_length())) - 1
+        bits = self._bits = bytearray((mask + 1) >> 3)
+        for normal in normals:
+            words = normal.split()
+            self.heads.setdefault(" ".join(words[:3]), []).append((start, len(normal), len(words)))
+            start += len(normal) + 3
+            for run in zip(*(words[k:] for k in range(WORDING))):
+                bit = hash(run) & mask
+                bits[bit >> 3] |= 1 << (bit & 7)
         self._seen: dict[tuple[str, bool, bool], bool] = {}
-        for text in {t for t in texts if t}:
-            for variant in {text, redact(text)}:
-                self._add(variant)
+        self._distinct: dict[str, bool] = {}
 
-    def _add(self, text: str) -> None:
-        """Each line is normalised once; the whole text is their words in order (a word never
-        crosses a line). Recall cuts long lines into spans: those count as lines too."""
-        from neocore.recall import SPAN_CHARACTERS, split_spans
+    def _marked(self, run: list[str]) -> bool:
+        bit = hash(tuple(run)) & self._mask
+        return bool(self._bits[bit >> 3] & (1 << (bit & 7)))
 
-        normals = []
-        for line in text.splitlines():
-            normal = _normal(line)
-            normals.append(normal)
-            pieces = [normal] if len(line) <= SPAN_CHARACTERS else [normal] + [
-                _normal(line[s:e]) for s, e in split_spans(line)]
-            for piece in pieces:
-                if len(piece) >= 12:
-                    self.lines.add(piece)
-                    if piece.count(" ") + 1 >= WORDING:  # a copy holding a whole line quotes it
-                        self._head(piece)
-        whole = " ".join(n for n in normals if n)
-        if len(whole) < 12:
-            return
-        self._head(whole)
-        words = whole.split()
-        self.tails.setdefault(" ".join(words[-3:]), []).append((whole, len(words)))
-        self.normals.append(whole)
-
-    def _head(self, text: str) -> None:
-        if text not in self._headed:
-            self._headed.add(text)
-            words = text.split()
-            self.heads.setdefault(" ".join(words[:3]), []).append((text, len(words)))
-
-    def quotes(self, copy: str, *, conversation: str = "", inside: bool = False) -> bool:
+    def quotes(self, copy: str, *, conversation: str = "", unlabelled: bool = False) -> bool:
         """``copy`` quotes forgotten text. ``conversation``: where the copy was written (its own
-        chat lowers the bar). ``inside``: also when the copy appears inside a forgotten text
-        (a quote someone took from it); slower, for the few learnt-rule quotes."""
+        chat lowers the bar). ``unlabelled``: a copy with no ids to find it by (share rows
+        queued before rows carried them): a whole forgotten text counts at any length."""
         own = bool(conversation) and conversation in self.threads
-        key = (copy, own, inside)
+        key = (copy, own, unlabelled)
         if key not in self._seen:
-            self._seen[key] = self._check(copy, own, inside)
+            self._seen[key] = self._check(_NOTE.sub("", copy) if " [= " in copy else copy,
+                                          own, unlabelled)
         return self._seen[key]
 
-    def _check(self, copy: str, own: bool, inside: bool) -> bool:
-        mine = _normal(_NOTE.sub("", copy))
-        if len(mine) < 12 or not self.normals:
+    def _check(self, copy: str, own: bool, unlabelled: bool) -> bool:
+        lines = [line for line in map(_normal, copy.splitlines()) if line]
+        mine = " ".join(lines)  # the whole copy normalised: a word never crosses a line
+        if len(mine) < 12 or not self.blob:
             return False
-        words = mine.split()
-        enough = own or len(words) >= WORDING
-        if self._holds(mine, words, own):
+        if any(self._proof(text) for text in self._held(mine, own or unlabelled)):
             return True
-        if enough and len(words) >= 3:
-            if any(text.startswith(mine) for text, _ in self.heads.get(" ".join(words[:3]), ())):
+        for piece in {mine, *lines}:
+            if len(piece) >= 12 and self._inside(piece, own) and self._proof(piece):
                 return True
-            if any(text.endswith(mine) for text, _ in self.tails.get(" ".join(words[-3:]), ())):
-                return True
-        for line in _NOTE.sub("", copy).splitlines():
-            line = _normal(line)
-            if line in self.lines and (own or len(line.split()) >= WORDING):
-                return True
-        if inside and enough:
-            if not self._blob:
-                self._blob = "\n".join(self.normals)
-            return mine in self._blob
         return False
 
-    def _holds(self, mine: str, words: list[str], own: bool) -> bool:
-        """``mine`` holds a whole forgotten text, word for word."""
+    def _held(self, mine: str, short: bool) -> Iterator[str]:
+        """The forgotten texts ``mine`` holds whole, word for word. ``short``: also those under
+        ``WORDING`` words."""
+        words = mine.split()
         start = 0
         for i in range(len(words)):
-            for size in (1, 2, 3) if own else (3,):
-                for text, count in self.heads.get(" ".join(words[i:i + size]), ()):
-                    end = start + len(text)
-                    if ((own or count >= WORDING) and mine.startswith(text, start)
-                            and (end == len(mine) or mine[end] == " ")):
-                        return True
+            for size in (1, 2, 3) if short else (3,):
+                for at, length, count in self.heads.get(" ".join(words[i:i + size]), ()):
+                    end = start + length
+                    if ((short or count >= WORDING) and end <= len(mine)
+                            and (end == len(mine) or mine[end] == " ")
+                            and self.blob.startswith(mine[start:end], at)):
+                        yield mine[start:end]
             start += len(words[i]) + 1
-        return False
+
+    def _inside(self, piece: str, own: bool) -> bool:
+        """``piece`` is part of a forgotten text, whole words only. Outside the forgotten chats
+        it needs ``WORDING`` words, and the filter rules out nearly every other piece without
+        reading the texts."""
+        words = piece.split()
+        if len(words) < WORDING and not own:
+            return False
+        if not all(self._marked(words[i:i + WORDING]) for i in range(len(words) - WORDING + 1)):
+            return False
+        return f" {piece} " in self.blob
+
+    def _proof(self, wording: str) -> bool:
+        """Wording memory keeps elsewhere proves nothing."""
+        if self.kept is None:
+            return True
+        if wording not in self._distinct:
+            self._distinct[wording] = not self.kept(wording)
+        return self._distinct[wording]
+
+
+def _kept_wording(memory: Any, messages: Collection[str]) -> Callable[[str], bool]:
+    """Whether a message that stays (any but ``messages``) holds these words in a row."""
+    gone = {int(r[0]) for r in _rows(
+        memory, "SELECT rowid FROM evidence WHERE evidence_id IN (SELECT value FROM json_each(?))",
+        (_json_list(messages),))}
+
+    def kept(words: str) -> bool:
+        try:
+            found = _rows(memory, "SELECT rowid FROM evidence_fts WHERE evidence_fts MATCH ? "
+                                  "LIMIT ?", ('"' + words + '"', len(gone) + 1))
+        except sqlite3.Error:
+            return False  # no index to ask: the wording counts
+        return any(int(r[0]) not in gone for r in found)
+
+    return kept
 
 
 def _rewrite_lines(path: Path, keep: Any) -> int:
@@ -783,18 +812,22 @@ def _chat(row: dict[str, Any]) -> str:
 
 
 def scrub_copies(home: Path, ids: Collection[str], texts: Collection[str], *,
-                 threads: Collection[str] = (), conversations: Collection[str] = ()
-                 ) -> dict[str, int]:
+                 threads: Collection[str] = (), conversations: Collection[str] = (),
+                 kept: Callable[[str], bool] | None = None) -> dict[str, int]:
     """Remove local copies that may hold forgotten text: pending outcome checks, NeoSift
     share-queue rows (``queue.jsonl`` and an interrupted send's ``queue.sending``), logged
     questions and learnt-rule quotes. A copy is matched by the ids and the conversation it
     carries first (``conversations``: forgotten whole), by its wording (``Forgotten``)
-    otherwise. ``threads``: the forgotten messages' conversations. Ids alone stay in logs."""
+    otherwise. ``threads``: the forgotten messages' conversations; ``kept``: see
+    ``Forgotten``. Ids alone stay in logs."""
+    whole = set(conversations)
+    forgotten = Forgotten(texts, threads=set(threads) | whole, kept=kept)
+    return _scrub(home, set(ids), whole, forgotten)
+
+
+def _scrub(home: Path, ids: set[str], whole: set[str], forgotten: Forgotten) -> dict[str, int]:
     from neocore.assistant import share
 
-    ids = set(ids)
-    whole = set(conversations)
-    forgotten = Forgotten(texts, threads=set(threads) | whole)
     counts: dict[str, int] = {}
 
     def pending(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -815,7 +848,8 @@ def scrub_copies(home: Path, ids: Collection[str], texts: Collection[str], *,
         if not isinstance(local, dict):  # queued before rows carried their ids: wording only
             items = [str(i.get("text") or "") for i in row.get("items") or []
                      if isinstance(i, dict)]
-            return None if any(forgotten.quotes(p) for p in said + items) else row
+            return None if any(forgotten.quotes(p, unlabelled=True)
+                               for p in said + items) else row
         chat = str(local.get("conversation") or "")
         if chat in whole or ids & {str(i) for i in local.get("ids") or []}:
             return None
@@ -837,35 +871,69 @@ def scrub_copies(home: Path, ids: Collection[str], texts: Collection[str], *,
     return counts
 
 
-def _scrub_quotes(home: Path, forgotten: Forgotten, whole: Collection[str]) -> dict[str, int]:
-    """Learnt-rule quotes: each signal's, the copy a rule keeps of its latest one, and the
-    rules' log (``preferences.log.jsonl``)."""
-    from neocore.assistant import prefs
+def _quoted(row: dict[str, Any], forgotten: Forgotten, whole: Collection[str]) -> bool:
+    """A learnt-rule signal or log row quoting forgotten text."""
+    quote, chat = str(row.get("quote") or ""), str(row.get("conversation") or "")
+    return bool(quote) and (chat in whole or forgotten.quotes(quote, conversation=chat))
 
-    def quoted(row: dict[str, Any]) -> bool:
-        quote, chat = str(row.get("quote") or ""), str(row.get("conversation") or "")
-        return bool(quote) and (chat in whole or forgotten.quotes(quote, conversation=chat,
-                                                                   inside=True))
 
-    data = prefs.load(home)
+def _blank_quotes(data: Any, forgotten: Forgotten, whole: Collection[str]) -> int:
+    """In learnt rules' data (``preferences.json``, or an undo copy of it): each signal's quote
+    and the copy a rule keeps of its latest one. Returns the quotes blanked."""
+    if not isinstance(data, dict):
+        return 0
     gone: set[str] = set()
     blanked = 0
-    for signal in data.get("signals", []):
-        if quoted(signal):
+    for signal in data.get("signals") or []:
+        if isinstance(signal, dict) and _quoted(signal, forgotten, whole):
             gone.add(str(signal["quote"]))
             signal["quote"] = ""
             blanked += 1
-    kept = {str(s.get("quote")) for s in data.get("signals", []) if s.get("quote")}
-    for pref in data.get("prefs", {}).values():
+    kept = {str(s.get("quote")) for s in data.get("signals") or []
+            if isinstance(s, dict) and s.get("quote")}
+    for pref in (data.get("prefs") or {}).values():
         quote = str(pref.get("quote") or "") if isinstance(pref, dict) else ""
-        if quote and quote not in kept and (quote in gone or forgotten.quotes(quote, inside=True)):
+        if quote and quote not in kept and (quote in gone or forgotten.quotes(quote)):
             pref["quote"] = ""
             blanked += 1
+    return blanked
+
+
+def _scrub_quotes(home: Path, forgotten: Forgotten, whole: Collection[str]) -> dict[str, int]:
+    """Learnt-rule quotes, and the rules' log (``preferences.log.jsonl``)."""
+    from neocore.assistant import prefs
+
+    data = prefs.load(home)
+    blanked = _blank_quotes(data, forgotten, whole)
     if blanked:
         prefs._save(home, data)
-    log = _rewrite_lines(home / prefs.LOG, lambda row: {**row, "quote": ""} if quoted(row)
-                         else row)
+    log = _rewrite_lines(home / prefs.LOG, lambda row: {**row, "quote": ""}
+                         if _quoted(row, forgotten, whole) else row)
     return {"learnt_rule_quotes": blanked, "learnt_rule_log": log}
+
+
+def _drop_profiles(data: Any, gone: set[str], forgotten: Forgotten) -> bool:
+    """In briefings' data (an undo copy of ``profile.json``): those resting on a forgotten
+    message or fact, or quoting one, go (the next sync writes them again)."""
+    if not isinstance(data, dict):
+        return False
+    drop = [key for key, entry in data.items() if isinstance(entry, dict) and (
+        gone & {str(v) for i in entry.get("inputs") or [] if isinstance(i, dict)
+                for v in [i.get("fact_id"), *(i.get("sources") or [])]}
+        or forgotten.quotes(str(entry.get("text") or "")))]
+    for key in drop:
+        data.pop(key)
+    return bool(drop)
+
+
+def _forget_in_undo(home: Path, gone: set[str], whole: set[str],
+                    forgotten: Forgotten) -> list[str]:
+    """Undo runs keep only what cannot bring the forgotten text back (``changes``)."""
+    from neocore.assistant import changes
+
+    return changes.forget_in_undo(home, gone, forgotten.quotes, {
+        "profile.json": lambda data, ids: _drop_profiles(data, ids, forgotten),
+        "preferences.json": lambda data, ids: _blank_quotes(data, forgotten, whole) > 0})
 
 
 def _drop_dates(home: Path, facts: Collection[str]) -> None:
@@ -945,8 +1013,9 @@ def forget_for_good(memory: Any, messages: Collection[str], facts: Collection[st
                     conversations: Collection[str] = (), log: dict[str, Any] | None = None
                     ) -> dict[str, Any]:
     """Delete ``messages`` and ``facts`` for good with everything built on them: the facts
-    citing the messages, the same claim formed elsewhere, briefings, date ranges, undo copies,
-    local copies of the text and the freed pages of the memory file. ``conversations``: forgotten
+    citing the messages, the same claim formed elsewhere, briefings, date ranges, what undo
+    runs would bring back, local copies of the text and the freed pages of the memory file
+    (``file_clean``: false while another reader holds them up). ``conversations``: forgotten
     whole. Written down first (ids only), so a forget that stops part way is finished by the
     next one (``finish_forget``). The same claim formed from messages that stay is kept in an
     undo run of its own: ``neocore undo RUN`` brings it back."""
@@ -982,37 +1051,45 @@ def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
     # The copies go first, while the text they may quote can still be read: a stop after this
     # loses nothing, since running it again redoes every step.
     said = [m.get("content", "") for m in _messages(memory, messages).values()]
-    copies = scrub_copies(home, {*messages, *facts, *twins}, said + list(texts.values()),
-                          threads=job.get("threads") or [],
-                          conversations=job.get("conversations") or [])
+    whole = set(job.get("conversations") or [])
+    forgotten = Forgotten(said + list(texts.values()), threads=set(job.get("threads") or [])
+                          | whole, kept=_kept_wording(memory, messages))
+    gone = {*messages, *facts, *twins}
+    copies = _scrub(home, gone, whole, forgotten)
+    if "undo" not in job:
+        # Undo runs lose only what would bring the forgotten text back; the others stay. The
+        # same claim formed elsewhere gets an undo of its own before it is deleted.
+        job["undo_runs_changed"] = _forget_in_undo(home, gone, whole, forgotten)
+        job["undo"] = changes.keep_facts(home, engine.fact_records(twins))
+        _save_job(home, job)
     states = _states(memory, messages)
     for evidence_id in messages:
         if states.get(evidence_id) != "forgotten":
-            memory.store.forget(evidence_id, reason=str(job.get("why") or ""), by="user")
-    if "undo" not in job:
-        # Undo copies may hold what is forgotten (Store.forget deletes them too). The same
-        # claim formed elsewhere gets an undo of its own before it is deleted.
-        changes.drop_undo(home)
-        job["undo"] = changes.keep_facts(home, engine.fact_records(twins))
-        _save_job(home, job)
+            memory.store.forget(evidence_id, reason=str(job.get("why") or ""), by="user",
+                                keep_undo=True)
     engine.refresh()
     engine.delete_facts(facts)
     extra = cascade(memory, facts)
     everything = set(facts) | set(extra["same_claim"]) | set(twins)
     _drop_dates(home, everything)
     _drop_verdicts(home, everything)
-    memory.store.settle_erasure()
+    # Never waits for another reader: what it still holds is erased once it lets go.
+    clean = memory.store.settle_erasure()
     same = [{"id": t, "conversations": elsewhere.get(t, [])} for t in twins]
+    undone = job.get("undo_runs_changed") or []
     changes.log(home, {"what": job.get("what") or "forget", "by": job.get("by") or "",
                        "messages": len(messages), "facts": len(everything), **job.get("log", {}),
                        "same_claim": same,
                        **({"same_claim_undo": job["undo"]} if job["undo"] else {}),
-                       "note": "permanent; undo copies deleted with it"})
+                       **({"undo_runs_changed": undone} if undone else {}),
+                       "file_clean": clean,
+                       "note": "permanent; taken out of the undo runs that held it"})
     (home / JOB).unlink(missing_ok=True)
     return {"messages": messages, "facts": facts,
             "same_claim": [{**s, "text": texts.get(s["id"], "")} for s in same],
             "replaced": extra["replaced"], "briefings": extra["briefings"],
-            "copies_scrubbed": copies, "undo": job["undo"]}
+            "copies_scrubbed": copies, "undo": job["undo"], "undo_runs_changed": undone,
+            "file_clean": clean}
 
 
 # -- correct ------------------------------------------------------------------------------------
@@ -1089,7 +1166,8 @@ def change(memory: Any, action: str, ident: str, *, to: str = "", reason: str = 
                     same_claim=[s["id"] for s in result["same_claim"]],
                     review_replaced=result["replaced"], briefings_removed=result["briefings"],
                     copies_scrubbed=result["copies_scrubbed"], tombstones=len(messages),
-                    undo="permanent: cannot be undone")
+                    undo="permanent: cannot be undone", file_clean=result["file_clean"],
+                    undo_runs_changed=result["undo_runs_changed"])
         if result["undo"]:
             done["same_claim_undo"] = result["undo"]
     done["review"] = planned["review"]
