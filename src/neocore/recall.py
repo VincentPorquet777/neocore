@@ -768,6 +768,7 @@ class GovernedRecall:
         facts_share: float = 0.3,
         focus_turns: int = 0,
         focus_share: float = 0.4,
+        fact_lines: int = 24,
     ) -> RecallResult:
         if not allowed_scopes:
             raise PermissionError("recall requires at least one allowed scope")
@@ -792,6 +793,12 @@ class GovernedRecall:
         if focus_turns:
             spans = self._focus(hits, spans, focus_turns, int(budget_bytes * focus_share))
         facts = self._rank_facts(inquiry, permitted, top_facts, query_vector, dated_facts)
+        if fact_lines:
+            # Second lookup, no model call: each ranked fact brings back its source line.
+            # Zero-call evidence reach: LongMemEval-S multi-session 76 -> 95 of 121; LoCoMo
+            # multi-hop 113 -> 122 of 281 with 48 excerpts (78 -> 107 with 24); no category
+            # down; recall +4% on a real 65,000-line memory (evals/evidence_reach*.py).
+            spans = self._fact_lines(spans, facts, span_sources, fact_lines)
         rendered, delivered_spans, delivered_facts = _render(
             spans, budget_bytes, facts=facts, facts_share=facts_share
         )
@@ -1235,6 +1242,62 @@ class GovernedRecall:
                         focused.append(_recalled_span(row, matched))
         chosen = {s.span_id for s in focused}
         return focused + [s for s in spans if s.span_id not in chosen]
+
+    def _line_words(self, row: Any) -> frozenset[str]:
+        """A line's words, kept per span (a span's text never changes; the cache is dropped
+        when it grows past 200,000 lines)."""
+        cache: dict[str, frozenset[str]] = self.__dict__.setdefault("_words_cache", {})
+        key = str(row["span_id"])
+        words = cache.get(key)
+        if words is None:
+            if len(cache) > 200_000:
+                cache.clear()
+            words = cache[key] = frozenset(query_terms(str(row["anchored_text"])))
+        return words
+
+    def _fact_lines(self, spans: list[RecalledSpan], facts: list[dict[str, Any]],
+                    permitted: set[str], top: int) -> list[RecalledSpan]:
+        """Second hop, one read: every span of the top facts' source turns is read once, then
+        each fact picks the line sharing most of its words (rarer words in those turns count
+        more). The line is added when it is not already shown."""
+        wanted: list[tuple[set[str], list[str]]] = []
+        owners: list[str] = []
+        for fact in facts[:top]:
+            sources = [e for e in fact["sources"] if e in permitted]
+            terms = set(query_terms(str(fact.get("text") or "")))
+            if sources and terms:
+                wanted.append((terms, sources))
+                owners.extend(e for e in sources if e not in owners)
+        if not wanted:
+            return spans
+        by_owner: dict[str, list[tuple[sqlite3.Row, frozenset[str]]]] = {}
+        for start in range(0, len(owners), _SPAN_READ_BATCH):
+            batch = owners[start : start + _SPAN_READ_BATCH]
+            for row in self.store.rows(
+                "SELECT * FROM recall_spans WHERE evidence_id IN "
+                f"({','.join('?' for _ in batch)})",  # noqa: S608
+                tuple(batch),
+            ):
+                by_owner.setdefault(str(row["evidence_id"]), []).append(
+                    (row, self._line_words(row)))
+        seen_in: dict[str, int] = {}
+        for lines in by_owner.values():
+            for _, words in lines:
+                for w in words:
+                    seen_in[w] = seen_in.get(w, 0) + 1
+        shown = {s.span_id for s in spans}
+        added: list[RecalledSpan] = []
+        for terms, sources in wanted:
+            best, best_score = None, 0.0
+            for owner in sources:
+                for row, words in by_owner.get(owner, ()):
+                    score = sum(1.0 / seen_in[w] for w in terms & words)
+                    if score > best_score:
+                        best, best_score = row, score
+            if best is not None and str(best["span_id"]) not in shown:
+                shown.add(str(best["span_id"]))
+                added.append(_recalled_span(best, set()))
+        return spans + added
 
     def _expand(self, hits: list[Any], window: int) -> list[RecalledSpan]:
         matched = {str(h["span_id"]) for h in hits}
