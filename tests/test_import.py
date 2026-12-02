@@ -404,3 +404,207 @@ def test_doctor_network_names_the_hosted_relevance_scorer(
     result = netcheck.check(home, scratch=tmp_path / "scratch")
     assert result["outbound"] > 0 and "openrouter.ai" in result["outbound_hosts"]
     assert any("hosted scorer" in line for line in netcheck.report(result))
+
+
+def _connect(home: Path, url: str = "https://memory.example.net") -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "remote.json").write_text(json.dumps({"url": url, "key_file": "x"}),
+                                      encoding="utf-8")
+
+
+def test_doctor_network_reports_a_memory_server_connection(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    home = tmp_path / "mem"
+    _connect(home)
+    monkeypatch.setattr(memory, "HOME", home)
+    result = netcheck.check(home, scratch=tmp_path / "scratch")
+    assert result["remote"] == {"url": "https://memory.example.net", "valid": True,
+                                "upload": True}
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["doctor", "--network"])
+    assert stopped.value.code == 1
+    printed = capsys.readouterr().out
+    assert "memory server https://memory.example.net" in printed
+    assert "uploaded to it" in printed and "stay on this machine" not in printed
+    _connect(home, url="not a url")
+    lines = netcheck.report(netcheck.check(home, scratch=tmp_path / "scratch2"))
+    assert any("without a usable server address" in line for line in lines)
+
+
+# -- review fixes before 0.3.15 ------------------------------------------------------------
+
+
+def _chat(conversation_id: str, nodes: list[tuple[str, str | None, str, Any, float]],
+          current: str, title: str = "") -> dict[str, Any]:
+    """A ChatGPT conversation from (id, parent, role, text or content, time) nodes."""
+    children: dict[str, list[str]] = {}
+    for node_id, parent, *_ in nodes:
+        if parent:
+            children.setdefault(parent, []).append(node_id)
+    mapping = {n[0]: _node(n[0], n[1], children.get(n[0], []), n[2], n[3], n[4]) for n in nodes}
+    return {"id": conversation_id, "conversation_id": conversation_id,
+            "title": title or conversation_id, "create_time": nodes[0][4],
+            "current_node": current, "mapping": mapping}
+
+
+def _export(path: Path, *chats: dict[str, Any]) -> Path:
+    path.write_text(json.dumps(list(chats)), encoding="utf-8")  # a lone surrogate as \\ud83d
+    return path
+
+
+def test_a_reply_to_an_image_only_prompt_is_its_own_turn_and_a_later_export_adds_it(
+        tmp_path: Path) -> None:
+    t, home = MAY_1_2024, tmp_path / "mem"
+    golf = [("u1", None, "user", "My car is a 2015 Golf.", t),
+            ("a1", "u1", "assistant", "Noted.", t + 20)]
+    first = _export(tmp_path / "one.json", _chat("c-car", golf, "a1"))
+    assert importer.run("chatgpt", first, home, apply=True, out=_quiet()[1])["new"] == 2
+    screenshot = {"content_type": "multimodal_text",
+                  "parts": [{"content_type": "image_asset_pointer", "asset_pointer": "x"}, ""]}
+    later = golf + [("u2", "a1", "user", screenshot, t + 86400),
+                    ("a2", "u2", "assistant", "That dashboard light is the oil pressure warning.",
+                     t + 86400 + 30)]
+    second = _export(tmp_path / "two.json", _chat("c-car", later, "a2"))
+    done = importer.run("chatgpt", second, home, apply=True, out=_quiet()[1])
+    assert done["new"] == 2 and done["already in memory"] == 2
+    rows = _rows(home, "SELECT speaker,content,timestamp FROM evidence ORDER BY timestamp")
+    assert [(r["speaker"], r["content"]) for r in rows] == [
+        ("User", "My car is a 2015 Golf."), ("ChatGPT", "Noted."), ("User", "[image]"),
+        ("ChatGPT", "That dashboard light is the oil pressure warning.")]
+    assert rows[3]["timestamp"] == "2024-05-02T10:00:30+00:00"  # its own date
+    # Claude.ai: a prompt that is only a photo opens its own turn the same way.
+    found = importer.claude_conversation({"uuid": "c", "name": "x", "chat_messages": [
+        {"uuid": "h1", "sender": "human", "text": "Hi"},
+        {"uuid": "r1", "sender": "assistant", "text": "Hello"},
+        {"uuid": "h2", "sender": "human", "text": "", "files": [{"file_name": "dash.png"}]},
+        {"uuid": "r2", "sender": "assistant", "text": "That light is the oil pressure."}]}, {})
+    assert [turn.id for turn in importer.turns(found)] == ["h1", "h2"]
+    assert found.messages[2].text == "[image]"
+
+
+def test_a_regenerated_reply_replaces_the_old_one(tmp_path: Path) -> None:
+    t, home = MAY_1_2024, tmp_path / "mem"
+    question = "What rent did we agree for the Porto flat?"
+    asked = [("u", None, "user", question, t),
+             ("a1", "u", "assistant", "You agreed 900 euros a month.", t + 10)]
+    first = _export(tmp_path / "one.json", _chat("c-rent", asked, "a1"))
+    importer.run("chatgpt", first, home, apply=True, out=_quiet()[1])
+    regenerated = asked + [("a2", "u", "assistant", "You agreed 1,050 euros a month.", t + 60)]
+    second = _export(tmp_path / "two.json", _chat("c-rent", regenerated, "a2"))
+    assert importer.run("chatgpt", second, home, out=_quiet()[1])["new"] == 1  # the preview
+    assert importer.run("chatgpt", second, home, apply=True, out=_quiet()[1])["new"] == 1
+    answer = _recall(home, question)
+    assert "1,050 euros" in answer and "900 euros" not in answer
+    assert importer.run("chatgpt", second, home, apply=True, out=_quiet()[1])["new"] == 0
+    # The chat shown with the first reply again: that one is current again.
+    assert importer.run("chatgpt", first, home, apply=True, out=_quiet()[1])["new"] == 1
+    assert "900 euros" in _recall(home, question)
+    # The current reply forgotten: it stays forgotten, and no older reply takes its place.
+    latest = _rows(home, "SELECT evidence_id FROM evidence WHERE json_extract(metadata_json,"
+                         "'$.turn_revision_id')='3'")[0]["evidence_id"]
+    dev = memory.DevMemory(home, embedder=None)
+    dev.store.forget(latest, reason="test")
+    dev.store.close()
+    again = importer.run("chatgpt", second, home, apply=True, out=_quiet()[1])
+    assert again["new"] == 0 and again["forgotten earlier (stay forgotten)"] == 1
+    answer = _recall(home, question)
+    assert "900 euros" not in answer and "1,050 euros" not in answer
+
+
+def test_dates_keep_a_turn_whole_so_its_ids_match_a_full_import(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    late = 1714607970  # 2024-05-01 23:59:30 UTC; the reply comes after midnight
+    chat = _chat("c-bank", [
+        ("u", None, "user", "Which bank is the mortgage with?", late),
+        ("a", "u", "assistant", "Your mortgage is with Atlantic Savings, account ending 4411.",
+         late + 50)], "a")
+    export = _export(tmp_path / "e.json", chat)
+    home = tmp_path / "mem"
+    monkeypatch.setattr(memory, "HOME", home)
+    assert importer.run("chatgpt", export, home, apply=True, out=_quiet()[1])["new"] == 2
+    cli.main(["forget", "import:chatgpt:*"])
+    for window in ({"since": "2024-05-02"}, {"until": "2024-05-01"}):
+        again = importer.run("chatgpt", export, home, apply=True, out=_quiet()[1], **window)
+        assert again["new"] == 0 and again["forgotten earlier (stay forgotten)"] == 2
+    assert not _rows(home, "SELECT 1 FROM evidence WHERE content LIKE '%Atlantic%'")
+    other = tmp_path / "other"
+    assert importer.run("chatgpt", export, other, since="2024-05-02", apply=True,
+                        out=_quiet()[1])["new"] == 2  # the whole turn, its prompt included
+    assert importer.run("chatgpt", export, other, apply=True, out=_quiet()[1])["new"] == 0
+    assert _rows(other, "SELECT count(*) n FROM evidence")[0]["n"] == 2
+
+
+def test_a_broken_character_is_repaired_and_never_stops_the_import(tmp_path: Path) -> None:
+    t, home = MAY_1_2024, tmp_path / "mem"
+    chats = [_chat(name, [("u", None, "user", text, t), ("a", "u", "assistant", "Noted.", t + 5)],
+                   "a", title=title)
+             for name, text, title in (
+                 ("c1", "The boiler was serviced in May.", "Boiler"),
+                 ("c2", "hello \ud83d there", "trunc \ud83d"),  # half of an emoji
+                 ("c3", "The gate code is 4471.", "Gate"))]
+    export = _export(tmp_path / "e.json", *chats)
+    lines: list[bytes] = []
+    importer.listing("chatgpt", export, out=lambda line: lines.append(line.encode("utf-8")))
+    assert any("trunc �".encode() in line for line in lines)
+    assert importer.run("chatgpt", export, home, out=_quiet()[1])["new"] == 6
+    assert importer.run("chatgpt", export, home, apply=True, out=_quiet()[1])["new"] == 6
+    assert _rows(home, "SELECT content FROM evidence WHERE thread_id='import:chatgpt:c2' "
+                       "AND speaker='User'")[0]["content"] == "hello � there"
+    # A message whose shape cannot be read is skipped and counted; the rest come in.
+    found = importer.claude_conversation({"uuid": "c", "name": "x", "chat_messages": [
+        {"uuid": "h1", "sender": "human", "content": ["not a block"]},
+        {"uuid": "h2", "sender": "human", "text": "Still here"}]}, {})
+    assert [m.text for m in found.messages] == ["Still here"]
+    assert found.skipped["unreadable messages"] == 1
+    # claude-mem: bytes that are not UTF-8 are read with a replacement character.
+    store = claude_mem_store(tmp_path / "claude-mem.db")
+    db = sqlite3.connect(store)
+    db.execute("UPDATE user_prompts SET prompt_text=CAST(? AS TEXT)", (b"fix caf\xe9 bug",))
+    db.commit()
+    db.close()
+    other = tmp_path / "mem2"
+    assert importer.run("claude-mem", store, other, apply=True, out=_quiet()[1])["new"] == 3
+    assert _rows(other, "SELECT content FROM evidence WHERE speaker='User'")[0][
+        "content"] == "fix caf� bug"
+
+
+def test_chatgpt_voice_transcripts_are_imported_as_text(tmp_path: Path) -> None:
+    t = MAY_1_2024
+
+    def spoken(text: str, direction: str) -> dict[str, Any]:
+        return {"content_type": "multimodal_text", "parts": [
+            {"content_type": "audio_transcription", "text": text, "direction": direction},
+            {"content_type": "audio_asset_pointer", "asset_pointer": "sediment://x"}]}
+
+    voice = _chat("c-voice", [
+        ("u", None, "user", spoken("Remind me the gate code is 4471", "in"), t),
+        ("a", "u", "assistant", spoken("Got it, the gate code is 4471.", "out"), t + 5),
+        ("u2", "a", "user", {"content_type": "multimodal_text", "parts": [
+            {"content_type": "real_time_user_audio_video_asset_pointer"}]}, t + 9),
+        ("a2", "u2", "assistant", "Sorry, I did not catch that.", t + 12)], "a2")
+    found = importer.chatgpt_conversation(voice)
+    assert [m.text for m in found.messages] == [
+        "Remind me the gate code is 4471", "Got it, the gate code is 4471.", "[voice]",
+        "Sorry, I did not catch that."]
+    assert dict(+found.skipped) == {"voice recordings": 3}
+    home = tmp_path / "mem"
+    importer.run("chatgpt", _export(tmp_path / "e.json", voice), home, apply=True,
+                 out=_quiet()[1])
+    assert "4471" in _recall(home, "What is the gate code?")
+
+
+def test_import_refuses_on_a_device_connected_to_a_memory_server(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    home, export = tmp_path / "mem", write_chatgpt_zip(tmp_path / "export.zip")
+    _connect(home)
+    monkeypatch.setattr(memory, "HOME", home)
+    for extra in (["--yes"], []):
+        with pytest.raises(SystemExit) as stopped:
+            cli.main(["import", "chatgpt", str(export), *extra])
+        assert "memory server" in str(stopped.value.code)
+        assert "on the server" in str(stopped.value.code)
+    assert not (home / "neocore.db").exists()
+    cli.main(["import", "chatgpt", str(export), "--list"])  # reading the export still works
+    assert "c-porto-1234" in capsys.readouterr().out

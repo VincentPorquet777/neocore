@@ -4,7 +4,7 @@ Sources:
 
 - ``chatgpt``: a ChatGPT data export (the ZIP, the folder it unpacks to, or its
   ``conversations.json``). Each conversation is a tree of messages; only the branch the chat
-  showed (``current_node`` back to the root) is imported.
+  showed (``current_node`` back to the root) is imported. Voice-mode transcripts are text.
 - ``claude-ai``: a Claude.ai data export (ZIP, folder or ``conversations.json``; ``projects.json``
   names projects).
 - ``claude-mem``: the SQLite store of the claude-mem plugin for Claude Code
@@ -12,14 +12,19 @@ Sources:
   its observations and session summaries come in as notes written by claude-mem, labelled so.
 
 Every message keeps its speaker and its original time. Attachments, images, tool calls and
-their output, and hidden reasoning are skipped and counted. Each conversation is stored as
-``import:<source>:<conversation id>``, so it is recalled, scoped, revoked and forgotten like any
-other conversation (``neocore forget 'import:chatgpt:*'`` removes a whole source). Message ids
-come from the source, so importing the same export twice adds nothing, and a message you forgot
-stays forgotten.
+their output, and hidden reasoning are skipped and counted; a prompt that was only an image, a
+file or a recording is kept as ``[image]``, ``[file]`` or ``[voice]``, so its reply stays its own
+turn. Each conversation is stored as ``import:<source>:<conversation id>``, so it is recalled,
+scoped, revoked and forgotten like any other conversation (``neocore forget 'import:chatgpt:*'``
+removes a whole source). Message ids come from the source and a turn is always imported whole
+(``--since``/``--until`` included), so importing the same export twice adds nothing, and a
+message you forgot stays forgotten. A reply regenerated since the last import becomes the newer
+revision of its turn: recall serves it in place of the old one.
 
 Import makes no model calls and no network calls. Large exports are read one conversation at a
-time and attachments are never opened. Nothing is written without ``--yes``.
+time and attachments are never opened. Nothing is written without ``--yes``. A device connected
+to a memory server (``remote.json``) recalls only from the server, so import refuses there and
+says to run it on the server.
 """
 
 from __future__ import annotations
@@ -201,6 +206,78 @@ def _fallback_id(item: dict[str, Any]) -> str:
 # ChatGPT content types that are not conversation text.
 _CHATGPT_SKIPS = {"thoughts": "reasoning", "reasoning_recap": "reasoning",
                   "user_editable_context": "custom instructions"}
+# ChatGPT parts that hold a voice recording; its words come as an ``audio_transcription`` part.
+_VOICE = {"audio_asset_pointer", "real_time_user_audio_video_asset_pointer"}
+_IMAGE_NAME = re.compile(r"\.(png|jpe?g|gif|webp|heic|bmp|svg)$", re.I)
+
+
+def _file_kind(item: Any) -> str:
+    """"image" or "file": what an attachment or a part was, for a prompt's stand-in text."""
+    if not isinstance(item, dict):
+        return "file"
+    hint = " ".join(str(item.get(key) or "") for key in
+                    ("content_type", "file_kind", "mime_type", "mimeType", "file_type"))
+    name = str(item.get("file_name") or item.get("name") or "")
+    return "image" if "image" in hint or _IMAGE_NAME.search(name) else "file"
+
+
+def _stand_in(kinds: Sequence[str]) -> str:
+    """The text of a prompt with no words: "[image]", "[voice]", "[image, file]". It keeps the
+    prompt a turn of its own, so the reply to a screenshot never joins the turn before."""
+    return "[" + ", ".join(dict.fromkeys(kinds)) + "]" if kinds else ""
+
+
+def _chatgpt_text(parts: list[Any], skipped: Counter[str]) -> tuple[str, list[str]]:
+    """A message's words (voice transcripts included) and the kinds of what else it held."""
+    texts: list[str] = []
+    other: list[str] = []
+    for part in parts:
+        kind = str(part.get("content_type") or "") if isinstance(part, dict) else ""
+        if isinstance(part, str):
+            texts.append(part)
+        elif kind == "audio_transcription":
+            texts.append(str(part.get("text") or ""))
+        elif kind in _VOICE:
+            skipped["voice recordings"] += 1
+            other.append("voice")
+        else:
+            skipped["images and files"] += 1
+            other.append(_file_kind(part))
+    return _CITATION.sub("", "\n".join(texts)).strip(), other
+
+
+def _chatgpt_message(entry: dict[str, Any], conversation: Conversation,
+                     created: str) -> Message | None:
+    """One node of the shown branch as a message, or None when it is not conversation text."""
+    message = entry.get("message") or {}
+    if not message:
+        return None
+    role = str((message.get("author") or {}).get("role") or "")
+    meta = message.get("metadata") or {}
+    content = message.get("content") or {}
+    kind = str(content.get("content_type") or "text")
+    attachments = list(meta.get("attachments") or [])
+    conversation.skipped["attachments"] += len(attachments)
+    if role == "tool" or (role == "assistant" and message.get("recipient") not in (None, "all")):
+        conversation.skipped["tool calls and output"] += 1
+        return None
+    if role not in ("user", "assistant") or meta.get("is_visually_hidden_from_conversation") \
+            or meta.get("is_user_system_message"):
+        return None  # system prompts and hidden context: not part of the conversation
+    if kind in _CHATGPT_SKIPS:
+        conversation.skipped[_CHATGPT_SKIPS[kind]] += 1
+        return None
+    if kind not in ("text", "multimodal_text"):
+        conversation.skipped["tool calls and output"] += 1  # code, browsing, execution
+        return None
+    text, other = _chatgpt_text(list(content.get("parts") or []), conversation.skipped)
+    if role == "user" and not text:
+        text = _stand_in(other + [_file_kind(a) for a in attachments])
+    if not text and role != "user":
+        return None
+    # A prompt always opens its turn, even with no words at all.
+    return Message(str(message.get("id") or entry.get("id")), role, text,
+                   _iso(message.get("create_time")) or created)
 
 
 def chatgpt_conversation(item: dict[str, Any]) -> Conversation:
@@ -228,35 +305,20 @@ def chatgpt_conversation(item: dict[str, Any]) -> Conversation:
         1 for key, value in mapping.items()
         if key not in seen and (value or {}).get("message"))
     for entry in chain:
-        message = entry.get("message") or {}
-        if not message:
-            continue
-        role = str((message.get("author") or {}).get("role") or "")
-        meta = message.get("metadata") or {}
-        content = message.get("content") or {}
-        kind = str(content.get("content_type") or "text")
-        conversation.skipped["attachments"] += len(meta.get("attachments") or [])
-        if role == "tool" or (role == "assistant" and message.get("recipient") not in
-                              (None, "all")):
-            conversation.skipped["tool calls and output"] += 1
-            continue
-        if role not in ("user", "assistant") or meta.get("is_visually_hidden_from_conversation") \
-                or meta.get("is_user_system_message"):
-            continue  # system prompts and hidden context: not part of the conversation
-        if kind in _CHATGPT_SKIPS:
-            conversation.skipped[_CHATGPT_SKIPS[kind]] += 1
-            continue
-        if kind not in ("text", "multimodal_text"):
-            conversation.skipped["tool calls and output"] += 1  # code, browsing, execution
-            continue
-        parts = content.get("parts") or []
-        conversation.skipped["images and files"] += sum(1 for p in parts if not isinstance(p, str))
-        text = _CITATION.sub("", "\n".join(p for p in parts if isinstance(p, str))).strip()
-        if text:
-            conversation.messages.append(Message(
-                str(message.get("id") or entry.get("id")), role, text,
-                _iso(message.get("create_time")) or created))
+        _add(conversation, _chatgpt_message, entry, conversation, created)
     return conversation
+
+
+def _add(conversation: Conversation, read: Callable[..., Message | None], *args: Any) -> None:
+    """Read one message into ``conversation``. A message whose shape cannot be read is skipped
+    and counted: one bad message never stops an import."""
+    try:
+        message = read(*args)
+    except (AttributeError, TypeError, ValueError):
+        conversation.skipped["unreadable messages"] += 1
+        return
+    if message is not None:
+        conversation.messages.append(message)
 
 
 def _claude_chain(messages: list[dict[str, Any]], leaf: str) -> tuple[list[dict[str, Any]], int]:
@@ -289,34 +351,45 @@ def claude_conversation(item: dict[str, Any], projects: dict[str, str]) -> Conve
                                     str(item.get("current_leaf_message_uuid") or ""))
     conversation.skipped["messages on other branches"] = other
     for message in messages:
-        sender = str(message.get("sender") or "")
-        role = {"human": "user", "user": "user", "assistant": "assistant"}.get(sender)
-        conversation.skipped["attachments"] += (len(message.get("attachments") or [])
-                                                + len(message.get("files") or []))
-        if role is None:
-            continue
-        blocks = message.get("content")
-        texts: list[str] = []
-        if isinstance(blocks, list) and blocks:
-            for block in blocks:
-                kind = str((block or {}).get("type") or "")
-                if kind == "text":
-                    texts.append(str(block.get("text") or ""))
-                elif kind in ("tool_use", "tool_result", "server_tool_use",
-                              "web_search_tool_result"):
-                    conversation.skipped["tool calls and output"] += 1
-                elif kind in ("thinking", "redacted_thinking"):
-                    conversation.skipped["reasoning"] += 1
-                else:
-                    conversation.skipped["images and files"] += 1
-        else:
-            texts.append(str(message.get("text") or ""))
-        text = "\n\n".join(t.strip() for t in texts if t.strip())
-        if text:
-            conversation.messages.append(Message(
-                str(message.get("uuid") or message.get("id")), role, text,
-                _iso(message.get("created_at")) or created))
+        _add(conversation, _claude_message, message, conversation, created)
     return conversation
+
+
+def _claude_message(message: dict[str, Any], conversation: Conversation,
+                    created: str) -> Message | None:
+    """One Claude.ai message, or None when it is not conversation text."""
+    sender = str(message.get("sender") or "")
+    role = {"human": "user", "user": "user", "assistant": "assistant"}.get(sender)
+    files = list(message.get("attachments") or []) + list(message.get("files") or [])
+    conversation.skipped["attachments"] += len(files)
+    if role is None:
+        return None
+    blocks = message.get("content")
+    texts: list[str] = []
+    other: list[str] = []
+    if isinstance(blocks, list) and blocks:
+        for block in blocks:
+            kind = str((block or {}).get("type") or "")
+            if kind == "text":
+                texts.append(str(block.get("text") or ""))
+            elif kind in ("tool_use", "tool_result", "server_tool_use",
+                          "web_search_tool_result"):
+                conversation.skipped["tool calls and output"] += 1
+            elif kind in ("thinking", "redacted_thinking"):
+                conversation.skipped["reasoning"] += 1
+            else:
+                conversation.skipped["images and files"] += 1
+                other.append("image" if "image" in kind else "file")
+    else:
+        texts.append(str(message.get("text") or ""))
+    text = "\n\n".join(t.strip() for t in texts if t.strip())
+    if role == "user" and not text:
+        text = _stand_in(other + [_file_kind(f) for f in files])
+    if not text and role != "user":
+        return None
+    # A prompt always opens its turn, even with no words at all.
+    return Message(str(message.get("uuid") or message.get("id")), role, text,
+                   _iso(message.get("created_at")) or created)
 
 
 def claude_projects(path: Path) -> list[dict[str, Any]]:
@@ -326,7 +399,8 @@ def claude_projects(path: Path) -> list[dict[str, Any]]:
         if stream is None:
             return found
         for item in iter_json_array(stream):
-            found.append({"id": str(item.get("uuid") or ""), "name": str(item.get("name") or ""),
+            found.append({"id": str(item.get("uuid") or ""),
+                          "name": _repair(str(item.get("name") or "")),
                           "created": _iso(item.get("created_at")),
                           "documents": len(item.get("docs") or [])})
     return found
@@ -393,8 +467,10 @@ def claude_mem_conversations(path: Path) -> Iterator[Conversation]:
         raise FileNotFoundError(f"no claude-mem store at {path}")
     db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
+    # Text that is not valid UTF-8 is read with the broken bytes replaced, never refused.
+    db.text_factory = lambda raw: raw.decode("utf-8", "replace")
     try:
-        tables = {str(r[0]) for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        tables ={str(r[0]) for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         known = {"sdk_sessions", "user_prompts", "observations", "session_summaries"} & tables
         if not known:
             raise ValueError(f"{path} does not look like a claude-mem store (no sessions, "
@@ -463,11 +539,31 @@ def claude_mem_conversations(path: Path) -> Iterator[Conversation]:
 
 def conversations(source: str, path: Path | None) -> Iterator[Conversation]:
     if source == "claude-mem":
-        yield from claude_mem_conversations(claude_mem_path(path))
+        found = claude_mem_conversations(claude_mem_path(path))
     elif path is None:
         raise FileNotFoundError(f"give the path of your {SOURCES[source]} export")
     else:
-        yield from _export_conversations(path, source)
+        found = _export_conversations(path, source)
+    for conversation in found:
+        yield _repaired(conversation)
+
+
+def _repair(text: str) -> str:
+    """``text`` with half of an emoji (a lone UTF-16 surrogate, which JSON allows but nothing
+    can store or print) replaced by U+FFFD, and split pairs joined."""
+    from neocore.assistant.render import normalize_request
+
+    return normalize_request(text)[0]
+
+
+def _repaired(conversation: Conversation) -> Conversation:
+    """Broken characters repaired one message at a time: one never stops an import or a list."""
+    conversation.id = _repair(conversation.id)
+    conversation.title = _repair(conversation.title)
+    conversation.project = _repair(conversation.project)
+    for message in conversation.messages:
+        message.id, message.text = _repair(message.id), _repair(message.text)
+    return conversation
 
 
 # -- choosing ------------------------------------------------------------------------------
@@ -488,11 +584,21 @@ def chosen(conversation: Conversation, only: Sequence[str]) -> bool:
 
 
 def within(conversation: Conversation, since: str, until: str) -> Conversation:
-    """Only the messages said from ``since`` to ``until`` (dates, both included)."""
+    """Only the turns with a message said from ``since`` to ``until`` (dates, both included).
+    A turn is kept whole, its prompt with all its replies, so its ids and text are those of a
+    full import whatever the dates: a reply just after midnight is never stored twice, and a
+    forgotten one never comes back under another id."""
     if since or until:
-        conversation.messages = [m for m in conversation.messages
-                                 if (not since or m.at[:10] >= since)
-                                 and (not until or m.at[:10] <= until)]
+        def inside(message: Message) -> bool:
+            return ((not since or message.at[:10] >= since)
+                    and (not until or message.at[:10] <= until))
+
+        kept: list[Message] = []
+        for turn in turns(conversation):
+            said = ([turn.user] if turn.user else []) + turn.replies
+            if any(inside(m) for m in said):
+                kept += said
+        conversation.messages = kept
     return conversation
 
 
@@ -514,19 +620,27 @@ def turns(conversation: Conversation) -> list[Turn]:
 @dataclass
 class Record:
     """One message as it will be stored."""
-    evidence_id: str
+    thread: str
     role: str
     text: str
     at: str
     turn: str
     source_ids: list[str]
+    revision: int = 1  # a later one when the turn's stored message was regenerated since
+
+    def id_at(self, revision: int) -> str:
+        return evidence_id_for(self.thread, branch_id=f"{self.thread}:{BRANCH}",
+                               turn_id=self.turn, revision=str(revision), role=self.role)
+
+    @property
+    def evidence_id(self) -> str:
+        return self.id_at(self.revision)
 
 
 def records(conversation: Conversation) -> list[Record]:
     from neocore.assistant.memory import ASSISTANT_CHARACTERS, USER_CHARACTERS, redact
 
     thread = conversation.thread_id
-    branch = f"{thread}:{BRANCH}"
     out: list[Record] = []
     for turn in turns(conversation):
         sides: list[tuple[str, list[Message], int]] = []
@@ -539,10 +653,8 @@ def records(conversation: Conversation) -> list[Record]:
             text = redact("\n\n".join(m.text for m in messages))[:limit]
             if not text.strip():
                 continue
-            out.append(Record(
-                evidence_id_for(thread, branch_id=branch, turn_id=turn.id, revision="1",
-                                role=role),
-                role, text, messages[0].at, turn.id, [m.id for m in messages]))
+            out.append(Record(thread, role, text, messages[0].at, turn.id,
+                              [m.id for m in messages]))
     return out
 
 
@@ -558,8 +670,10 @@ class _Existing:
         if db_path.exists():
             self.db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
 
-    def split(self, ids: list[str]) -> tuple[set[str], set[str]]:
-        present: set[str] = set()
+    def split(self, ids: list[str]) -> tuple[dict[str, list[str] | None], set[str]]:
+        """Of ``ids``: those the memory holds, each with the export message ids it was made
+        from (None when unknown), and those it forgot."""
+        present: dict[str, list[str] | None] = {}
         forgotten: set[str] = set()
         if self.db is None or not ids:
             return present, forgotten
@@ -567,14 +681,41 @@ class _Existing:
             batch = ids[start:start + 500]
             marks = ",".join("?" * len(batch))
             try:
-                present |= {str(r[0]) for r in self.db.execute(
-                    f"SELECT evidence_id FROM evidence WHERE evidence_id IN ({marks})", batch)}
+                for evidence_id, meta in self.db.execute(
+                        "SELECT evidence_id,metadata_json FROM evidence "
+                        f"WHERE evidence_id IN ({marks})", batch):
+                    present[str(evidence_id)] = _source_ids(meta)
                 forgotten |= {str(r[0]) for r in self.db.execute(
                     "SELECT evidence_id FROM evidence_access WHERE state='forgotten' "
                     f"AND evidence_id IN ({marks})", batch)}
             except sqlite3.Error:
-                return set(), set()  # a memory not set up yet holds nothing
+                return {}, set()  # a memory not set up yet holds nothing
         return present, forgotten
+
+    def place(self, stored: list[Record]) -> list[str]:
+        """Each record's state: "new", "present" (already in memory) or "forgotten". The turn's
+        latest stored revision decides. Made from other export messages (the reply was
+        regenerated, so the chat now shows another), the record becomes the next revision and
+        recall serves it in place of the old one. A forgotten latest revision stays forgotten,
+        and so does anything said in its place."""
+        latest: dict[int, tuple[str, list[str] | None, int]] = {}
+        waiting, revision = list(range(len(stored))), 1
+        while waiting:  # revision 1, then 2, ... until each record's turn has no more
+            ids = {i: stored[i].id_at(revision) for i in waiting}
+            present, forgotten = self.split(list(ids.values()))
+            waiting = [i for i, ident in ids.items() if ident in present or ident in forgotten]
+            for i in waiting:
+                latest[i] = (("present", present[ids[i]], revision) if ids[i] in present
+                             else ("forgotten", None, revision))
+            revision += 1
+        states = []
+        for i, record in enumerate(stored):
+            state, sources, at = latest.get(i, ("new", None, 0))
+            if state == "present" and sources is not None and sources != record.source_ids:
+                state = "new"  # regenerated since: the next revision, served in its place
+            record.revision = at + 1 if state == "new" else at
+            states.append(state)
+        return states
 
     def live_prompts(self) -> set[str]:
         """Hashes of the prompts NeoCore already captured from Claude Code itself."""
@@ -590,6 +731,14 @@ class _Existing:
     def close(self) -> None:
         if self.db is not None:
             self.db.close()
+
+
+def _source_ids(meta: Any) -> list[str] | None:
+    try:
+        found = json.loads(str(meta or "{}")).get("source_message_ids")
+    except (ValueError, AttributeError):
+        return None
+    return [str(i) for i in found] if isinstance(found, list) else None
 
 
 def _sha(text: str) -> str:
@@ -643,10 +792,25 @@ def listing(source: str, path: Path | None, out: Callable[[str], None] = print) 
     return dict(total)
 
 
+def _not_connected(home: Path) -> None:
+    """A device on a memory server (``remote.json``) recalls only from the server, which never
+    reads this machine's store: an import here would never be recalled, and a preview would
+    count against the wrong memory. Both are refused, pointing to the server."""
+    from neocore.shared import client
+
+    if client.load(home) is not None:
+        raise ValueError(
+            "this device uses a NeoCore memory server (remote.json), and recall reads only the "
+            "server's memory: messages imported here would never be recalled. Run the import "
+            "on the server, with NEOCORE_HOME set to the server's memory folder (by default "
+            "~/.neocore/server) and --scope set to a scope its keys read. --list works here.")
+
+
 def run(source: str, path: Path | None, home: Path, *, only: Sequence[str] = (),
         since: str = "", until: str = "", apply: bool = False, scope: str = "internal",
         facts: bool = True, out: Callable[[str], None] = print) -> dict[str, Any]:
     """Preview (default) or import (``apply``). Returns the counts it printed."""
+    _not_connected(home)
     dev = None
     if apply:
         from neocore.assistant.memory import DevMemory
@@ -683,13 +847,12 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
             totals["conversations"] += 1
             skipped.update(conversation.skipped)
             stored = records(conversation)
-            present, forgotten = existing.split([r.evidence_id for r in stored])
-            for record in stored:
+            for record, state in zip(stored, existing.place(stored)):
                 totals["messages"] += 1
-                if record.evidence_id in forgotten:
+                if state == "forgotten":
                     totals["forgotten earlier (stay forgotten)"] += 1
                     continue
-                if record.evidence_id in present:
+                if state == "present":
                     totals["already in memory"] += 1
                     continue
                 if record.role == "user" and _sha(record.text) in live:
@@ -706,7 +869,7 @@ def _run(source: str, path: Path | None, home: Path, dev: Any, *, only: Sequence
                     continue
                 new = dev.store.capture(
                     record.text, role=record.role, thread_id=conversation.thread_id,
-                    occurred_at=record.at, turn_id=record.turn, revision="1",
+                    occurred_at=record.at, turn_id=record.turn, revision=str(record.revision),
                     branch_id=f"{conversation.thread_id}:{BRANCH}", scope=scope,
                     speaker="User" if record.role == "user" else SPEAKERS[source],
                     metadata={"host": f"import:{source}", "imported_from": source,
