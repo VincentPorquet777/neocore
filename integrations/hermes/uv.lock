@@ -74,14 +74,14 @@ wheels = [
 
 [[package]]
 name = "hermes-plugin-neocore"
-version = "0.3.14"
+version = "0.3.15"
 source = { virtual = "." }
 dependencies = [
     { name = "neocore-memory", extra = ["embed"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "neocore-memory", extras = ["embed"], specifier = ">=0.3.14,<0.4" }]
+requires-dist = [{ name = "neocore-memory", extras = ["embed"], specifier = ">=0.3.15,<0.4" }]
 
 [[package]]
 name = "hf-xet"
@@ -177,11 +177,11 @@ wheels = [
 
 [[package]]
 name = "neocore-memory"
-version = "0.3.14"
+version = "0.3.15"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/36/82/7c78fedc202a7c589ac3bcfd10e8f52c49664c09a5a3627a80d23223098a/neocore_memory-0.3.14.tar.gz", hash = "sha256:2a94860c33f1fa9f4f951889d23d610eff0afeefe551aa47f7c55d4b898b9685", size = 1046727, upload-time = "2026-12-02T10:14:07.152Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2f/2d/e3df43dcf34f56aeaaec3fdaa784c4ff9c14b15f4ab053f6717a5d2d6d70/neocore_memory-0.3.15.tar.gz", hash = "sha256:40516d4550718eb7fa3c441c789ceba6b8c81cb21b6b596b610907f7d7538261", size = 1183378, upload-time = "2026-12-02T20:10:47.531Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0a/b9/5109ddfdc16e7ea9657cb533665bdda2d55891afd62ac2eddf3b1b43e45c/neocore_memory-0.3.14-py3-none-any.whl", hash = "sha256:042f8e356d4277cad879703a07374675519eae5dfd06c8588315d9518e2f60b6", size = 248244, upload-time = "2026-12-02T10:14:05.546Z" },
+    { url = "https://files.pythonhosted.org/packages/08/d1/d25fd2f669e33659b25d67fa3b861ba597f34333498b801e1ab390be470c/neocore_memory-0.3.15-py3-none-any.whl", hash = "sha256:49be232a76f8aae5c2b4e9c07eacd9fc97554c22654b84d243365a6074442e2d", size = 334711, upload-time = "2026-12-02T20:10:46.229Z" },
 ]
 
 [package.optional-dependencies]
