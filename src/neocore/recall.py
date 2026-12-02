@@ -793,7 +793,7 @@ class GovernedRecall:
         if focus_turns:
             spans = self._focus(hits, spans, focus_turns, int(budget_bytes * focus_share))
         facts = self._rank_facts(inquiry, permitted, top_facts, query_vector, dated_facts)
-        if fact_lines:
+        if fact_lines and top_spans > 0:  # facts-only searches ask for no excerpts: no hop
             # Second lookup, no model call: each ranked fact brings back its source line.
             # Zero-call evidence reach: LongMemEval-S multi-session 76 -> 95 of 121; LoCoMo
             # multi-hop 113 -> 122 of 281 with 48 excerpts (78 -> 107 with 24); no category
