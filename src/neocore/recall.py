@@ -436,8 +436,13 @@ class GovernedRecall:
                 connection.execute("DELETE FROM recall_spans WHERE evidence_id=?", (evidence_id,))
                 # Not indexed and not formed any more: a restore indexes and forms it again.
                 connection.execute("DELETE FROM recall_indexed WHERE evidence_id=?", (evidence_id,))
-                connection.execute("DELETE FROM recall_fact_formed WHERE evidence_id=?",
-                                   (evidence_id,))
+                # One kept out of fact formation ("skipped": too long, or imported with
+                # --no-facts) stays out while it is held: a restore spends no model calls.
+                connection.execute(
+                    "DELETE FROM recall_fact_formed WHERE evidence_id=? AND (status!='skipped' "
+                    "OR NOT EXISTS (SELECT 1 FROM evidence WHERE evidence_id=?))",
+                    (evidence_id, evidence_id),
+                )
             purged_facts = self._purge_facts(connection)
         counts = {"spans_added": added, "spans_purged": purged, "facts_purged": purged_facts}
         if self.embedder is not None:

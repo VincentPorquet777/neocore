@@ -208,7 +208,9 @@ def _messages(memory: Any, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         except ValueError:
             meta = {}
         thread = str(r["thread_id"] or "")
-        host, _, session = thread.partition(":")
+        # An imported conversation keeps its source: import:chatgpt:<id> -> import:chatgpt.
+        host = render.host_of(thread)
+        session = thread[len(host) + 1:]
         out[str(r["evidence_id"])] = {
             "id": str(r["evidence_id"]), "state": states.get(str(r["evidence_id"]), "active"),
             "conversation": thread, "host": host, "host_label": render.HOSTS.get(host, host),

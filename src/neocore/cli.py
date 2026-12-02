@@ -561,7 +561,8 @@ def doctor(args: argparse.Namespace) -> None:
         result = netcheck.check(memory.HOME)
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]  # Windows console
         print("\n".join(netcheck.report(result)))
-        if result["outbound"] or result["programs"] or not result["recalled_quote"]:
+        if (result["outbound"] or result["programs"] or not result["recalled_quote"]
+                or result.get("remote")):
             sys.exit(1)
         return
     config = memory._read_json(memory.HOME / "config.json")
@@ -1207,11 +1208,7 @@ def import_command(argv: list[str]) -> None:
         if args.list:
             importer.listing(source, path)
             return
-        from neocore.shared import client
-
-        if args.yes and client.load(memory.HOME) is not None:
-            print("Note: this machine is connected to a shared memory server; the import goes "
-                  f"into the local memory in {memory.HOME}.")
+        # On a device connected to a memory server, run() refuses: recall reads the server.
         importer.run(source, path, memory.HOME, only=args.only, since=args.since,
                      until=args.until, apply=args.yes, scope=args.scope,
                      facts=not args.no_facts)

@@ -417,15 +417,23 @@ neocore import claude-mem --since 2025-01-01 --yes             # reads ~/.claude
   or `CLAUDE_MEM_DATA_DIR`).
 - **Choose.** `--list` shows each conversation with its id, dates and message count.
   `--only` takes an id or words from a title, and can be repeated. `--since` and `--until`
-  take dates.
+  take dates; a prompt and its replies always come in together.
 - **Preview first.** Without `--yes` nothing is written, not even a new memory file. You see the
   counts, the date range and a few sample lines.
 - **Safe to run again.** Each message keeps its id from the export, so a second run adds
-  nothing. A newer export adds only what is new.
+  nothing. A newer export adds only what is new, and a reply you regenerated since replaces the
+  old one in recall. When you edited a prompt since, the turns of the old branch are set aside
+  (kept, but out of recall); they come back if a later export shows that branch again. Dates
+  given with `--since` or `--until` never set aside a turn the chat still shows. A message you
+  forgot never comes back, and one you withdrew stays withdrawn, whatever export, branch or
+  dates you import.
 - **What comes in.** The words you and the assistant said, with the original times. For
-  ChatGPT, only the branch the chat showed (an edited message leaves the old branch out). Images,
-  files, tool calls and their output, and hidden reasoning are skipped and counted. Secrets are
-  scrubbed as for live capture.
+  ChatGPT, only the branch the chat showed (an edited message leaves the old branch out), and
+  voice-mode transcripts as text. Images, files, tool calls and their output, and hidden
+  reasoning are skipped and counted; a prompt with no words (only an image, a file or a
+  recording) still opens its own turn, so its reply stays apart, but nothing is stored for it.
+  Secrets are scrubbed as for live capture, and a broken character (half of an emoji) is
+  replaced.
 - **claude-mem.** Opened read-only. Your prompts come in as yours. Its observations and session
   summaries come in as notes from claude-mem, labelled `[claude-mem observation]` and
   `[claude-mem session summary]`. A prompt NeoCore already captured from Claude Code, word
@@ -437,11 +445,16 @@ neocore import claude-mem --since 2025-01-01 --yes             # reads ~/.claude
   Recall labels it, for example `ChatGPT (imported)`. Revoke or forget it like any
   conversation; `neocore forget 'import:chatgpt:*'` removes a whole import, and forgotten
   messages stay forgotten if you import again.
+- **On a memory server.** A device connected with `neocore connect` recalls only from the
+  server, so import refuses there (`--list` still works). Run it on the server, with
+  `NEOCORE_HOME` set to the server's memory folder (`~/.neocore/server` by default) and
+  `--scope` set to a scope your keys read.
 - **No model, no network.** The import and recall make no model calls and no network calls.
   Big exports are read one conversation at a time; attachments are never opened (a 205 MB test
   export previewed in 10 s using under 40 MB of memory). If background facts are on, later syncs
   form facts from these messages a few batches at a time with your model. `--no-facts` keeps an
-  import out of that.
+  import out of that, for good. A turn that is set aside loses its facts; if it comes back, they
+  are formed again (the import says so), unless it came in with `--no-facts`.
 
 ### Check it stays local: `neocore doctor --network`
 
@@ -453,7 +466,8 @@ It makes a throwaway memory with your settings. Then it captures a turn, imports
 export and recalls a dated quote from it. Meanwhile every network call and every program start
 that Python makes in that process is blocked and counted. You should see `0 outbound connections`. If your
 relevance filter uses the hosted scorer, the check says so, because that scorer is online by
-design. This tests NeoCore's own code paths. It does not audit the whole machine or other
+design. On a device connected to a memory server it names the server and fails: each prompt
+goes there for recall. This tests NeoCore's own code paths. It does not audit the whole machine or other
 programs.
 
 ## NeoSift: the local relevance filter

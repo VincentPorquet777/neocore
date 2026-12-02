@@ -94,6 +94,23 @@ def test_recall_logs_ids_and_the_question_never_the_memory(tmp_path: Path) -> No
     dev.store.close()
 
 
+def test_imported_messages_are_labelled_by_their_source(tmp_path: Path) -> None:
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    try:
+        imported = dev.store.capture("We signed the lease in Porto.", role="user",
+                                     thread_id="import:chatgpt:abc123", turn_id="u1")
+        live = dev.store.capture("Deploy on Friday.", role="user", thread_id="claude-code:s1",
+                                 turn_id="t1")
+        assert imported and live
+        found = inspector._messages(dev, [imported, live])
+    finally:
+        dev.store.close()
+    assert (found[imported]["host"], found[imported]["host_label"],
+            found[imported]["session"]) == ("import:chatgpt", "ChatGPT (imported)", "abc123")
+    assert (found[live]["host"], found[live]["host_label"], found[live]["session"]) == (
+        "claude-code", "Claude Code", "s1")
+
+
 def test_the_derivation_tree_shows_source_facts_twins_replaced_and_briefing(
         tmp_path: Path) -> None:
     w = _world(tmp_path)
