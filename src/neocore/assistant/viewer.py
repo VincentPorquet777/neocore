@@ -289,6 +289,11 @@ summary{cursor:pointer;color:var(--c2);font-size:13.5px}
 .node{margin:8px 0}
 .node .t{word-break:break-word}
 .actions{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.actions.mini{margin:0 0 0 auto;gap:12px}
+.link{background:none;border:0;padding:2px 0;cursor:pointer;color:var(--muted);font-size:12px;text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--line)}
+.link:hover{color:var(--c2)}
+.link.danger{color:color-mix(in srgb,var(--red) 75%,var(--muted))}
+.link.danger:hover{color:var(--red)}
 .outside{padding:16px 18px}
 .outside li{margin:6px 0}
 .note{color:var(--muted);font-size:13px}
@@ -426,8 +431,9 @@ function factNode(f){
   if (f.same_claim && f.same_claim.length) sub.push(h("div",{class:"node"}, h("div",{class:"meta"},"Same claim, from other messages:"), h("div",{class:"tree"}, f.same_claim.map(factNode))));
   if (f.replaced && f.replaced.length) sub.push(h("div",{class:"node"}, h("div",{class:"meta"},"Older facts it replaced:"), h("div",{class:"tree"}, f.replaced.map(factNode))));
   return h("div",{class:"node"},
-    h("div",{class:"row"}, h("span",{class:"kind"}, f.lesson ? "Lesson" : "Fact"), pill(f.state), h("span",{class:"mono"}, f.id)),
-    f.text ? h("div",{class:"t"}, f.text) : h("div",{class:"note"}, f.note || ""), kids, sub, actions({kind:"fact", id:f.id, text:f.text, state:f.state}, true));
+    h("div",{class:"row"}, h("span",{class:"kind"}, f.lesson ? "Lesson" : "Fact"), pill(f.state), h("span",{class:"mono"}, f.id),
+      actions({kind:"fact", id:f.id, text:f.text, state:f.state}, true)),
+    f.text ? h("div",{class:"t"}, f.text) : h("div",{class:"note"}, f.note || ""), kids, sub);
 }
 
 function related(item){
@@ -441,9 +447,10 @@ function related(item){
 
 function actions(target, small){
   if (["gone","forgotten","missing"].includes(target.state)) return null;
-  return h("div",{class:"actions"},
-    target.state === "withdrawn" ? null : h("button",{class:"btn", type:"button", onclick: () => openAction("correct", target)}, small ? "Correct" : "Correct this"),
-    h("button",{class:"btn danger", type:"button", onclick: () => openAction("forget", target)}, small ? "Forget" : "Forget this"));
+  const cls = small ? "link" : "btn";
+  return h("div",{class: small ? "actions mini" : "actions"},
+    target.state === "withdrawn" ? null : h("button",{class:cls, type:"button", onclick: () => openAction("correct", target)}, small ? "Correct" : "Correct this"),
+    h("button",{class:cls + " danger", type:"button", onclick: () => openAction("forget", target)}, small ? "Forget" : "Forget this"));
 }
 
 function render(data){
