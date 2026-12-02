@@ -1062,9 +1062,19 @@ class DevMemory:
                       novelty=[{k: v for k, v in n.items() if k != "hash"} for n in novelty_log])
         digest = hashlib.sha256(rendered.encode()).hexdigest()
         grace = max(0.0, float(self.config.get("delivery_ack_grace_seconds", 3.0)))
+        from neocore.assistant import inspector as dev_inspector
+
+        supplied = dev_inspector.supplied_items(emitted)
+        if briefing and rendered:
+            supplied.insert(0, {"kind": "briefing", "id": profile_id})
         if receipt is not None:
             receipt.update(request_id=request_id, text_sha256=digest, ack_grace_seconds=grace,
-                           rendered_ids=sorted(shown))
+                           rendered_ids=sorted(shown), supplied=supplied)
+        if self.config.get("answer_log", True):
+            # Ids and the question only, for `neocore inspect` (never the memory text).
+            dev_inspector.log_answer(self.home, request_id=request_id, at=str(record["at"]),
+                                     host=host, session=exclude_session, prompt=query,
+                                     scopes=allowed, items=supplied, rendered=rendered)
         entry = {
             "host": host, "session": exclude_session, "since": since, "ids": set(shown),
             "hashes": {_short(h) for item in emitted for h in item["span_hashes"]},

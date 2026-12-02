@@ -22,6 +22,9 @@
     neocore hygiene [--apply]       duplicates, clashing numbers, overlapping rules (no model)
     neocore correct ID [--to TEXT] [--apply]   what rests on a fact or message, then fix it
     neocore valid FACT [--from DATE] [--until DATE] [--clear]   when a fact holds
+    neocore inspect [QUESTION | last | ANSWER_ID] [--list] [--json]   why it said that (no model)
+    neocore inspect --correct ID --to TEXT | --forget ID --reason R [--apply]  fix it + receipt
+    neocore viewer [--no-open]      the same as a page on this computer only (127.0.0.1, token)
     neocore connect --url URL --key-file FILE [--ssh HOST --socket PATH] [--tools-only]
     neocore disconnect
     neocore server init | serve | keys | scopes | audit | export | forget  (shared memory)
@@ -714,17 +717,34 @@ def sift(args: argparse.Namespace) -> None:
 
 
 def forget(args: argparse.Namespace) -> None:
-    store = memory.DevMemory().store
-    rows = store.rows("SELECT evidence_id FROM evidence WHERE thread_id=?", (args.conversation,))
-    for row in rows:
-        store.forget(str(row["evidence_id"]), reason=args.reason or "forgotten by the user")
-    memory.DevMemory().recall_engine.refresh()
-    from neocore.assistant import changes
+    from neocore.assistant import changes, inspector
 
+    dev = inspector.open_memory(memory.HOME)
+    store = dev.store
+    rows = store.rows("SELECT evidence_id,content FROM evidence WHERE thread_id=?",
+                      (args.conversation,))
+    ids = [str(row["evidence_id"]) for row in rows]
+    # What was derived from these messages goes with them (``inspector.cascade``): the facts
+    # citing them, the same claim formed elsewhere, briefings, date ranges and local copies.
+    facts = inspector._facts_citing(dev, ids)
+    texts = [str(row["content"]) for row in rows] + [
+        str(r["text"]) for r in store.rows("SELECT text FROM recall_facts WHERE fact_id IN "
+                                           "(SELECT value FROM json_each(?))",
+                                           (json.dumps(facts),))]
+    for evidence_id in ids:
+        store.forget(evidence_id, reason=args.reason or "forgotten by the user")
+    dev.recall_engine.refresh()
+    dev.recall_engine.delete_facts(facts)
+    extra = inspector.cascade(dev, facts)
+    gone = set(facts) | set(extra["same_claim"])
+    inspector._drop_dates(dev.home, gone)
+    inspector.scrub_copies(dev.home, set(ids) | gone, texts)
+    store.close()
     changes.log(memory.HOME, {"what": "forget", "by": "cli", "messages": len(rows),
-                              "conversation": args.conversation,
+                              "facts": len(gone), "conversation": args.conversation,
                               "note": "undo copies deleted with it"})
-    print(f"forgot {len(rows)} messages of {args.conversation}")
+    print(f"forgot {len(rows)} messages of {args.conversation}"
+          + (f" and {len(gone)} facts built on them" if gone else ""))
 
 
 def changes_command(argv: list[str]) -> None:
@@ -850,6 +870,205 @@ def correct_command(argv: list[str]) -> None:
               + " to correct it; `neocore undo` takes it back.")
 
 
+def _tree_lines(node: dict[str, Any], indent: str = "  ") -> list[str]:
+    """One supplied item and what was built on it, as plain text."""
+    out: list[str] = []
+
+    def short(text: str, size: int = 160) -> str:
+        text = " ".join(str(text).split())
+        return text if len(text) <= size else text[: size - 1] + "…"
+
+    def fact(f: dict[str, Any], pad: str) -> None:
+        out.append(f"{pad}fact {f['id']} [{f['state']}] {short(f.get('text') or f.get('note', ''))}")
+        if f.get("sources"):
+            out.append(pad + "  from " + ", ".join(
+                s["id"] + ("" if s.get("state") in (None, "active") else f" ({s['state']})")
+                for s in f["sources"]))
+        if f.get("sleep"):
+            out.append(f"{pad}  sleep: {f['sleep']['status']} {f['sleep'].get('by', '')}".rstrip())
+        if f.get("holds"):
+            out.append(f"{pad}  holds: {json.dumps(f['holds'])}")
+        for twin in f.get("same_claim") or []:
+            out.append(f"{pad}  same claim: {twin['id']} [{twin['state']}] {short(twin['text'], 120)}")
+        for older in f.get("replaced") or []:
+            out.append(f"{pad}  replaced: {older['id']} [{older['state']}] {short(older['text'], 120)}")
+        for key in f.get("briefings") or []:
+            out.append(f"{pad}  briefing: {key}")
+
+    kind = node["kind"]
+    if kind == "excerpt":
+        src = node.get("source") or {}
+        where = " · ".join(x for x in (src.get("host_label") or src.get("host"), src.get("project"),
+                                       str(src.get("at") or "")[:16], src.get("conversation")) if x)
+        out.append(f"message {node['id']} [{node['state']}] {where}")
+        if node.get("text"):
+            out.append(f"{indent}\"{short(node['text'], 240)}\"")
+        for f in node.get("facts") or []:
+            fact(f, indent)
+        for key in node.get("briefings") or []:
+            out.append(f"{indent}briefing: {key}")
+    elif kind == "fact":
+        fact(node, "")
+        for s in node.get("sources") or []:
+            out.append(f"{indent}message {s['id']} [{s.get('state')}] "
+                       f"{s.get('host_label') or ''} {str(s.get('at') or '')[:16]}: "
+                       f"\"{short(s.get('text', ''), 200)}\"")
+        for sib in node.get("siblings") or []:
+            out.append(f"{indent}also from these messages: {sib['id']} [{sib['state']}] "
+                       f"{short(sib['text'], 120)}")
+    else:
+        out.append(f"briefing {node['id']} [{node['state']}] built from {node['facts_used']} facts")
+    for rule in node.get("learnt_rules") or []:
+        out.append(f"{indent}learnt rule (same conversation, review): {rule['id']} {short(rule['rule'], 120)}")
+    for record in node.get("why_records") or []:
+        out.append(f"{indent}why record (similar wording, review): {record['id']} "
+                   f"{short(record['change'], 120)}")
+    return out
+
+
+def _loaded_embedder(home: Path) -> Any:
+    loaded = memory.DevMemory(home)
+    loaded.store.close()
+    return loaded.recall_engine.embedder
+
+
+def inspect_command(argv: list[str], *, viewer: bool = False) -> None:
+    """``neocore inspect [QUESTION | --answer ID|last] [--json]``, its correct/forget, and the
+    local page (``--serve`` or ``neocore viewer``). No model is called."""
+    from neocore.assistant import inspector
+
+    parser = argparse.ArgumentParser(
+        prog="neocore viewer" if viewer else "neocore inspect",
+        description="What NeoCore supplied to your assistant and where each piece came from. "
+                    "No model is called.")
+    parser.add_argument("question", nargs="?", default="",
+                        help="recall this now, or `last`, or an answer id from --list")
+    parser.add_argument("--answer", default="", help="an answer id from --list, or last")
+    parser.add_argument("--list", action="store_true", help="recent answers that supplied memory")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--scope", action="append", default=None,
+                        help="scopes to recall from (default internal); repeat for more")
+    parser.add_argument("--correct", metavar="ID", default="", help="a fact or message id")
+    parser.add_argument("--forget", metavar="ID", default="",
+                        help="a fact or message id: deleted for good with what rests on it")
+    parser.add_argument("--to", default="", help="with --correct: what is true instead")
+    parser.add_argument("--reason", default="")
+    parser.add_argument("--keep-sources", action="store_true",
+                        help="for a fact: leave the messages it came from in memory")
+    parser.add_argument("--apply", action="store_true",
+                        help="make the change; without it, only show what would change")
+    parser.add_argument("--serve", action="store_true", help="open the local page instead")
+    parser.add_argument("--no-open", action="store_true", help="print the address only")
+    args = parser.parse_args(argv)
+    scopes = sorted(set(args.scope or [memory.SCOPE]))
+    home = memory.HOME
+    if viewer or args.serve:
+        from neocore.assistant import viewer as page
+
+        page.main(home, scopes=scopes, open_browser=not args.no_open,
+                  embedder=_loaded_embedder(home))
+        return
+    if args.list:
+        rows = inspector.answers(home, limit=30)
+        if args.json:
+            print(json.dumps(rows, indent=1, ensure_ascii=False))
+            return
+        for row in rows:
+            prompt = "(question removed)" if row.get("prompt_forgotten") else row.get("prompt", "")
+            print(f"{row['id']}  {str(row.get('at', ''))[:16]}  {row.get('host', '')}  "
+                  f"{len(row['items'])} items  {' '.join(str(prompt).split())[:90]}")
+        if not rows:
+            print("No answers logged yet (they appear after your next prompt).")
+        return
+    action, ident = ("correct", args.correct) if args.correct else ("forget", args.forget)
+    ref = args.answer or (args.question if args.question == "last" else "")
+    if not ref and args.question and inspector.answer(home, args.question) is not None \
+            and len(args.question) >= 8 and " " not in args.question:
+        ref = args.question  # an answer id given as the argument
+    question = "" if ref else args.question
+    # The embedder only for a recall (a question, or the receipt of a change).
+    embedder = _loaded_embedder(home) if question or (ident and args.apply) else None
+    dev = inspector.open_memory(home, embedder)
+    try:
+        if ident:
+            if not args.apply:
+                result: Any = inspector.plan(dev, action, ident, sources=not args.keep_sources)
+            else:
+                if not question and ref:
+                    found = inspector.answer(home, ref)
+                    question = str((found or {}).get("prompt") or "")
+                result = inspector.apply(home, action, ident, to=args.to, reason=args.reason,
+                                         sources=not args.keep_sources, question=question,
+                                         scopes=scopes, embedder=embedder, memory=dev)
+        else:
+            if not ref and not question:
+                ref = "last"
+            result = inspector.inspect(dev, question=question, ref=ref, scopes=scopes,
+                                       embedder=embedder)
+    except KeyError as missing:
+        sys.exit(f"not found: {missing.args[0] if missing.args else ''} "
+                 "(`neocore inspect --list` shows recent answers)")
+    except ValueError as error:
+        sys.exit(str(error))
+    finally:
+        dev.store.close()
+    if args.json:
+        print(json.dumps(result, indent=1, ensure_ascii=False))
+        return
+    if ident and not args.apply:
+        verb = "withdraw" if action == "correct" else "forget for good"
+        print(f"{action} {ident}: nothing changed yet. This would {verb}:")
+        for m in result["messages"]:
+            print(f"  message {m['id']}: {' '.join(m['text'].split())[:140]}")
+        for f in result["facts"]:
+            print(f"  fact {f['id']}: {f['text'][:140]}"
+                  + ("  (other messages also support it)" if f.get("other_sources") else ""))
+        for f in result["same_claim"]:
+            print(f"  same claim {f['id']}: {f['text'][:140]}")
+        for key in result["briefings"]:
+            print(f"  briefing {key} (written again at the next sync)")
+        for item in result["review"]:
+            print(f"  review: {item['why']}: "
+                  + ", ".join(item.get("ids") or item.get("messages") or [item.get("id", "")]))
+        print("\nAdd --apply" + (' --to "what is true"' if action == "correct" else "")
+              + " to make it. " + ("`neocore undo` takes a correction back."
+                                   if action == "correct" else "Forget cannot be undone."))
+        return
+    if ident:
+        change = result["change"]
+        print(f"{action}: done, no model called.")
+        for key in ("withdrawn_messages", "forgotten_messages", "withdrawn_facts", "same_claim",
+                    "briefings_removed"):
+            if change.get(key):
+                print(f"  {key.replace('_', ' ')}: {', '.join(change[key])}")
+        if change.get("correction"):
+            print(f"  correction saved as {change['correction']['fact']}")
+        print(f"  undo: {change.get('undo') or 'none'}")
+        check = result.get("check")
+        if check:
+            print(f"\nReceipt (memory reopened, index brought up to date, recalled again): "
+                  f"{'it holds' if check['holds'] else 'NOT YET'}")
+            print(f"  before: {len(result['before']['ids'])} items, after: "
+                  f"{len(result['after']['ids'])} items")
+            for key in ("removed", "added", "came_back", "wording_still_delivered"):
+                if check.get(key):
+                    print(f"  {key.replace('_', ' ')}: {check[key]}")
+        else:
+            print("\nNo question given, so no before/after receipt (add a question).")
+    else:
+        head = result["answer"]
+        label = "logged answer " + str(head.get("id")) if result["source"] == "logged" \
+            else "fresh recall (as a new chat would get it now)"
+        print(f"{label}: {result['question'][:200]}")
+        print(f"{len(result['supplied'])} item(s) supplied, 0 model calls\n")
+        for node in result["supplied"]:
+            print("\n".join(_tree_lines(node)))
+            print()
+    print("Not verified (outside NeoCore):")
+    for item in result["outside"]:
+        print(f"  {item['what']}: {item['detail']}")
+
+
 def valid_command(argv: list[str]) -> None:
     """``neocore valid FACT [--from DATE] [--until DATE] [--clear]``: when a fact holds."""
     from neocore.assistant import changes, validity
@@ -935,6 +1154,9 @@ def main(argv: list[str] | None = None) -> None:
         return
     if argv[:1] == ["valid"]:
         valid_command(argv[1:])
+        return
+    if argv[:1] in (["inspect"], ["viewer"]):
+        inspect_command(argv[1:], viewer=argv[0] == "viewer")
         return
     if argv[:1] == ["prefs"]:
         prefs_command(argv[1:] or ["list"])

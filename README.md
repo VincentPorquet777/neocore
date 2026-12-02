@@ -302,6 +302,39 @@ the value check would have caught 6; lowering its threshold to catch 33 mostly f
 projects that happen to carry different version numbers. So it is a free safety net, strict on
 purpose, for memories without sleep; it does not replace sleep.
 
+## Why did my assistant still say that? `neocore inspect`
+
+```bash
+neocore inspect last                     # what the last answer was given, and where each piece came from
+neocore inspect "which port does the memory server use"   # a fresh recall, as a new chat gets it
+neocore inspect --list                   # recent answers that were given memory
+neocore inspect --correct MESSAGE_OR_FACT --to "It listens on 8795." --apply "QUESTION"
+neocore inspect --forget MESSAGE_OR_FACT --reason "wrong" --apply "QUESTION"
+neocore viewer                           # the same as a page, on this computer only
+```
+
+No model is called by any of it. Each recall notes the question and the ids it supplied in
+`answers.jsonl` (never the memory text; `"answer_log": false` in `config.json` turns it off).
+`inspect` shows each supplied message with its chat, assistant, project and date, then what
+was built on it: the facts formed from it, the same claim formed again from other chats, the
+facts it replaced, the briefing using it, date ranges, learnt rules and why records. `--json`
+prints all of it.
+
+Correct and forget cascade through everything derived. Every fact citing the message is
+withdrawn, including facts other messages also support (the safe choice: they are listed for
+review instead of kept with a citation missing). The same claim formed elsewhere goes too, the
+older facts it replaced point at the correction, and briefings built on it are removed until the
+next sync. Without `--apply` you see the plan; with it you get a receipt: the question recalled
+before, then again from a reopened memory with its index brought up to date, and "it holds"
+only if nothing withdrawn and none of its wording comes back. A correction is undoable
+(`neocore undo`); forget is permanent and also clears local copies quoting the text (pending
+checks, the opt-in NeoSift queue, the answers log, learnt-rule quotes).
+
+`neocore viewer` serves the page on 127.0.0.1 at a random port with a token made for that run,
+refuses requests without it, loads nothing from the internet and stops after 30 idle minutes.
+It cannot verify what lives outside NeoCore and says so: chats that already received the text,
+summaries a host keeps itself (Hermes), and exports or backups made earlier.
+
 ## When a fact holds
 
 Every fact has a range: from the day it happened until the day a newer fact replaced it, or
