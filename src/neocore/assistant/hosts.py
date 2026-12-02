@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -44,13 +45,19 @@ EVENTS: dict[str, dict[str, Any]] = {
 }
 
 
-def _project(fields: dict[str, Any], event: dict[str, Any]) -> str:
+_SLASHED_DRIVE = re.compile(r"^/([A-Za-z]:[/\\])")
+
+
+def _project(fields: dict[str, Any], event: dict[str, Any], *, fallback: bool = True) -> str:
+    """The workspace the event names; else this process's cwd (``fallback``), or "". Cursor sends
+    Windows folders as ``/c:/Users/...``: the slash before the drive is dropped."""
     project = _first(event, *fields["project"])
     if not project:
         roots = event.get("workspace_roots")
         if isinstance(roots, list) and roots and isinstance(roots[0], str):
             project = roots[0]
-    return project or os.getcwd()
+    project = _SLASHED_DRIVE.sub(r"\1", project)
+    return project or (os.getcwd() if fallback else "")
 
 
 def prompt_hook(host: str, event: dict[str, Any]) -> dict[str, Any] | None:
@@ -93,8 +100,10 @@ def reply_hook(host: str, event: dict[str, Any]) -> bool:
     if not (session and reply):
         return False
     prompt = _first(event, *fields["prompt"]) or None
+    # A prompt held from the prompt event keeps the workspace that event named; the reply event
+    # may name none, and this hook's own cwd is not the user's project.
     kept = spool.save_turn(memory.HOME, host, session, reply, user=prompt,
-                           project=_project(fields, event))
+                           project=_project(fields, event, fallback=prompt is not None))
     if kept:
         memory.claude_stop_hook()  # the same detached sync (or upload) as Claude Code's Stop
     return kept

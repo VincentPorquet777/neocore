@@ -52,8 +52,8 @@ def hold_prompt(home: Path, host: str, session: str, prompt: str, project: str =
 
 def save_turn(home: Path, host: str, session: str, assistant: str, *, user: str | None = None,
               project: str = "", turn_id: str = "") -> bool:
-    """Append one finished turn. ``user`` None: the prompt held by ``hold_prompt``. False when
-    there is no reply or no prompt to pair it with."""
+    """Append one finished turn. ``user`` None: the prompt held by ``hold_prompt``, whose project
+    wins over ``project``. False when there is no reply or no prompt to pair it with."""
     path = path_for(home, host, session)
     held_path = path.with_suffix(".prompt")
     held: dict[str, Any] = {}
@@ -68,7 +68,7 @@ def save_turn(home: Path, host: str, session: str, assistant: str, *, user: str 
     at = str(held.get("at") or _now())
     record = {"session": session, "turn": turn_id or hashlib.sha256(
                   f"{session}\n{at}\n{user}".encode()).hexdigest()[:24],
-              "at": at, "project": project or str(held.get("project") or ""),
+              "at": at, "project": str(held.get("project") or "") or project,
               "user": user, "assistant": assistant}
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:

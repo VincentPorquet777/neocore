@@ -504,7 +504,7 @@ to pick, `--tools none` to skip). Each gets what its own hooks allow:
 | Tool | Memory tools (MCP) | Recall with every prompt | Turns kept in the memory |
 |---|---|---|---|
 | Gemini CLI | yes | yes (`BeforeAgent` hook) | yes (`AfterAgent` hook) |
-| Cursor | yes | no: its prompt hook cannot add text, so the agent searches | yes |
+| Cursor (Grok Build) | yes | no: its prompt hook cannot add text, so the agent searches | yes |
 | GitHub Copilot CLI | yes | no: its prompt hook cannot add text | not yet |
 | opencode | yes | not yet | not yet |
 
@@ -623,8 +623,9 @@ NeoCore 0.3 is beta.
 - **Windows, macOS and Linux.** The daemon and hooks are developed on Windows and use only the
   standard library elsewhere. Please report issues.
 - **Gemini CLI, Cursor, Copilot CLI and opencode are new (0.3.6).** Gemini CLI, Copilot CLI and
-  opencode were each checked to load NeoCore's memory tools from what setup writes; Cursor's
-  setup follows its documentation. The hooks are tested with the inputs each tool documents.
+  opencode were each checked to load NeoCore's memory tools from what setup writes. Cursor (now
+  also called Grok Build) was checked live on Windows: its hooks kept a chat, and a fresh chat
+  found it with `neocore_search`. The hooks are tested with the inputs each tool documents.
   Long daily use so far is on Claude Code, Codex and Hermes.
 
 ## License
