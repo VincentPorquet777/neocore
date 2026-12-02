@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS branch_status (
 
 CONVERSATION = "conversation"
 SPEAKERS = {"user": "User", "assistant": "Assistant"}
+FULL_TEXT = ("evidence_fts", "recall_spans_fts", "recall_facts_fts")  # merged after a forget
 
 
 def _now() -> str:
@@ -147,6 +148,8 @@ class Store:
         if self.path != ":memory:":
             self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA busy_timeout=30000")
+        # What is deleted is overwritten, not left in the file's free space: forget means gone.
+        self._connection.execute("PRAGMA secure_delete=ON")
         with self.connection() as connection:
             connection.executescript(_SCHEMA)
 
@@ -301,6 +304,23 @@ class Store:
             import shutil
 
             shutil.rmtree(Path(self.path).parent / "undo", ignore_errors=True)
+
+    def settle_erasure(self) -> None:
+        """After forgetting, once per batch: merge each full-text index (a deleted row's words
+        otherwise stay in an old index segment until a merge happens to rewrite it) and empty
+        the write-ahead log into the file, so older copies of a page are not left in the log.
+        With ``secure_delete`` the freed space is overwritten. Best effort while another
+        connection is reading: its pages wait for the next checkpoint."""
+        with self._lock:
+            tables = {str(r[0]) for r in self._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        with self.connection() as db:
+            for table in FULL_TEXT:
+                if table in tables:
+                    db.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
+        if self.path != ":memory:":
+            with self._lock:
+                self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
 
     def state(self, evidence_id: str) -> str:
         found = self.rows(

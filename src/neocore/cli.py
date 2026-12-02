@@ -729,43 +729,72 @@ def sift(args: argparse.Namespace) -> None:
 
 
 def forget(args: argparse.Namespace) -> None:
-    from neocore.assistant import changes, inspector
+    """``neocore forget CONVERSATION [--dry-run]``: the messages and everything built on them,
+    for good (``inspector.forget_for_good``), saying what goes from other conversations."""
+    from neocore.assistant import inspector
 
+    dry = bool(getattr(args, "dry_run", False))
     if args.conversation.endswith("*"):
         # Every conversation starting so, e.g. 'import:chatgpt:*'; a host at least.
         prefix = args.conversation[:-1]
         if ":" not in prefix:
             sys.exit("a wildcard needs a host or source first, e.g. 'import:chatgpt:*'")
     dev = inspector.open_memory(memory.HOME)
-    store = dev.store
-    if args.conversation.endswith("*"):
-        rows = store.rows("SELECT evidence_id,content FROM evidence WHERE substr(thread_id,1,?)=?",
-                          (len(prefix), prefix))
-    else:
-        rows = store.rows("SELECT evidence_id,content FROM evidence WHERE thread_id=?",
-                          (args.conversation,))
-    ids = [str(row["evidence_id"]) for row in rows]
-    # What was derived from these messages goes with them (``inspector.cascade``): the facts
-    # citing them, the same claim formed elsewhere, briefings, date ranges and local copies.
-    facts = inspector._facts_citing(dev, ids)
-    texts = [str(row["content"]) for row in rows] + [
-        str(r["text"]) for r in store.rows("SELECT text FROM recall_facts WHERE fact_id IN "
-                                           "(SELECT value FROM json_each(?))",
-                                           (json.dumps(facts),))]
-    for evidence_id in ids:
-        store.forget(evidence_id, reason=args.reason or "forgotten by the user")
-    dev.recall_engine.refresh()
-    dev.recall_engine.delete_facts(facts)
-    extra = inspector.cascade(dev, facts)
-    gone = set(facts) | set(extra["same_claim"])
-    inspector._drop_dates(dev.home, gone)
-    inspector.scrub_copies(dev.home, set(ids) | gone, texts)
-    store.close()
-    changes.log(memory.HOME, {"what": "forget", "by": "cli", "messages": len(rows),
-                              "facts": len(gone), "conversation": args.conversation,
-                              "note": "undo copies deleted with it"})
-    print(f"forgot {len(rows)} messages of {args.conversation}"
-          + (f" and {len(gone)} facts built on them" if gone else ""))
+    try:
+        if not dry:
+            stopped = inspector.finish_forget(dev)
+            if stopped:
+                print(f"finished an earlier forget that had stopped part way "
+                      f"({len(stopped['messages'])} messages)")
+        if args.conversation.endswith("*"):
+            rows = dev.store.rows("SELECT evidence_id,thread_id FROM evidence WHERE "
+                                  "substr(thread_id,1,?)=?", (len(prefix), prefix))
+        else:
+            rows = dev.store.rows("SELECT evidence_id,thread_id FROM evidence WHERE thread_id=?",
+                                  (args.conversation,))
+        ids = [str(row["evidence_id"]) for row in rows]
+        conversations = sorted({str(row["thread_id"]) for row in rows})
+        if not ids:
+            print(f"no messages of {args.conversation} in memory: nothing to forget")
+            return
+        if dry:
+            planned = inspector.forget_plan(dev, ids)
+            print(f"dry run, nothing changed. This would forget for good {len(ids)} messages of "
+                  f"{args.conversation} and {len(planned['facts'])} facts built on them.")
+            _same_claim_lines(planned["same_claim"])
+            for key in planned["briefings"]:
+                print(f"  briefing {key} removed (written again at the next sync)")
+            if planned["replaced"]:
+                print("  to review: facts they had replaced, with nothing replacing them now: "
+                      + ", ".join(planned["replaced"]))
+            return
+        # What was derived from these messages goes with them: the facts citing them, the same
+        # claim formed elsewhere, briefings, date ranges and local copies.
+        done = inspector.forget_for_good(
+            dev, ids, why=args.reason or "forgotten by the user", what="forget", by="cli",
+            conversations=conversations, log={"conversation": args.conversation})
+    finally:
+        dev.store.close()
+    print(f"forgot {len(ids)} messages of {args.conversation}"
+          + (f" and {len(done['facts'])} facts built on them" if done["facts"] else ""))
+    _same_claim_lines(done["same_claim"], undo=done["undo"])
+
+
+def _same_claim_lines(same: list[dict[str, Any]], undo: str | None = None) -> None:
+    """The same claim formed in conversations that were not forgotten: never deleted silently."""
+    if not same:
+        return
+    print(f"  {'also deleted' if undo is not None else 'also deletes'}: the same claim formed in "
+          f"other conversations ({len(same)}), since sleep judged it a duplicate:")
+    for fact in same:
+        text = " ".join(str(fact.get("text") or "").split())
+        print(f"    fact {fact['id']} from {', '.join(fact['conversations']) or 'unknown'}: "
+              f"{text[:120]}")
+    if undo:
+        print(f"  `neocore undo {undo}` brings those back (the forgotten messages cannot "
+              "come back)")
+    elif undo is None:
+        print("  `neocore undo` can bring those back afterwards; the messages cannot come back.")
 
 
 def changes_command(argv: list[str]) -> None:
@@ -938,9 +967,13 @@ def _tree_lines(node: dict[str, Any], indent: str = "  ") -> list[str]:
             out.append(f"{indent}also from these messages: {sib['id']} [{sib['state']}] "
                        f"{short(sib['text'], 120)}")
     else:
-        out.append(f"briefing {node['id']} [{node['state']}] built from {node['facts_used']} facts")
+        out.append(f"briefing {node['id']} [{node['state']}] built from {node['facts_used']} facts"
+                   + (f", written {str(node['written_at'])[:16]}" if node.get("written_at") else ""))
+        if node.get("changed_since"):
+            out.append(f"{indent}changed since this answer: shown as it is now, not as it was sent")
+    label = "sent with the briefing" if kind == "briefing" else "same conversation, review"
     for rule in node.get("learnt_rules") or []:
-        out.append(f"{indent}learnt rule (same conversation, review): {rule['id']} {short(rule['rule'], 120)}")
+        out.append(f"{indent}learnt rule ({label}): {rule['id']} {short(rule['rule'], 120)}")
     for record in node.get("why_records") or []:
         out.append(f"{indent}why record (similar wording, review): {record['id']} "
                    f"{short(record['change'], 120)}")
@@ -1065,13 +1098,17 @@ def inspect_command(argv: list[str], *, viewer: bool = False) -> None:
         if change.get("correction"):
             print(f"  correction saved as {change['correction']['fact']}")
         print(f"  undo: {change.get('undo') or 'none'}")
+        if change.get("same_claim_undo"):
+            print(f"  the same claim from other conversations: `neocore undo "
+                  f"{change['same_claim_undo']}` brings it back")
         check = result.get("check")
         if check:
             print(f"\nReceipt (memory reopened, index brought up to date, recalled again): "
                   f"{'it holds' if check['holds'] else 'NOT YET'}")
             print(f"  before: {len(result['before']['ids'])} items, after: "
                   f"{len(result['after']['ids'])} items")
-            for key in ("removed", "added", "came_back", "wording_still_delivered"):
+            for key in ("removed", "added", "came_back", "wording_still_delivered",
+                        "sources_still_supplied"):
                 if check.get(key):
                     print(f"  {key.replace('_', ' ')}: {check[key]}")
         else:
@@ -1279,6 +1316,9 @@ def main(argv: list[str] | None = None) -> None:
     one.add_argument("conversation", help="thread id, e.g. claude-code:<session id>, or "
                                           "'import:chatgpt:*' for a whole import")
     one.add_argument("--reason", default="")
+    one.add_argument("--dry-run", action="store_true",
+                     help="list what would be deleted (with the same claim formed in other "
+                          "conversations) and change nothing")
     args = parser.parse_args(argv)
     own[args.command](args)
 

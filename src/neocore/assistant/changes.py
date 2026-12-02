@@ -123,6 +123,27 @@ def run(memory: Any, what: str, by: str = "neocore") -> Iterator[dict[str, Any]]
             _prune(home)
 
 
+def keep_facts(home: Path, facts_back: list[dict[str, Any]]) -> str:
+    """An undo for facts deleted outside a run: forget's cascade to the same claim formed from
+    messages that stay. ``undo`` puts them back; nothing else. Returns the run id, or ""."""
+    if not facts_back:
+        return ""
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f") + "-" + uuid.uuid4().hex[:6]
+    folder = home / UNDO / run_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "run.json").write_text(json.dumps(
+        {"run": run_id, "facts": [], "files": [], "absent": [], "withdrawn": [],
+         "facts_back": facts_back, "withdraw_on_undo": []}), encoding="utf-8")
+    _prune(home)
+    return run_id
+
+
+def drop_undo(home: Path) -> None:
+    """Every undo copy goes (a copy may hold text derived from what is being forgotten), as
+    ``Store.forget`` does."""
+    shutil.rmtree(home / UNDO, ignore_errors=True)
+
+
 def _prune(home: Path) -> None:
     runs = sorted(p for p in (home / UNDO).iterdir() if p.is_dir()) if (home / UNDO).is_dir() \
         else []
@@ -179,6 +200,8 @@ def undo(memory: Any, run_id: str) -> dict[str, Any]:
     result = {"what": "undo", "run": run_id, "facts_deleted": deleted,
               "files_restored": target["files"]}
     if withdrawn:
-        result.update(messages_restored=len(withdrawn), facts_restored=back)
+        result.update(messages_restored=len(withdrawn))
+    if withdrawn or back:
+        result.update(facts_restored=back)
     log(home, result)
     return result

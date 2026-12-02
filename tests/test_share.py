@@ -49,7 +49,9 @@ def test_shared_rows_hold_the_prompt_and_offered_memories_redacted(
     assert "sk-or-v1-abcdef" not in rows[0]["prompt"] and "[REDACTED]" in rows[0]["prompt"]
     assert any("nightly at 2am" in i["text"] for i in rows[0]["items"])
     assert rows[0]["scorer"] == "none" and "score" not in rows[0]["items"][0]
-    assert set(rows[0]) == {"at", "prompt", "user_before", "reply_before_end", "scorer", "items"}
+    assert set(rows[0]) == {"at", "prompt", "user_before", "reply_before_end", "scorer", "items",
+                            "local"}  # "local" never leaves this computer (send strips it)
+    assert rows[0]["local"]["ids"]
 
     monkeypatch.setattr(share, "ROWS_PER_DAY", 1)
     memory.recall("when does the Xero sync run again?")

@@ -1,0 +1,301 @@
+"""Forget really forgets: learnt-rule quotes, the NeoSift share queue, pending checks and the
+memory file's freed pages; a forget that stops part way is finished by the next one; the same
+claim formed elsewhere is listed, can be previewed and undone; a correction that cannot be
+stored changes nothing; and a receipt never says "it holds" while the claim is still supplied.
+No model call."""
+
+from __future__ import annotations
+
+import json
+import time
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+
+from neocore import cli
+from neocore.assistant import changes, hygiene, inspector, memory, prefs, share
+from tests.test_inspector import QUESTION, RIGHT, _ids, _world
+from tests.test_share import _Server
+
+
+def _cli_forget(home: Path, monkeypatch: pytest.MonkeyPatch, conversation: str, *,
+                dry_run: bool = False) -> None:
+    monkeypatch.setattr(memory, "HOME", home)
+    cli.forget(Namespace(conversation=conversation, reason="wrong", dry_run=dry_run))
+
+
+def _fact_ids(home: Path, ids: list[str]) -> set[str]:
+    dev = inspector.open_memory(home)
+    try:
+        return {str(r["fact_id"]) for r in dev.store.rows(
+            "SELECT fact_id FROM recall_facts WHERE fact_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),))}
+    finally:
+        dev.store.close()
+
+
+def test_learnt_rule_quotes_and_their_log_forget_the_words(tmp_path: Path) -> None:
+    """Finding 1: a rule's quote taken from the middle of a forgotten message, in other chats."""
+    w = _world(tmp_path)
+    for chat in ("claude-code:c1", "claude-code:c2"):
+        prefs.record(tmp_path, "correction", "memory server port", rule="Check the port first.",
+                     quote="listens on port 8793. Restart it", conversation=chat)
+        prefs.record(tmp_path, "correction", "package manager", rule="Use pnpm.",
+                     quote="always use pnpm instead of npm in this repo", conversation=chat)
+    receipt = inspector.apply(tmp_path, "forget", w["wrong"], reason="wrong port")
+    for name in (prefs.FILE, prefs.LOG):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "8793" not in text and "always use pnpm instead of npm" in text
+    assert receipt["change"]["copies_scrubbed"]["learnt_rule_quotes"] == 3  # 2 signals, 1 rule
+    assert receipt["change"]["copies_scrubbed"]["learnt_rule_log"] == 2
+    assert {p["rule"] for p in prefs.active(tmp_path, ["internal"])} == {
+        "Use pnpm.", "Check the port first."}  # the rules stay; only the quoted words go
+
+
+def _share_world(home: Path) -> dict[str, str]:
+    dev = memory.DevMemory(home, embedder=None)
+    dev.capture(memory.Turn("codex", "s5", "t5", "/work/app", "2026-11-14T09:00:00Z",
+                            "Where is the staging database now?",
+                            "Yesterday I moved the staging database to host db-7.\n"
+                            "The old host db-3 is retired.\n"
+                            "Backups now run from db-7 every night at 3am."))
+    ids = _ids(dev, "codex:s5")
+    dev.store.close()
+    return ids
+
+
+def _row(prompt: str, item: str, local: dict[str, object] | None = None) -> dict[str, object]:
+    row: dict[str, object] = {"at": "2026-11-14T10:00:00Z", "prompt": prompt, "user_before": "",
+                              "reply_before_end": "", "scorer": "none",
+                              "items": [{"kind": "excerpt", "text": item}]}
+    return {**row, "local": local} if local is not None else row
+
+
+def test_share_queue_rows_go_by_ids_or_wording_and_unrelated_rows_stay(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding 2: both queue files; ids first, wording (date notes, reordered lines) for rows
+    queued before rows carried ids; an unrelated row stays byte for byte; send strips ``local``.
+    """
+    ids = _share_world(tmp_path)
+    folder = share.folder(tmp_path)
+    folder.mkdir()
+    reordered = ("The old host db-3 is retired. [= 13 Nov 2026]\n"
+                 "Yesterday I moved the staging database to host db-7. [= 13 Nov 2026]")
+    unrelated = json.dumps(_row("how do I rotate the API logs on the web server",
+                                "Logs rotate weekly on the web server."), separators=(",", ":"))
+    (folder / "queue.sending").write_text(
+        json.dumps(_row("which host is staging on these days", reordered)) + "\n"
+        + unrelated + "\n", encoding="utf-8")
+    kept_local = json.dumps(_row("how often do the web server logs rotate again",
+                                 "Logs rotate weekly on the web server.",
+                                 {"conversation": "codex:s9", "ids": ["other"]}))
+    (folder / "queue.jsonl").write_text(
+        json.dumps(_row("what changed on staging this week", "db notes",
+                        {"conversation": "codex:s8", "ids": [ids["assistant"]]})) + "\n"
+        + json.dumps(_row("tell me about staging", "notes",
+                          {"conversation": "codex:s5", "ids": []})) + "\n"
+        + kept_local + "\n", encoding="utf-8")
+
+    _cli_forget(tmp_path, monkeypatch, "codex:s5")
+    sending = (folder / "queue.sending").read_text(encoding="utf-8")
+    queued = (folder / "queue.jsonl").read_text(encoding="utf-8")
+    assert "db-7" not in sending and "db-7" not in queued and "db notes" not in queued
+    assert sending.splitlines() == [unrelated] and queued.splitlines() == [kept_local]
+
+    server = _Server()
+    assert share.send(tmp_path, force=True, opener=server) == {"sent": 1}
+    assert share.send(tmp_path, force=True, opener=server) == {"sent": 1}
+    sent = server.rows()
+    assert len(sent) == 2 and not any("local" in row for row in sent)
+
+
+def test_a_pending_prompt_goes_only_from_its_own_conversation(tmp_path: Path) -> None:
+    """Finding 5: a short forgotten message quoted by a prompt in its own chat goes; the same
+    five words asked in another chat are not a quote of it."""
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s7", "t7", "/work/app", "2026-11-14T09:00:00Z",
+                            "Deploy the billing worker now", "Deploying the billing worker."))
+    user = _ids(dev, "codex:s7")["user"]
+    dev.store.close()
+    rows = [{"at": "2026-11-14T09:00:01Z", "host": "codex", "session": session,
+             "prompt": "Deploy the billing worker now", "ids": ["other"], "kinds": ["fact"],
+             "texts": ["Workers deploy from the main branch."]} for session in ("s7", "s8")]
+    (tmp_path / "pending.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows),
+                                            encoding="utf-8")
+    inspector.apply(tmp_path, "forget", user, reason="typo")
+    left = [json.loads(line) for line in
+            (tmp_path / "pending.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["session"] for r in left] == ["s8"]
+
+
+def _build(k: int) -> str:
+    return (f"Build {k} on runner r{k % 97} finished with exit code {k % 5} after {k % 60} "
+            "minutes of tests.")
+
+
+def test_the_scrub_is_indexed_and_never_blanks_a_short_common_phrase(tmp_path: Path) -> None:
+    """Findings 3, 12, 19: 20,000 forgotten texts against 2,000 logged questions in seconds; a
+    common phrase (under ``WORDING`` words) stays, a whole quoted line goes."""
+    texts = [_build(k) for k in range(20_000)]
+    prompts = [f"why did build {k} on runner r{k % 97} take so long yesterday afternoon"
+               for k in range(2_000)]
+    prompts += ["finished with exit code", "after 7 minutes of tests", "Build 12 on runner r12",
+                _build(1234), "as I said: " + _build(1234) + " ok?"]
+    (tmp_path / inspector.LOG).write_text("".join(json.dumps(
+        {"id": str(k), "host": "codex", "session": "other", "prompt": p, "items": []}) + "\n"
+        for k, p in enumerate(prompts)), encoding="utf-8")
+    started = time.perf_counter()
+    counts = inspector.scrub_copies(tmp_path, set(), texts, threads={"codex:gone"})
+    took = time.perf_counter() - started
+    assert took < 10, took  # comparing every text with every row took minutes
+    logged = inspector._log_lines(tmp_path)
+    blanked = [r["id"] for r in logged if r.get("prompt_forgotten")]
+    assert blanked == [str(len(prompts) - 2), str(len(prompts) - 1)]
+    assert counts["answers_log"] == 2
+
+
+def test_a_forget_that_stops_part_way_is_finished_by_the_next(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Resumable: copies are scrubbed first and the job (ids only) is written down; the next
+    forget finishes it, including the same claim formed elsewhere."""
+    w = _world(tmp_path)
+    real = inspector.cascade
+    calls = []
+
+    def stop_once(*args: object, **kwargs: object) -> dict[str, object]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(inspector, "cascade", stop_once)
+    with pytest.raises(KeyboardInterrupt):
+        _cli_forget(tmp_path, monkeypatch, "codex:s1")
+    job = json.loads((tmp_path / inspector.JOB).read_text(encoding="utf-8"))
+    assert "8793" not in json.dumps(job) and job["same_claim"] == [w["c"]]
+    assert "8793" not in (tmp_path / "pending.jsonl").read_text(encoding="utf-8")
+
+    _cli_forget(tmp_path, monkeypatch, "codex:s1")
+    assert "finished an earlier forget" in capsys.readouterr().out
+    assert not (tmp_path / inspector.JOB).exists()
+    assert not _fact_ids(tmp_path, [w["a"], w["b"], w["c"]])
+    logged = [r for r in changes.entries(tmp_path) if r.get("what") == "forget"]
+    assert logged and logged[-1]["same_claim"][0]["id"] == w["c"]
+
+
+def test_undoing_a_correction_leaves_an_earlier_withdrawal_alone(tmp_path: Path) -> None:
+    """Finding 4: run A withdrew the message; run B (a correction of it) withdrew nothing, so
+    undoing B must not restore it."""
+    w = _world(tmp_path)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    hygiene.correct(dev, w["wrong"], reason="wrong port")
+    dev.store.close()
+    run = inspector.apply(tmp_path, "correct", w["wrong"], to=RIGHT)["change"]["undo"]
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    result = changes.undo(dev, run)
+    assert "messages_restored" not in result
+    assert inspector._states(dev, [w["wrong"]]) == {w["wrong"]: "withdrawn"}  # run A's still
+    dev.store.close()
+
+
+def test_a_correction_that_cannot_be_stored_changes_nothing(tmp_path: Path) -> None:
+    """Finding 14: checked before anything is withdrawn."""
+    w = _world(tmp_path)
+    for to in ("word " * 120, "   "):
+        with pytest.raises(ValueError):
+            inspector.apply(tmp_path, "correct", w["wrong"], to=to)
+    dev = inspector.open_memory(tmp_path)
+    assert dev.store.state(w["wrong"]) == "active"
+    assert not dev.store.rows("SELECT 1 FROM evidence WHERE thread_id='note:corrections'")
+    dev.store.close()
+    assert _fact_ids(tmp_path, [w["a"], w["b"], w["c"]]) == {w["a"], w["b"], w["c"]}
+    assert changes.runs(tmp_path) == []
+
+
+def test_a_receipt_never_holds_while_the_facts_message_is_still_supplied(tmp_path: Path
+                                                                          ) -> None:
+    """Finding 15: forgetting a fact alone leaves its message, which still says it."""
+    w = _world(tmp_path)
+    question = "when do I restart the memory server on port 8793"
+    receipt = inspector.apply(tmp_path, "forget", w["b"], sources=False, question=question)
+    check = receipt["check"]
+    assert w["wrong"] in receipt["after"]["ids"]
+    assert check["sources_still_supplied"] == [w["wrong"]] and check["holds"] is False
+
+
+def test_forget_frees_the_words_from_the_memory_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding 16: the deleted rows' bytes, and the full-text index's copy of each word, are
+    gone from the database and its write-ahead log, by SQLite's own means."""
+    token = "ZQXSECRETPASSPORT998877"
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.capture(memory.Turn("codex", "s6", "t6", "/work/app", "2026-11-14T09:00:00Z",
+                            f"My passport reference is {token} for the visa form",
+                            f"Noted the reference {token} for the visa form."))
+    dev.store.close()
+
+    def held() -> bool:
+        data = b"".join(path.read_bytes() for path in tmp_path.glob("neocore.db*")
+                        if path.is_file())
+        return token.encode() in data or token.lower().encode() in data
+
+    assert held()
+    _cli_forget(tmp_path, monkeypatch, "codex:s6")
+    assert not held()
+
+
+def test_the_briefing_node_shows_its_rules_and_whether_it_changed(tmp_path: Path) -> None:
+    """Finding 17: a logged briefing is shown as it was sent (rules too) and flagged when it no
+    longer matches."""
+    _world(tmp_path)
+    for chat in ("codex:c1", "codex:c2"):
+        prefs.record(tmp_path, "correction", "port checks", rule="Say which port you checked.",
+                     conversation=chat)
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    dev.recall(QUESTION, host="codex", exclude_session="s9")
+    dev.store.close()
+
+    def node() -> dict[str, object]:
+        dev = inspector.open_memory(tmp_path)
+        try:
+            shown = inspector.inspect(dev, ref="last")
+        finally:
+            dev.store.close()
+        return next(n for n in shown["supplied"] if n["kind"] == "briefing")
+
+    first = node()
+    assert [r["rule"] for r in first["learnt_rules"]] == ["Say which port you checked."]
+    assert first["state"] == "current" and first["changed_since"] is False
+    for chat in ("codex:c3", "codex:c4"):
+        prefs.record(tmp_path, "correction", "deploys", rule="Restart after deploys.",
+                     conversation=chat)
+    assert node()["changed_since"] is True
+
+
+def test_the_cli_cascade_to_the_same_claim_is_listed_previewed_and_undoable(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 18: the same claim formed in another chat is never deleted silently."""
+    w = _world(tmp_path)
+    pending = (tmp_path / "pending.jsonl").read_bytes()
+    _cli_forget(tmp_path, monkeypatch, "codex:s1", dry_run=True)
+    out = capsys.readouterr().out
+    assert "dry run, nothing changed" in out and w["c"] in out and "claude-code:s2" in out
+    assert _fact_ids(tmp_path, [w["a"], w["b"], w["c"]]) == {w["a"], w["b"], w["c"]}
+    assert (tmp_path / "pending.jsonl").read_bytes() == pending
+    assert not (tmp_path / inspector.JOB).exists()
+
+    _cli_forget(tmp_path, monkeypatch, "codex:s1")
+    out = capsys.readouterr().out
+    [logged] = [r for r in changes.entries(tmp_path) if r.get("what") == "forget"]
+    run = logged["same_claim_undo"]
+    assert logged["same_claim"] == [{"id": w["c"], "conversations": ["claude-code:s2"]}]
+    assert w["c"] in out and f"neocore undo {run}" in out
+    assert not _fact_ids(tmp_path, [w["c"]])
+
+    dev = memory.DevMemory(tmp_path, embedder=None)
+    assert changes.undo(dev, run)["facts_restored"] == 1
+    dev.store.close()
+    assert _fact_ids(tmp_path, [w["a"], w["b"], w["c"]]) == {w["c"]}

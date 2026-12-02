@@ -489,9 +489,13 @@ function render(data){
       add(card, h("details",{open: built.length ? true : false}, h("summary",{}, built.length ? "Related and built on it" : "Nothing built on it"), h("div",{class:"tree"}, built)));
       add(card, actions({kind:"fact", id:item.id, text:item.text, state:item.state}, false));
     } else {
+      const rules = item.learnt_rules || [];
       add(card, h("div",{class:"row"}, h("span",{class:"kind"},"Briefing"), pill(item.state)),
+        item.changed_since ? h("div",{class:"error"}, "It has changed since this answer: this is the briefing as it is now, not exactly what the assistant received.") : null,
         item.text ? h("div",{class:"text"}, item.text) : null,
-        h("div",{class:"note"}, item.note + " Built from " + item.facts_used + " facts. Correct or forget a fact above and the briefing is removed until the next sync rewrites it."));
+        rules.length ? h("div",{class:"node"}, h("div",{class:"meta"},"Learnt rules sent with it:"),
+          h("div",{class:"tree"}, rules.map(r => h("div",{class:"node"}, h("span",{class:"pill"}, r.status), " ", r.rule, h("div",{class:"mono"}, r.id + " · neocore prefs reject " + r.id))))) : null,
+        h("div",{class:"note"}, item.note + " Built from " + item.facts_used + " facts" + (item.written_at ? ", written " + day(item.written_at) : "") + ". Correct or forget a fact above and the briefing is removed until the next sync rewrites it."));
     }
     return card;
   });
@@ -507,7 +511,7 @@ dlg.addEventListener("click", e => { if (e.target === dlg) close(); });
 function openAction(action, target){
   const body = $("#dlgBody");
   const isFact = target.kind === "fact";
-  const to = h("textarea",{rows:3, id:"to", placeholder:"What is true instead"});
+  const to = h("textarea",{rows:3, id:"to", maxlength:400, placeholder:"What is true instead (at most 400 characters)"});
   const reason = h("input",{type:"text", id:"reason", placeholder: action === "forget" ? "Why forget it (kept in the audit log)" : "Why (optional)"});
   const sources = h("input",{type:"checkbox", id:"sources"}); sources.checked = action === "correct";
   const err = h("div",{class:"error"});
@@ -567,6 +571,7 @@ function receiptStep(action, r){
     parts.push(h("div",{class:"cols"}, col("Before (" + before.size + ")", r.before.ids, after, "strike"), col("After (" + after.size + ")", r.after.ids, before, "newitem")));
     if (c.came_back.length) parts.push(h("div",{class:"error"}, "Came back: " + c.came_back.join(", ")));
     if (c.wording_still_delivered.length) parts.push(h("div",{class:"error"}, "The same words still arrive from another message: " + c.wording_still_delivered.map(t => "“" + t.slice(0, 160) + "”").join("; ") + ". Open the new recall to correct or forget that one too."));
+    if ((c.sources_still_supplied || []).length) parts.push(h("div",{class:"error"}, "The message(s) the fact came from are still supplied, and still say it: " + c.sources_still_supplied.join(", ") + ". Correct or forget them too, or redo this with “the message(s) it came from” ticked."));
   } else {
     parts.push(h("div",{class:"verdict ok"}, "Done."));
   }
@@ -580,7 +585,7 @@ function receiptStep(action, r){
   if (ch.correction) done.push(li("Correction saved as a fact", ch.correction.fact));
   if (ch.copies_scrubbed){ const n = Object.values(ch.copies_scrubbed).reduce((a,b) => a + b, 0); if (n) done.push(li("Local copies that quoted it removed: " + n)); }
   parts.push(h("div",{class:"label"},"What changed"), h("ul",{class:"plan"}, done));
-  parts.push(h("div",{class:"note"}, action === "correct" ? (ch.undo ? "Undo: neocore undo " + ch.undo : "") : "Permanent: cannot be undone."));
+  parts.push(h("div",{class:"note"}, action === "correct" ? (ch.undo ? "Undo: neocore undo " + ch.undo : "") : "Permanent: cannot be undone." + (ch.same_claim_undo ? " The same claim from other conversations can come back: neocore undo " + ch.same_claim_undo : "")));
   parts.push(h("div",{class:"label"},"Outside NeoCore: not verified"), h("ul",{class:"plan"}, (r.outside || []).map(o => li(o.what + ": " + o.detail))));
   parts.push(h("div",{class:"actions"}, h("button",{class:"btn primary", type:"button", onclick: () => { close(); if (r.question) { $("#q").value = r.question; show("/api/inspect?q=" + encodeURIComponent(r.question)); } loadAnswers(); }}, r.question ? "See the new recall" : "Close")));
   fill(body, ...parts);

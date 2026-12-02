@@ -6,7 +6,9 @@ turn before it (what NeoSift reads: the user's previous message and the end of t
 previous reply), the memories recall offered and their scores. Obvious secrets are redacted
 first, as everywhere in NeoCore. The reply to the prompt itself, tool output and whole
 conversations are never shared. A background sync sends the queue at most once every few hours,
-compressed, over HTTPS, in small batches.
+compressed, over HTTPS, in small batches. Each queued row also notes, for this computer only,
+its conversation and the ids of what it quotes, so ``neocore forget`` can remove it before it
+is sent; that note is stripped from every row sent.
 
 On our side the rows are stored encrypted, graded by an AI model, and used only to train
 NeoSift. NeoSift outputs one number per memory and cannot reproduce text. Rows are kept so
@@ -79,8 +81,11 @@ def _save_state(home: Path, state: dict[str, Any]) -> None:
 
 
 def add(home: Path, *, prompt: str, context: list[dict[str, str]],
-        items: list[dict[str, Any]], scores: list[float] | None, model: str) -> bool:
-    """Queue one recall (already redacted text). False when it was skipped."""
+        items: list[dict[str, Any]], scores: list[float] | None, model: str,
+        conversation: str = "", context_ids: list[str] | tuple[str, ...] = ()) -> bool:
+    """Queue one recall (already redacted text). False when it was skipped. ``local`` (the
+    conversation and the ids of the messages and facts the row quotes) stays on this
+    computer: ``forget`` finds the row by it, and ``send`` strips it."""
     from neocore.assistant.memory import redact
     from neocore.recall import prompt_words
 
@@ -105,6 +110,9 @@ def add(home: Path, *, prompt: str, context: list[dict[str, str]],
         "items": [{"kind": i["kind"], "text": redact(str(i["text"]))[:900],
                    **({"score": round(scores[k], 4)} if scores else {})}
                   for k, i in enumerate(items[:MAX_ITEMS])],
+        "local": {"conversation": conversation,
+                  "ids": [str(i["id"]) for i in items[:MAX_ITEMS] if i.get("id")]
+                  + [str(i) for i in context_ids]},
     }
     queue.parent.mkdir(parents=True, exist_ok=True)
     with queue.open("a", encoding="utf-8") as handle:
@@ -158,9 +166,12 @@ def send(home: Path, *, force: bool = False, opener: Any = None) -> dict[str, An
     lines = []
     for line in sending.read_bytes().splitlines():
         try:
-            json.loads(line)
+            row = json.loads(line)
         except ValueError:
             continue  # half-written by a process that was stopped
+        if isinstance(row, dict) and "local" in row:
+            row.pop("local")  # what forget finds a row by never leaves this computer
+            line = json.dumps(row).encode()
         lines.append(line + b"\n")
     sent = refused = 0
     headers = {"Content-Type": "application/x-ndjson", "Content-Encoding": "gzip",
