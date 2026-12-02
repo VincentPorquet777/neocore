@@ -20,6 +20,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -120,15 +121,17 @@ def _record_access(
     db: sqlite3.Connection, evidence_id: str, state: str, reason: str, by: str
 ) -> None:
     at = _now()
+    # Two decisions can share one clock tick: the id gets its own random part, and readers
+    # take the latest by time, then by the order written (rowid).
     cursor = db.execute(
         "INSERT INTO evidence_access(disposition_id,evidence_id,state,tombstone_hash,"
         "reason,authorized_by,created_at) SELECT ?,?,?,CASE WHEN ?='forgotten' THEN "
         "(SELECT source_hash FROM evidence WHERE evidence_id=?) END,?,?,? "
         "WHERE CASE WHEN ?='forgotten' THEN (SELECT state FROM evidence_access WHERE evidence_id=? "
-        "ORDER BY created_at DESC,disposition_id DESC LIMIT 1) IS NOT 'forgotten' "
+        "ORDER BY created_at DESC,rowid DESC LIMIT 1) IS NOT 'forgotten' "
         "ELSE NOT EXISTS (SELECT 1 FROM evidence_access WHERE evidence_id=? AND state='forgotten') END",
-        (_id("access_", evidence_id, state, at), evidence_id, state, state, evidence_id,
-         reason, by, at, state, evidence_id, evidence_id),
+        (_id("access_", evidence_id, state, at, uuid.uuid4().hex), evidence_id, state, state,
+         evidence_id, reason, by, at, state, evidence_id, evidence_id),
     )
     if state == "active" and not cursor.rowcount:
         raise ValueError("forgotten evidence cannot be restored")
@@ -305,7 +308,7 @@ class Store:
     def state(self, evidence_id: str) -> str:
         found = self.rows(
             "SELECT state FROM evidence_access WHERE evidence_id=? "
-            "ORDER BY created_at DESC,disposition_id DESC LIMIT 1", (evidence_id,))
+            "ORDER BY created_at DESC,rowid DESC LIMIT 1", (evidence_id,))
         return str(found[0]["state"]) if found else "active"
 
     def abandon_branch(self, branch_id: str, *, reason: str,

@@ -378,7 +378,7 @@ class GovernedRecall:
                 # Revoked Evidence stays out; restored Evidence comes back in.
                 "AND coalesce((SELECT d.state FROM evidence_access d "
                 "WHERE d.evidence_id=e.evidence_id "
-                "ORDER BY d.created_at DESC,d.disposition_id DESC LIMIT 1),'active')='active'"
+                "ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1),'active')='active'"
                 # An index on turn identity must not reorder the bounded embedding backlog.
                 " ORDER BY e.rowid"
             ).fetchall()
@@ -414,7 +414,7 @@ class GovernedRecall:
                     "SELECT DISTINCT s.evidence_id FROM recall_spans s WHERE ("
                     "SELECT d.state FROM evidence_access d "
                     "WHERE d.evidence_id=s.evidence_id "
-                    "ORDER BY d.created_at DESC,d.disposition_id DESC LIMIT 1) != 'active'"
+                    "ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1) != 'active'"
                 )
             ]
             for evidence_id in revoked:
@@ -472,7 +472,7 @@ class GovernedRecall:
                 "SELECT DISTINCT fs.fact_id FROM recall_fact_sources fs WHERE ("
                 "SELECT d.state FROM evidence_access d "
                 "WHERE d.evidence_id=fs.evidence_id "
-                "ORDER BY d.created_at DESC,d.disposition_id DESC LIMIT 1) != 'active'"
+                "ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1) != 'active'"
             )
         ]
         for fact_id in stale:
@@ -741,12 +741,14 @@ class GovernedRecall:
             )
 
     def _inactive_evidence(self) -> set[str]:
+        # One latest decision per message: a revoke and a restore can share a clock tick, so
+        # the order written (rowid) breaks the tie.
         return {
             str(r["evidence_id"])
             for r in self.store.rows(
                 "SELECT d.evidence_id,d.state FROM evidence_access d WHERE "
-                "d.created_at=(SELECT max(created_at) FROM evidence_access x "
-                "WHERE x.evidence_id=d.evidence_id)"
+                "d.rowid=(SELECT x.rowid FROM evidence_access x WHERE x.evidence_id=d.evidence_id "
+                "ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)"
             )
             if str(r["state"]) != "active"
         }
