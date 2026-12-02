@@ -206,25 +206,34 @@ def blast_radius(memory: Any, ident: str, scope: str = "internal") -> dict[str, 
 def correct(memory: Any, ident: str, *, to: str = "", reason: str = "",
             scope: str = "internal") -> dict[str, Any]:
     """Apply a correction (see the module notes); returns the blast radius and what changed."""
-    from neocore.assistant import changes
+    from neocore.assistant import changes, inspector
     from neocore.assistant.memory import Turn
 
     radius = blast_radius(memory, ident, scope)
     engine = memory.recall_engine
     if radius["kind"] == "message":
-        kept = engine.fact_records([r["id"] for r in radius["facts_resting_on_it"]])
+        resting = [r["id"] for r in radius["facts_resting_on_it"]]
+        kept = engine.fact_records(resting)
         with changes.run(memory, "correction: message withdrawn", by="cli") as record:
             memory.store.revoke(ident, reason=reason or "corrected by the user", by="user")
             engine.refresh()  # the facts resting on it go now, not at the next pass
-            record.update(_withdrawn=[ident], _facts_back=kept, facts_withdrawn=len(kept))
-        return {**radius, "applied": "withdrawn"}
+            # And what was derived from them: the same claim formed from other messages, and
+            # the briefings that used any of them (``inspector.cascade``).
+            extra = inspector.cascade(memory, resting)
+            record.update(_withdrawn=[ident], _facts_back=kept + extra["facts_back"],
+                          facts_withdrawn=len(kept),
+                          same_claim_withdrawn=len(extra["same_claim"]))
+        return {**radius, "applied": "withdrawn", "same_claim_withdrawn": extra["same_claim"],
+                "briefings_removed": extra["briefings"]}
     text = " ".join(to.split())
     if not text:
         raise ValueError("a fact correction needs --to: what is true instead")
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with changes.run(memory, "correction: fact replaced", by="cli") as record:
+        # Only the id of the wrong fact, never its words: a note quoting them would be
+        # recalled and deliver the stale claim again.
         turn = Turn("note", "corrections", uuid.uuid4().hex, "", now,
-                    f"Correction: {text}", f"Noted. This replaces: {radius['text']}")
+                    f"Correction: {text}", f"Noted. This replaces fact {ident}.")
         if not memory.capture(turn, scope):
             raise ValueError("the correction could not be stored")
         stored = {str(r["role"]): str(r["evidence_id"]) for r in memory.store.rows(
@@ -236,6 +245,16 @@ def correct(memory: Any, ident: str, *, to: str = "", reason: str = "",
             raise ValueError("the correction could not be stored as a fact")
         # The correction is its fact already: no background pass forms it again.
         engine._mark_formed(list(stored.values()), "formed")
-        _verdicts(memory.home, {ident: ["superseded", new, now]})
-        record.update(replaced=ident, by_fact=new, _withdraw_on_undo=list(stored.values()))
-    return {**radius, "applied": "replaced", "new_fact": new}
+        # The same claim formed from other messages, and the older facts the wrong one had
+        # replaced, are replaced by the correction too: none of them resurfaces as current.
+        verdicts = inspector._verdicts(memory.home)
+        twins = [f for f in inspector._same_claim(verdicts, [ident])
+                 if (verdicts.get(f) or [""])[0] not in inspector.HIDE]
+        older = inspector._replaced_by(verdicts, [ident, *twins])
+        _verdicts(memory.home, {f: ["superseded", new, now] for f in [ident, *twins, *older]})
+        keys = inspector._briefings(memory.home, [ident, *twins])
+        inspector._drop_briefings(memory.home, keys)
+        record.update(replaced=ident, by_fact=new, _withdraw_on_undo=list(stored.values()),
+                      also_replaced=len(twins) + len(older))
+    return {**radius, "applied": "replaced", "new_fact": new, "also_replaced": twins + older,
+            "briefings_removed": keys}
