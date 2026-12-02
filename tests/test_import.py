@@ -368,13 +368,13 @@ def test_the_block_catches_and_counts_real_attempts() -> None:
     with netcheck.blocked() as tally:
         with pytest.raises(OSError):
             urllib.request.urlopen("http://example.invalid/", timeout=1)  # noqa: S310
-        with pytest.raises(OSError):
-            socket.create_connection(("127.0.0.1", 9))
+        with pytest.raises(OSError):  # loopback is let through: refused by the closed port
+            socket.create_connection(("127.0.0.1", 9), timeout=1)
         with pytest.raises(OSError):
             import subprocess
 
             subprocess.run(["codex", "exec", "hi"], check=False)
-    assert tally.outbound and tally.loopback == ["127.0.0.1"] and tally.programs == ["codex"]
+    assert tally.outbound and set(tally.loopback) == {"127.0.0.1"} and tally.programs == ["codex"]
     socket.getaddrinfo("localhost", None)  # restored afterwards
 
 

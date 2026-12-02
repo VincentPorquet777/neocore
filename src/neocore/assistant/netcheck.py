@@ -4,8 +4,8 @@ It builds a throwaway memory with your settings (``config.json``: the embedder, 
 filter), then captures a turn, imports a small ChatGPT-style export and recalls a dated quote
 from it, while every Python network call in this process (DNS lookups, ``connect``,
 ``create_connection``) and every program start is blocked and counted. Loopback connections
-(127.0.0.1, for example to the local NeoSift filter) are counted apart: they never leave the
-machine.
+(127.0.0.1, for example to the local NeoSift filter) are let through and counted apart: they
+never leave the machine.
 
 What it is not: an audit of the whole machine, of other processes, or of native code that
 opens sockets without Python. Background syncs are not run: facts, sleep and briefings call a
@@ -38,10 +38,13 @@ class Tally:
     loopback: list[str] = field(default_factory=list)
     programs: list[str] = field(default_factory=list)
 
-    def network(self, host: Any) -> None:
+    def network(self, host: Any) -> bool:
+        """Count the call; loopback passes (it never leaves the machine), anything else raises."""
         name = str(host[0] if isinstance(host, tuple) else host)
-        (self.loopback if name in _LOOPBACK or name.startswith("127.") else
-         self.outbound).append(name)
+        if name in _LOOPBACK or name.startswith("127."):
+            self.loopback.append(name)
+            return True
+        self.outbound.append(name)
         raise Blocked(f"network blocked by the NeoCore network check: {name}")
 
 
@@ -54,17 +57,19 @@ def blocked() -> Iterator[Tally]:
 
     def connect(self: socket.socket, address: Any) -> None:
         tally.network(address)
+        return saved[0](self, address)
 
     def connect_ex(self: socket.socket, address: Any) -> int:
         tally.network(address)
-        return 1
+        return saved[1](self, address)
 
     def create_connection(address: Any, *args: Any, **kwargs: Any) -> socket.socket:
         tally.network(address)
-        raise AssertionError  # unreachable: network() raises
+        return saved[2](address, *args, **kwargs)
 
     def getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
         tally.network(host)
+        return saved[3](host, *args, **kwargs)
 
     def popen(self: Any, args: Any, *rest: Any, **kwargs: Any) -> None:
         tally.programs.append(str(args if isinstance(args, str) else (list(args) or [""])[0]))
