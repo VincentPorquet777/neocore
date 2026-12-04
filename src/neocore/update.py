@@ -60,6 +60,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from collections.abc import Callable, Iterator
@@ -128,6 +129,11 @@ _NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
 State = dict[str, Any]
 Endpoint = int | Path | tuple[str, int]
 _LOCKED_HOMES: ContextVar[tuple[Path, ...] | None] = ContextVar("update_homes", default=None)
+# The environment lock names a process, not a thread: threads of one process register in turn.
+_REGISTERING = threading.Lock()
+# A registration holds the environment lock for milliseconds, an installation for its whole run:
+# a new home waits this long for other registrations before concluding an update is running.
+REGISTER_WAIT = 2.0
 _ENV_EDIT: ContextVar[State | None] = ContextVar("update_environment_edit", default=None)
 _HOME_EDITS: ContextVar[frozenset[Path]] = ContextVar("update_home_edits", default=frozenset())
 ENV_MAPS = ("attempt", "spawns", "previous", "versions", "old_copies", "repair_origins",
@@ -744,18 +750,32 @@ def register_served_home(home: Path) -> None:
     home = home.resolve()
     home.mkdir(parents=True, exist_ok=True)
     name = hashlib.sha256(os.path.normcase(str(home)).encode()).hexdigest()
-    if _json(_bindings() / f"{name}.json") == {"home": str(home), "env": env_key()}:
+    known = {"home": str(home), "env": env_key()}
+    if _json(_bindings() / f"{name}.json") == known:
         return
     lock = _bindings().with_suffix(".lock")
-    try:
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        claimed = dev._claim_daemon(lock, max_age=STALE_SECONDS)
-    except PermissionError:
-        if _owned_environment() is None:
-            return  # a read-only, unowned environment cannot update itself
-        raise
-    if not claimed:
-        raise BlockingIOError("An update is running; start the new memory service after it finishes.")
+    with _REGISTERING:
+        deadline = time.monotonic() + REGISTER_WAIT
+        while True:
+            if _json(_bindings() / f"{name}.json") == known:
+                return  # another opener registered it meanwhile
+            try:
+                lock.parent.mkdir(parents=True, exist_ok=True)
+                claimed = dev._claim_daemon(lock, max_age=STALE_SECONDS)
+            except PermissionError:
+                if _owned_environment() is None:
+                    return  # a read-only, unowned environment cannot update itself
+                raise
+            if claimed:
+                break
+            if time.monotonic() >= deadline:
+                raise BlockingIOError(
+                    "An update is running; start the new memory service after it finishes.")
+            time.sleep(0.05)
+        _register_locked(home, lock)
+
+
+def _register_locked(home: Path, lock: Path) -> None:
     try:
         _binding(home)
         with _environment_edit() as environment:

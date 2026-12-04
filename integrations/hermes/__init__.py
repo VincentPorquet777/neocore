@@ -820,7 +820,8 @@ class NeoCoreMemoryProvider(MemoryProvider):
         # Compressed turns leave the context: recall may bring them back from now on.
         with self._held_lock:
             self._held.pop(self._session_id, None)
-        self._since[self._session_id] = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        # UTC, marked as such: memory never guesses the zone of a privacy boundary.
+        self._since[self._session_id] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         return ""
 
     def on_session_switch(self, new_session_id: str, *, parent_session_id: str = "",

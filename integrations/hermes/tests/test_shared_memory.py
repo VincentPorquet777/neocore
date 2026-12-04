@@ -110,9 +110,18 @@ def test_a_chat_does_not_recall_itself(machine):
 def test_after_compression_the_chat_may_recall_its_own_earlier_turns(machine):
     manager, provider = start(machine)
     say(manager, provider, "The spare boat key is under the blue flowerpot by the shed.", "Got it.")
-    provider._since["h1"] = "2099-01-01T00:00:00"  # compressed after that turn
+    provider._since["h1"] = "2099-01-01T00:00:00Z"  # compressed after that turn
     assert "flowerpot" in provider.prefetch("Where is the spare boat key hidden?",
                                              session_id="h1")
+    manager.shutdown_all()
+
+
+def test_compression_time_is_an_aware_utc_instant(machine):
+    from neocore._time import parse
+
+    manager, provider = start(machine)
+    provider.on_pre_compress([])
+    assert parse(provider._since["h1"]) is not None  # a naive time would hide the whole chat
     manager.shutdown_all()
 
 
@@ -215,8 +224,11 @@ def test_through_a_memory_server_both_ways(machine, tmp_path):
         laptop = tmp_path / "laptop"
         laptop.mkdir()
         keys.write_key_file(laptop / "laptop.key", laptop_key)
-        remote = client.Remote(url=f"http://127.0.0.1:{server.tcp_port}",
-                               key_file=str(laptop / "laptop.key"))
+        # Turns go only to the connection the sending home is set up with (`neocore connect`).
+        (laptop / "remote.json").write_text(json.dumps({
+            "url": f"http://127.0.0.1:{server.tcp_port}",
+            "key_file": str(laptop / "laptop.key")}))
+        remote = client.load(laptop)
         sent = client.send_turns(remote, laptop, [Turn(
             "claude-code", "c7", "t7", "C:/work/atlas", "2026-11-18T09:00:00.000Z",
             "The staging database moved to Frankfurt last night.", "Noted, Frankfurt.")])
