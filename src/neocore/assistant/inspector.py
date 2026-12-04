@@ -178,9 +178,12 @@ def _states(memory: Any, ids: Iterable[str]) -> dict[str, str]:
     if not ids:
         return {}
     latest: dict[str, tuple[str, str]] = {}
-    for r in _rows(memory, "SELECT evidence_id,state,authorized_by FROM evidence_access WHERE "
+    for r in _rows(memory, "SELECT evidence_id,CASE WHEN state='active' AND "
+                           "neocore_instant(created_at) IS NULL THEN 'revoked' ELSE state END state,"
+                           "authorized_by FROM evidence_access WHERE "
                            "evidence_id IN (SELECT value FROM json_each(?)) "
-                           "ORDER BY created_at,rowid", (_json_list(ids),)):
+                           "ORDER BY neocore_instant(created_at) IS NULL,"
+                           "neocore_instant(created_at),rowid", (_json_list(ids),)):
         latest[str(r["evidence_id"])] = (str(r["state"]), str(r["authorized_by"]))
     present = {str(r["evidence_id"]) for r in _rows(
         memory, "SELECT evidence_id FROM evidence WHERE evidence_id IN (SELECT value FROM "
@@ -944,6 +947,13 @@ def _scrub_held(home: Path, ids: set[str], whole: set[str],
 
     counts["answers_log"] = sum(_rewrite_lines(home / name, logged)
                                 for name in (LOG, LOG + ".1"))
+    from neocore.assistant import cards
+
+    # Cards held for a memory server that did not take them yet (remote mode).
+    dropped = cards.drop_held(home, lambda chat, text: chat in whole
+                              or forgotten.quotes(text, conversation=chat))
+    if dropped:
+        counts["held_cards"] = dropped
     counts.update(_scrub_quotes(home, forgotten, whole))
     return counts
 
@@ -1102,9 +1112,101 @@ def forget_plan(memory: Any, messages: Collection[str]) -> dict[str, Any]:
             "briefings": _briefings(memory.home, {*facts, *twins})}
 
 
+def _card_wording(text: str) -> str:
+    # The card's stamp/recipe is display metadata shared by unrelated chats, not quoted prose.
+    from neocore.assistant import cards
+
+    lines = cards.card_text(text).splitlines()
+    if lines and cards.stated_as_of(text):
+        lines = lines[1:]
+    return "\n".join(lines)
+
+
+def withdraw_messages(memory: Any, messages: Collection[str], *, why: str,
+                      by: str = "user", _change: Callable[[], Any] | None = None) -> None:
+    """Reversible withdrawal through the shared copy scrub, without permanent chat bans."""
+    from neocore.assistant import copies
+
+    change = _change or (lambda: memory.store.revoke_many(list(messages), reason=why, by=by))
+    if not getattr(memory, "home", None):  # single-file SDK: no host copies or outbox exist
+        change()
+        return
+    with copies.held(memory.home):
+        info = _messages(memory, messages)
+        chats = {str(m["conversation"]) for m in info.values() if m.get("conversation")}
+        facts = _facts_citing(memory, messages)
+        wording = [str(m.get("content") or "") for m in info.values()]
+        wording += [str(r[0]) for r in _rows(memory, "SELECT text FROM recall_facts WHERE fact_id "
+                                            "IN (SELECT value FROM json_each(?))", (_json_list(facts),))]
+        card_rows = _rows(memory, "SELECT card_id,text FROM chat_cards WHERE chat_key "
+                          "IN (SELECT value FROM json_each(?))", (_json_list(chats),))
+        wording += [_card_wording(str(r[1])) for r in card_rows]
+        change()
+        forgotten = Forgotten(wording, threads=chats, kept=_kept_wording(memory, messages))
+        gone = set(messages) | set(facts) | {str(r[0]) for r in card_rows}
+        _scrub_held(memory.home, gone, chats, forgotten)
+        _drop_live_briefings(memory.home, set(messages) | set(facts), forgotten)
+
+
+def move_messages(memory: Any, messages: Collection[str], to: str, *, why: str, by: str) -> None:
+    """Revision transfer retires old ids and copies, preserving the identical live destination."""
+    withdraw_messages(memory, messages, why=why, by=by,
+                      _change=lambda: memory.store.move(list(messages), to, reason=why, by=by))
+
+
+def abandon_branch(memory: Any, branch: str, *, why: str) -> None:
+    messages = [str(r[0]) for r in memory.store.rows(
+        "SELECT evidence_id FROM evidence WHERE branch_id=?", (branch,))]
+    withdraw_messages(memory, messages, why=why,
+                      _change=lambda: memory.store.abandon_branch(branch, reason=why))
+
+
+def erase_messages(memory: Any, messages: Collection[str], *, why: str) -> None:
+    """SDK erasure uses the same entry point; its single-file transaction has no host sidecars."""
+    if getattr(memory, "home", None):
+        forget_for_good(memory, messages, why=why, what="forget", by="sdk")
+    else:
+        memory.store.forget_many(list(messages), reason=why)
+        memory.engine.refresh()
+
+
+def clear_threads(memory: Any) -> int:
+    """Clear derived maps/copies without erasing sources or resetting model failure/cap state."""
+    from contextlib import ExitStack
+
+    from neocore.assistant import copies, model_gate
+
+    scopes = sorted({str(r[0]) for r in _rows(memory, "SELECT sensitivity FROM threads UNION "
+                                           "SELECT sensitivity FROM thread_state WHERE sensitivity<>''")})
+    with ExitStack() as stack:
+        for scope in scopes:
+            stack.enter_context(model_gate.scope_pass(memory.store.path, scope))
+        with copies.held(memory.home):
+            rows = _rows(memory, "SELECT thread_id,name,about,story FROM threads WHERE sensitivity "
+                         "IN (SELECT value FROM json_each(?))", (_json_list(scopes),))
+            _scrub_held(memory.home, {str(r[0]) for r in rows}, set(),
+                        Forgotten([str(t) for r in rows for t in r[1:]]))
+            with memory.store.connection() as db:
+                for table in ("threads", "thread_members"):
+                    db.execute(f"DELETE FROM {table} WHERE sensitivity IN "
+                               "(SELECT value FROM json_each(?))", (_json_list(scopes),))
+                for scope in scopes:
+                    row = db.execute("SELECT state_json FROM thread_state WHERE sensitivity=?",
+                                     (scope,)).fetchone()
+                    if row:
+                        state = json.loads(row[0])
+                        state["asked"] = []
+                        if not state.get("failures"):
+                            state.pop("signature", None)
+                        db.execute("UPDATE thread_state SET state_json=? WHERE sensitivity=?",
+                                   (json.dumps(state), scope))
+    return len(rows)
+
+
 def forget_for_good(memory: Any, messages: Collection[str], facts: Collection[str] = (), *,
                     why: str, what: str, by: str, threads: Collection[str] = (),
-                    conversations: Collection[str] = (), log: dict[str, Any] | None = None
+                    conversations: Collection[str] = (), log: dict[str, Any] | None = None,
+                    card_scope: str = "", card_chats: Collection[str] = ()
                     ) -> dict[str, Any]:
     """Delete ``messages`` and ``facts`` for good with everything built on them: the facts
     citing the messages, the same claim formed elsewhere, briefings, date ranges, what undo
@@ -1122,12 +1224,25 @@ def forget_for_good(memory: Any, messages: Collection[str], facts: Collection[st
         # messages are forgotten, nothing cites them any more to find them by. So are the
         # other rows of the same export messages.
         messages = same_export(memory, messages)
+        if card_scope:  # a device key may erase only its write scope's message copies
+            messages = [str(r[0]) for r in _rows(memory,
+                "SELECT evidence_id FROM evidence WHERE sensitivity=? AND evidence_id IN "
+                "(SELECT value FROM json_each(?))", (card_scope, _json_list(messages)))]
         facts = sorted(set(facts) | set(_facts_citing(memory, messages)))
+        remote_targets: dict[str, list[str] | None] = {}
+        for ident, message in _messages(memory, messages).items():
+            if message.get("conversation"):
+                remote_targets.setdefault(str(message["conversation"]), []).append(ident)
+        for chat in card_chats:
+            remote_targets.setdefault(chat, None)  # card-only chats have no message ids
+        for chat in conversations:
+            remote_targets[chat] = None
         job = {"what": what, "by": by, "why": why, "messages": sorted(set(messages)),
                "facts": facts, "same_claim": _same_claim(_verdicts(memory.home), facts),
                "threads": sorted(set(threads) | set(conversations)),
                "conversations": sorted(set(conversations)), "log": log or {},
-               "pid": os.getpid()}
+               "pid": os.getpid(), "card_scope": card_scope,
+               "card_chats": sorted(set(card_chats)), "remote_targets": remote_targets}
         _save_job(memory.home, job)
         return _finish(memory, job)
 
@@ -1149,13 +1264,34 @@ def finish_forget(memory: Any, *, wait: float | None = None) -> dict[str, Any] |
         return _finish(memory, {**job, "pid": os.getpid()}) if isinstance(job, dict) else None
 
 
+def _register_erasure(home: Path, targets: dict[str, Any], why: str) -> None:
+    """Register before any local mutation; reuse a CLI's existing whole-chat/prefix request."""
+    from neocore.assistant import card_queue as queue
+    from neocore.assistant import cards
+
+    for chat, messages in targets.items():
+        with queue.locked(home):
+            state, _, _ = queue.refresh(home)
+            covered = (not state["authority"] and queue.erased(state, chat)) or any(
+                entry["authority"] == state["authority"]
+                and queue.matches(entry["conversation"], chat)
+                and (entry.get("messages") is None or (messages is not None
+                     and set(messages) <= set(entry["messages"])))
+                for entry in state["pending"].values())
+            if not covered:
+                cards.forget_remote(home, chat, why, messages=messages, defer=True)
+
+
 def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
-    from neocore.assistant import changes
+    from neocore.assistant import cards, changes
     from neocore.assistant import copies as local
 
     home, engine = memory.home, memory.recall_engine
     messages = [str(m) for m in job.get("messages") or []]
     why = str(job.get("why") or "")
+    _register_erasure(home, job.get("remote_targets") or {}, why)
+    card_chats = list(job.get("card_chats") or [])
+    card_scope = str(job.get("card_scope") or "")
     states = _states(memory, messages)
     # Recall stops serving them first, all at once: from here on a recall in another process
     # (a hook, the serve daemon) offers none of them, so it writes no new copy of them, and a
@@ -1172,10 +1308,27 @@ def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
     # The copies go next, while the text they may quote can still be read: a stop after this
     # loses nothing, since running it again redoes every step.
     said = [m.get("content", "") for m in _messages(memory, messages).values()]
-    whole = set(job.get("conversations") or [])
+    card_ids = set(job.get("card_ids") or [])
+    if card_chats:
+        from neocore.assistant import card_queue as queue
+
+        with queue.locked(home):
+            said += [str(card.get("title") or "") + "\n" + _card_wording(str(card.get("text") or ""))
+                     for _, _, queued in cards._held_cards(home)
+                     if isinstance(card := queued.get("card"), dict)
+                     and f"{card.get('host')}:{card.get('session_id')}" in card_chats]
+        card_rows = _rows(memory,
+            "SELECT card_id,title,text FROM chat_cards WHERE chat_key IN (SELECT value FROM json_each(?))"
+            + (" AND sensitivity=?" if card_scope else ""),
+            (_json_list(card_chats), card_scope) if card_scope else (_json_list(card_chats),))
+        said += [str(title) + "\n" + _card_wording(str(text)) for _, title, text in card_rows]
+        card_ids.update(str(r[0]) for r in card_rows)
+        job["card_ids"] = sorted(card_ids)
+        _save_job(home, job)  # ids survive a stop after the card rows themselves were deleted
+    whole = set(job.get("conversations") or []) | set(card_chats)
     forgotten = Forgotten(said + list(texts.values()), threads=set(job.get("threads") or [])
                           | whole, kept=_kept_wording(memory, messages))
-    gone = {*messages, *facts, *twins}
+    gone = {*messages, *facts, *twins, *card_ids}
     copies = _scrub(home, gone, whole, forgotten)
     if "undo" not in job:
         # Undo runs lose only what would bring the forgotten text back; the others stay. A pass
@@ -1187,8 +1340,12 @@ def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
         job["undo"] = changes.keep_facts(home, engine.fact_records(twins))
         _save_job(home, job)
     # Deleted a few hundred to a transaction, not one each.
-    memory.store.forget_many([m for m in messages if states.get(m) != "forgotten"], reason=why,
-                             by="user", keep_undo=True)
+    if card_chats:
+        memory.store.forget_chat_cards(card_chats, scope=card_scope)
+    remaining = [m for m in messages if states.get(m) != "forgotten"]
+    if remaining:
+        memory.store.forget_many(remaining, reason=why, by="user", keep_undo=True,
+                                 card_scope=str(job.get("card_scope") or ""))
     engine.refresh()
     engine.delete_facts(facts)
     extra = cascade(memory, facts)
@@ -1221,6 +1378,7 @@ def _finish(memory: Any, job: dict[str, Any]) -> dict[str, Any]:
                        "file_clean": clean,
                        "note": "permanent; taken out of the undo runs that held it"})
     (home / JOB).unlink(missing_ok=True)
+    cards.send_pending(home, None)
     return {"messages": messages, "facts": facts,
             "same_claim": [{**s, "text": texts.get(s["id"], "")} for s in same],
             "replaced": extra["replaced"], "briefings": extra["briefings"],
@@ -1244,8 +1402,7 @@ def _store_correction(memory: Any, text: str, scope: str) -> tuple[str, list[str
                 "json_extract(metadata_json,'$.turn_id')=?", (turn.turn_id,))]
     fact = memory.recall_engine.add_fact(text, stored, former="correction")
     if not fact:
-        for evidence_id in stored:  # no note left behind without its fact
-            memory.store.revoke(evidence_id, reason="correction not stored", by="user")
+        withdraw_messages(memory, stored, why="correction not stored")
         raise ValueError("the correction could not be stored as a fact")
     memory.recall_engine._mark_formed(stored, "formed")  # it is its fact already
     memory.recall_engine.refresh()
@@ -1280,11 +1437,12 @@ def change(memory: Any, action: str, ident: str, *, to: str = "", reason: str = 
             # Only what this run withdraws is restored by its undo: a message an earlier run
             # withdrew stays withdrawn until that run is undone.
             revoked = [m for m in messages if memory.store.state(m) == "active"]
-            for evidence_id in revoked:
-                memory.store.revoke(evidence_id, reason=why, by="user")
+            briefing_keys = _briefings(memory.home, retired)
+            withdraw_messages(memory, revoked, why=why)
             engine.refresh()
             engine.delete_facts(retired)  # a fact corrected on its own keeps its messages
             extra = cascade(memory, retired, to=fact)
+            extra["briefings"] = sorted(set(extra["briefings"]) | set(briefing_keys))
             record.update(_withdrawn=revoked, _facts_back=kept + extra["facts_back"],
                           facts_withdrawn=len(retired),
                           same_claim_withdrawn=len(extra["same_claim"]))

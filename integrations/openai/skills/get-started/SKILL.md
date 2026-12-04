@@ -15,9 +15,9 @@ NeoCore team unless the user later opts in to "Help improve NeoSift".
    - download a small embedding model (~35 MB, checked against a pinned fingerprint);
    - on a computer with a graphics card, also install NeoSift, the local relevance filter
      (a larger download). The user can skip it with `--no-sift`;
-   - add NeoCore's memory server and two hooks to `~/.codex/config.toml` (and to the other AI
-     tools it finds), so memory is recalled before each prompt and each turn
-     is saved. Codex asks the user to trust new hooks the first time; NeoCore never trusts them
+   - add NeoCore's memory server and three hooks to `~/.codex/config.toml` (and to the other AI
+     tools it finds), so memory is recalled before each prompt, each turn is saved, and a
+     compacted chat is shown the user's other chats again. Codex asks the user to trust new hooks the first time; NeoCore never trusts them
      for the user.
    Ask for a go. Do nothing until the user agrees.
 3. **Install**, once they agree:

@@ -125,7 +125,8 @@ def test_a_transcript_rewritten_shorter_is_uploaded_again(tmp_path: Path,
         return {"results": [{"status": "captured"} for _ in turns]}
 
     monkeypatch.setattr(client, "_call", call)
-    remote = type("R", (), {"valid": True, "key_file": "k", "upload": True})()
+    remote = client.Remote("http://127.0.0.1:9", "k")
+    monkeypatch.setattr(client, "load", lambda _: remote)
     home = tmp_path / "home"
     home.mkdir()
     (home / client.UPLOAD_OFFSETS).write_text(json.dumps({str(path): 359_666_337}))

@@ -1,4 +1,4 @@
-"""Memory tools an AI calls on purpose: profile, search, open, timeline, facts, remember.
+"""Memory tools an AI calls on purpose: profile, search, open, timeline, facts, chats, remember.
 
 The prompt hook feeds memory in automatically; these let the AI look things up with intent ("what
 did we decide about pricing in September?", "show me that whole turn"). Every read is limited to
@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from neocore._time import day_start
 from neocore.assistant import render as dev_render
 from neocore.assistant import sleep as dev_sleep
 from neocore.assistant import validity as dev_validity
@@ -28,6 +29,13 @@ TEXT = 600  # characters of each hit shown by search; ``open`` shows the whole t
 FACT_PREFIX = "fact_"
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 KINDS = ("all", "facts", "turns", "lessons")
+CHAT_KINDS = ("chats", "threads")
+INSTRUCTIONS = (
+    "The user's shared memory across all their AIs and machines. Search it when earlier work, "
+    "decisions or preferences may matter; open a hit for the whole turn. neocore_chats lists the "
+    "user's other chats by their cards (each chat's own summary); open a card before answering "
+    "about that chat's subject. Remember only what the user asks you to keep; report a "
+    "correction with neocore_feedback.")
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 
@@ -206,9 +214,42 @@ class Tools:
             lines.append(f"- [{ident}] {_day(at)}{' · ' + where if where else ''} — {line}")
         return "\n".join(lines)
 
+    def chats(self, args: dict[str, Any], scopes: frozenset[str]) -> str:
+        """Chats by their cards (``neocore.assistant.cards``), or the thread map
+        (``neocore.assistant.threads``). No model call."""
+        from neocore.assistant import cards, threads
+
+        self._marks(scopes)
+        kind = args.get("kind") or "chats"
+        if kind not in CHAT_KINDS:
+            raise ToolError(f"kind must be one of {', '.join(CHAT_KINDS)}")
+        host = _text(args.get("host"), "host", size=40)
+        since, until = _date(args.get("since"), "since"), _date(args.get("until"), "until")
+        query = _text(args.get("query"), "query", size=500)
+        if kind == "threads":
+            return threads.map_text(self._rows, scopes, query=query,
+                                    limit=_limit(args.get("limit"), threads.MAP_LINES))
+        # The asking chat is left out of its own list: its transport says which it is (the
+        # MCP request's ``_meta``, or the host's session in the MCP server's environment), as
+        # a hidden argument (``memory._with_conversation``), never one the AI fills in.
+        return cards.chats_text(self._rows, scopes, host=host, since=since, until=until,
+                                limit=_limit(args.get("limit"), cards.INDEX_ROWS), query=query,
+                                exclude=_text(args.get("_exclude_chat"), "_exclude_chat",
+                                              size=240))
+
     def open(self, args: dict[str, Any], scopes: frozenset[str]) -> str:
-        ident = _text(args.get("id"), "id", required=True, size=200)
+        chat = _text(args.get("chat"), "chat", size=240)
+        thread = _text(args.get("thread"), "thread", size=200)
+        ident = _text(args.get("id"), "id", required=not (chat or thread), size=200)
         marks, scope_args = self._marks(scopes)
+        if chat or ident.startswith("card_"):
+            from neocore.assistant import cards
+
+            return cards.open_card(self._rows, scopes, card_id="" if chat else ident, chat=chat)
+        if thread or ident.startswith("thr_"):
+            from neocore.assistant import threads
+
+            return threads.open_text(self._rows, scopes, thread or ident)
         if ident.startswith(FACT_PREFIX):
             facts = self._readable_facts([ident], scopes)
             if ident not in facts:
@@ -231,6 +272,13 @@ class Tools:
             "SELECT thread_id,timestamp,metadata_json FROM evidence WHERE evidence_id=? "
             f"AND sensitivity IN ({marks}) AND evidence_id NOT IN ({dev_render.WITHDRAWN})",
             (ident, *scope_args))
+        if not found and not ident.startswith("ev_"):
+            from neocore.assistant import cards
+
+            # A chat key (host:session) or session id given as the id: that chat's card.
+            answer = cards.open_card(self._rows, scopes, chat=ident)
+            if not answer.startswith("No readable chat"):
+                return answer
         if not found:
             return f"No memory with id {ident} that you may read."
         thread, turn_id = str(found[0]["thread_id"]), _turn_id(found[0])
@@ -265,11 +313,11 @@ class Tools:
                  f"evidence_id NOT IN ({dev_render.WITHDRAWN})"]
         params: list[Any] = list(scope_args)
         if since:
-            where.append("timestamp>=?")
-            params.append(since)
+            where.append("neocore_instant(timestamp)>=neocore_instant(?)")
+            params.append(day_start(since))
         if until:
-            where.append("timestamp<?")
-            params.append(until + "T99")  # the whole of that day
+            where.append("neocore_instant(timestamp)<neocore_instant(?)")
+            params.append(day_start(until, following=True))
         if host:
             where.append("thread_id LIKE ?")
             params.append(host.replace("%", "") + ":%")
@@ -306,11 +354,11 @@ class Tools:
         if as_of:  # what held that day: replaced facts count until they were replaced
             until = min(until, as_of) if until else as_of
         if since:
-            where.append("occurred_at>=?")
-            params.append(since)
+            where.append("neocore_day_instant(occurred_at)>=neocore_instant(?)")
+            params.append(day_start(since))
         if until:
-            where.append("occurred_at<?")
-            params.append(until + "T99")
+            where.append("neocore_day_instant(occurred_at)<neocore_instant(?)")
+            params.append(day_start(until, following=True))
         candidates = [str(r["fact_id"]) for r in self._rows(
             "SELECT fact_id FROM recall_facts"  # noqa: S608
             + (" WHERE " + " AND ".join(where) if where else "")
@@ -436,7 +484,7 @@ class Tools:
             return self.feedback(args, write_scope=write_scope, device=device)
         reads = {"neocore_profile": self.profile, "neocore_search": self.search,
                  "neocore_open": self.open, "neocore_timeline": self.timeline,
-                 "neocore_facts": self.facts}
+                 "neocore_facts": self.facts, "neocore_chats": self.chats}
         if name not in reads:
             raise ToolError(f"unknown tool {name}")
         with self.lock:
@@ -450,6 +498,12 @@ _FILTERS: dict[str, Any] = {
     "until": {"type": "string", "description": "up to this date, YYYY-MM-DD"},
     "limit": {"type": "integer", "description": "how many results (default 8, at most 50)"},
 }
+
+# Hints for the host: the reads change nothing and reach nothing outside this memory; the two
+# writes only add (a note, a counted correction), never delete.
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+ADDS_ONLY = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
+             "openWorldHint": False}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -482,10 +536,30 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "neocore_open",
         "description": (
-            "Open one memory by id (from search, timeline or facts): the whole turn, user and "
-            "assistant, with the previous and next turn ids; or a fact with its sources."),
-        "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}},
-                        "required": ["id"]},
+            "Open one memory by id (from search, timeline, facts or chats): the whole turn, user "
+            "and assistant, with the previous and next turn ids; a fact with its sources; or a "
+            "chat card (card_...) with what changed after it; a chat key or session id opens "
+            "that chat's newest card the same way; a thread id (thr_...) opens that thread. "
+            "chat=<chat key, session id or title> opens a chat's newest card; thread=<name> "
+            "opens a thread: the story of one subject across chats."),
+        "inputSchema": {"type": "object", "properties": {
+            "id": {"type": "string"},
+            "chat": {"type": "string", "description": "a chat's key, session id or title"},
+            "thread": {"type": "string", "description": "a thread's name or alias"}}},
+    },
+    {
+        "name": "neocore_chats",
+        "description": (
+            "The user's chats by their cards: each chat's own summary of its goal, state, "
+            "decisions and next steps, written when it was compacted. Lists recent chats newest "
+            "first (time, AI, title, card id), or with query those whose card matches. Open one "
+            "with neocore_open id=<card id>. kind=threads lists the map of subjects followed "
+            "across chats (when the user turned threads on)."),
+        "inputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": list(CHAT_KINDS)},
+            "query": {"type": "string", "description": "words to match in the cards"},
+            "host": _FILTERS["host"], "since": _FILTERS["since"], "until": _FILTERS["until"],
+            "limit": {"type": "integer", "description": "how many (default 15, at most 50)"}}},
     },
     {
         "name": "neocore_timeline",
@@ -547,3 +621,9 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+for _tool in TOOLS:
+    _tool["annotations"] = {"title": _tool["name"].replace("_", " "),
+                            **(ADDS_ONLY if _tool["name"] in ("neocore_remember",
+                                                              "neocore_feedback")
+                               else READ_ONLY)}

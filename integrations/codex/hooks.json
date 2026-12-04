@@ -21,6 +21,17 @@
           }
         ]
       }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "neocore codex-compact-hook --plugin",
+            "timeout": 20
+          }
+        ]
+      }
     ]
   }
 }

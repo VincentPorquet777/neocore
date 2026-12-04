@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.3.15"
+__version__ = "0.4.0"
 
 from neocore.recall import GovernedRecall, RecallResult  # noqa: E402
 from neocore.store import Store  # noqa: E402
@@ -111,11 +111,16 @@ class Memory:
         return self.engine.consolidate(ask, max_calls=max_calls)
 
     def revoke(self, evidence_id: str, *, reason: str) -> None:
-        self.store.revoke(evidence_id, reason=reason)
+        from neocore.assistant import inspector
+
+        inspector.withdraw_messages(self, [evidence_id], why=reason)
 
     def forget(self, evidence_id: str, *, reason: str) -> None:
-        self.store.forget(evidence_id, reason=reason)
-        self.engine.refresh()
+        from neocore.assistant import inspector
+
+        inspector.erase_messages(self, [evidence_id], why=reason)
 
     def abandon_branch(self, branch_id: str, *, reason: str) -> None:
-        self.store.abandon_branch(branch_id, reason=reason)
+        from neocore.assistant import inspector
+
+        inspector.abandon_branch(self, branch_id, why=reason)

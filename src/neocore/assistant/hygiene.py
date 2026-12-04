@@ -212,7 +212,7 @@ def correct(memory: Any, ident: str, *, to: str = "", reason: str = "",
         resting = [r["id"] for r in radius["facts_resting_on_it"]]
         kept = engine.fact_records(resting)
         with changes.run(memory, "correction: message withdrawn", by="cli") as record:
-            memory.store.revoke(ident, reason=reason or "corrected by the user", by="user")
+            inspector.withdraw_messages(memory, [ident], why=reason or "corrected by the user")
             engine.refresh()  # the facts resting on it go now, not at the next pass
             # And what was derived from them: the same claim formed from other messages, and
             # the briefings that used any of them (``inspector.cascade``).

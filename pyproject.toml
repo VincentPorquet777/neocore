@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "neocore-memory"
-version = "0.3.15"
+version = "0.4.0"
 description = "Governed long-term memory for AI assistants: recalls only what the moment needs. Shared memory for Claude Code and Codex."
 readme = "README.md"
 license = "Apache-2.0"
@@ -21,7 +21,17 @@ dependencies = []
 
 [project.optional-dependencies]
 # Dense recall (bge-small) and sleep. Without them recall is lexical (BM25) only.
-embed = ["numpy>=1.24,<3", "onnxruntime>=1.17,<2", "tokenizers>=0.15,<1"]
+embed = [
+    "numpy>=1.24,<3",
+    "onnxruntime>=1.17,<1.24; python_version < '3.11'",
+    "onnxruntime>=1.17,<2; python_version >= '3.11'",
+    "tokenizers>=0.15,<1",
+]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[dependency-groups]
+# The same tools for `uv run python -m pytest` in a fresh environment (uv installs this group
+# by default); the `dev` extra above stays for pip.
 dev = ["pytest>=8", "ruff>=0.5"]
 
 [project.scripts]

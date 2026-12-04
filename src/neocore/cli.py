@@ -9,10 +9,14 @@
     neocore share on | off | status | send | delete     (opt-in: help train NeoSift)
     neocore rules add | remove | list | check | build | stats | off | on   (``neocore rules -h``)
     neocore why add | observe | for | list | capture   (why code is the way it is, shown before changes)
-    neocore update [status | auto on|off]   install the newest release now (checked daily)
+    neocore update [check | status | rollback | on | notify | off | pin X | unpin | idle N]
+                    install the newest release now (it is checked daily and installed by
+                    itself once your assistant is idle; ``neocore update -h``)
     neocore uninstall
     neocore doctor [--network]      (--network: prove capture, import and recall stay local)
     neocore recall "QUERY" | status | stats | sync ...  (memory commands: ``neocore memory -h``)
+    neocore chats [--query Q] | card ID|CHAT   each chat's own card (its goal, state, next steps)
+    neocore threads [NAME] [--run] [--clear]   opt-in: subjects followed across chats
     neocore import chatgpt|claude|claude-mem [PATH] [--list] [--only X] [--since D] [--until D]
                    [--yes] [--no-facts]   past conversations into memory (a preview without --yes)
     neocore forget CONVERSATION     (``'import:chatgpt:*'``: every conversation of one import)
@@ -31,9 +35,17 @@
     neocore disconnect
     neocore server init | serve | keys | scopes | audit | export | forget  (shared memory)
 
-Setup only edits what it names: ``~/.claude/settings.json`` (two hooks, merged, a backup kept)
-and ``~/.codex/config.toml`` (an MCP server and two hooks inside marked lines). Codex asks you
-to trust new hooks the first time they run; NeoCore never marks them trusted for you.
+Setup only edits what it names: ``~/.claude/settings.json`` (four hooks, merged, a backup
+kept), ``~/.claude/CLAUDE.md`` (the chat card recipe between marked lines, a backup kept; not
+with ``"chat_cards": false``) and ``~/.codex/config.toml`` (an MCP server and three hooks inside
+marked lines). Codex asks you to trust new hooks the first time they run; NeoCore never marks
+them trusted for you.
+
+Chat cards (``neocore.assistant.cards``): when Claude Code compacts a chat, its summary is saved
+as that chat's card, and a new or compacted chat is shown the other chats' cards (no model call).
+Codex chats get cards only with ``"codex_cards": true`` (a capped background writer, one model
+call per compaction). Threads (``"chat_threads": true``) follow one subject across chats, built
+by a capped nightly pass. Both opt-ins are off by default.
 Other AI tools found on this machine (Gemini CLI, Cursor, GitHub Copilot CLI, opencode) get
 what their hooks allow, merged into their own settings files (``neocore.tools``).
 
@@ -114,7 +126,9 @@ def _is_ours(hook: dict[str, Any]) -> bool:
 
 
 def claude_hooks(settings: dict[str, Any]) -> dict[str, Any]:
-    """``settings`` with NeoCore's two hooks, replacing any earlier NeoCore hooks."""
+    """``settings`` with NeoCore's hooks, replacing any earlier NeoCore hooks: recall on each
+    prompt, a sync when a reply ends, the compaction summary saved as the chat's card, and the
+    other chats' index when a chat starts or is compacted (no model call in any of them)."""
     python = f'"{_python()}" -m neocore'
     hooks = dict(settings.get("hooks") or {})
     wanted = {
@@ -122,6 +136,10 @@ def claude_hooks(settings: dict[str, Any]) -> dict[str, Any]:
                              "timeout": 10},
         "Stop": {"type": "command", "command": f"{python} claude-stop-hook", "timeout": 10,
                  "async": True},
+        "PostCompact": {"type": "command", "command": f"{python} claude-compact-hook",
+                        "timeout": 20},
+        "SessionStart": {"type": "command", "command": f"{python} claude-session-hook",
+                         "timeout": 10},
     }
     for event, hook in wanted.items():
         groups = [
@@ -195,6 +213,12 @@ def codex_block() -> str:
         'type = "command"',
         f'command = "{run} codex-stop-hook"',
         "timeout = 10",
+        "",
+        "[[hooks.PostCompact]]",
+        "[[hooks.PostCompact.hooks]]",
+        'type = "command"',
+        f'command = "{run} codex-compact-hook"',
+        "timeout = 20",
         END,
     ]) + "\n"
 
@@ -423,6 +447,35 @@ def embedder_command(args: argparse.Namespace) -> None:
           "NeoCore memory server for them to use it.")
 
 
+def _claude_md() -> Path:
+    return Path.home() / ".claude" / "CLAUDE.md"
+
+
+def card_guidance(add: bool) -> str:
+    """Add (or take out) the chat card recipe in ``~/.claude/CLAUDE.md``, so Claude Code writes
+    its compaction summary as the chat's card. A file whose own text already asks for a NeoCore
+    card is left as it is. A backup is kept beside the file."""
+    from neocore.assistant import cards
+
+    path = _claude_md()
+    raw = path.read_bytes().decode("utf-8") if path.exists() else ""
+    # The file's own line endings: a file written with CRLF throughout stays so, any other is
+    # left byte for byte as it was outside the recipe (no newline translation either way).
+    crlf = "\r\n" in raw and raw.count("\r\n") == raw.count("\n")
+    text = raw.replace("\r\n", "\n") if crlf else raw
+    new = cards.with_guide(text) if add else cards.without_guide(text)
+    if new == text:
+        return "unchanged"
+    if not add and not new.strip() and path.exists():
+        _backup(path)
+        path.unlink()
+        return "removed"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _backup(path)
+    path.write_bytes((new.replace("\n", "\r\n") if crlf else new).encode("utf-8"))
+    return "added" if add else "removed"
+
+
 def install_hooks(*, claude: bool, codex: bool) -> None:
     """Add (or refresh) NeoCore's hooks and MCP server; earlier files are backed up first."""
     plans = _rule_plans()
@@ -471,6 +524,10 @@ def setup(args: argparse.Namespace) -> None:
     plan.append(f"background model for facts, sleep and lessons: {llm.backend(config)}")
     if not args.no_claude:
         plan.append(f"Claude Code hooks in {_claude_settings()}")
+        if config.get("chat_cards", True) is not False:
+            plan.append(f"chat cards: the compaction recipe in {_claude_md()} (between marked "
+                        "lines, a backup kept), so each compaction summary becomes the chat's "
+                        "card; off: \"chat_cards\": false")
     if not args.no_codex:
         plan.append(f"Codex MCP server and hooks in {_codex_config()}")
     others = _other_tools(args.tools)
@@ -506,6 +563,8 @@ def setup(args: argparse.Namespace) -> None:
         config["share"] = _ask_share()
     memory._write_json(config_path, config)
     install_hooks(claude=not args.no_claude, codex=not args.no_codex)
+    if not args.no_claude and config.get("chat_cards", True) is not False:
+        card_guidance(add=True)
     for tool in others:
         try:
             tools.install(tool)
@@ -514,7 +573,7 @@ def setup(args: argparse.Namespace) -> None:
     print("Done. Your next prompt starts the memory daemon; existing Claude Code and Codex "
           "history is read on the first sync (`neocore sync`).")
     if not args.no_codex:
-        print("Codex will ask you to trust the two NeoCore hooks the first time they run.")
+        print("Codex will ask you to trust the three NeoCore hooks the first time they run.")
 
 
 def uninstall(_: argparse.Namespace) -> None:
@@ -529,6 +588,7 @@ def uninstall(_: argparse.Namespace) -> None:
         path.write_text(without_codex_block(text, RULES_BEGIN, RULES_END), encoding="utf-8")
     for tool in tools.TOOLS:
         tools.uninstall(tool)
+    card_guidance(add=False)
     print(f"Hooks removed. Your memory is still in {memory.HOME}; delete that folder to erase it.")
 
 
@@ -587,12 +647,45 @@ def doctor(args: argparse.Namespace) -> None:
         "rules check": {**rules.summary(),
                         "claude-code hooks installed": RULES_MODULE in claude,
                         "codex hooks installed": RULES_BEGIN in codex},
+        "chat cards": _cards_status(config, claude),
     }
     share = _other_language_share(memory.HOME / "neocore.db")
     if share is not None and share >= 0.3 and _language(config) == "english":
         checks["language"] = (f"{share:.0%} of your latest messages are not in English: "
                               "`neocore embedder multilingual` recalls them much better")
     print(json.dumps(checks, indent=1))
+
+
+def _cards_status(config: dict[str, Any], claude: str) -> dict[str, Any]:
+    """Chat cards, threads and the Codex card writer, as ``doctor`` shows them."""
+    from neocore.assistant import cards, codex_cards, threads
+
+    status: dict[str, Any] = {
+        "chat cards": "on" if cards.enabled(config) else "off (\"chat_cards\": false)",
+        "claude-code compaction hook": "claude-compact-hook" in claude,
+        "compaction recipe in CLAUDE.md": cards.GUIDE_BEGIN in (
+            _claude_md().read_text(encoding="utf-8") if _claude_md().exists() else ""),
+        "codex card writer": "on (at most 15 cards and about 1M tokens a day)"
+        if codex_cards.enabled(config) else "off (opt-in: \"codex_cards\": true)",
+        "threads": "on (one capped pass a night)" if threads.enabled(config)
+        else "off (opt-in: \"chat_threads\": true)",
+    }
+    db = memory.HOME / "neocore.db"
+    if db.exists():
+        import sqlite3
+
+        try:
+            connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+            try:
+                status["cards held"] = connection.execute(
+                    "SELECT count(*) FROM chat_cards").fetchone()[0]
+                status["threads held"] = connection.execute(
+                    "SELECT count(*) FROM threads").fetchone()[0]
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            pass  # an older memory: the tables appear on its next open
+    return status
 
 
 def _other_tools(chosen: str | None) -> list[str]:
@@ -736,19 +829,57 @@ def sift(args: argparse.Namespace) -> None:
 
 
 def forget(args: argparse.Namespace) -> None:
+    """Coordinate the durable upload ban, local scrub and authoritative erasure."""
+    from neocore.assistant import cards
+    from neocore.shared import client
+
+    if args.conversation.endswith("*") and ":" not in args.conversation[:-1]:
+        sys.exit("a wildcard needs a host or source first, e.g. 'import:chatgpt:*'")
+    dry = bool(getattr(args, "dry_run", False))
+    remote = client.load(memory.HOME)
+    if not dry:
+        cards.forget_remote(memory.HOME, args.conversation,
+                            args.reason or "forgotten by the user", defer=True)
+    _forget_local(args)
+    if remote is not None:
+        if dry:
+            receipt = cards.forget_remote(memory.HOME, args.conversation,
+                                           args.reason or "forgotten by the user", dry_run=True)
+        else:
+            from neocore.assistant import card_queue as queue
+
+            cards.send_pending(memory.HOME, remote)
+            with queue.locked(memory.HOME):
+                state, _, _ = queue.refresh(memory.HOME)
+                receipt = {"status": "pending" if any(
+                    entry["conversation"] == args.conversation for entry in state["pending"].values())
+                    else "forgotten"}
+        print("server erasure: " + str(receipt.get("status")))
+
+
+def _forget_local(args: argparse.Namespace) -> None:
     """``neocore forget CONVERSATION [--dry-run]``: the messages and everything built on them,
     for good (``inspector.forget_for_good``), saying what goes from other conversations."""
-    from neocore.assistant import inspector
+    from neocore.assistant import cards, inspector
 
     dry = bool(getattr(args, "dry_run", False))
+    prefix = ""
     if args.conversation.endswith("*"):
         # Every conversation starting so, e.g. 'import:chatgpt:*'; a host at least.
         prefix = args.conversation[:-1]
         if ":" not in prefix:
             sys.exit("a wildcard needs a host or source first, e.g. 'import:chatgpt:*'")
+
+    def held(chat: str, _text: str) -> bool:  # its cards waiting for a memory server
+        return chat.startswith(prefix) if prefix else chat == args.conversation
+
     dev = inspector.open_memory(memory.HOME)
     try:
         if not dry:
+            if prefix:
+                with dev.store.connection() as db:
+                    db.execute("INSERT OR REPLACE INTO chat_cards_forgotten_prefixes "
+                               "VALUES(?,?,?)", (prefix, "", cards.now()))
             stopped = inspector.finish_forget(dev)
             if stopped:
                 print(f"finished an earlier forget that had stopped part way "
@@ -756,18 +887,60 @@ def forget(args: argparse.Namespace) -> None:
         if args.conversation.endswith("*"):
             rows = dev.store.rows("SELECT evidence_id,thread_id FROM evidence WHERE "
                                   "substr(thread_id,1,?)=?", (len(prefix), prefix))
+            carded = {str(r[0]) for r in dev.store.rows(
+                "SELECT DISTINCT chat_key FROM chat_cards WHERE substr(chat_key,1,?)=?",
+                (len(prefix), prefix))}
         else:
             rows = dev.store.rows("SELECT evidence_id,thread_id FROM evidence WHERE thread_id=?",
                                   (args.conversation,))
+            # Its cards go, and none is saved for it again, messages or not.
+            carded = {args.conversation}
+        queued_chats: set[str] = set()
+        if not dry:
+            from neocore.assistant import card_queue as queue
+
+            with queue.locked(memory.HOME):
+                queued_chats = {f"{card.get('host')}:{card.get('session_id')}"
+                                for _, _, value in cards._held_cards(memory.HOME)
+                                if isinstance(card := value.get("card"), dict)
+                                and held(f"{card.get('host')}:{card.get('session_id')}", "")}
+                carded.update(queued_chats)
         ids = [str(row["evidence_id"]) for row in rows]
         conversations = sorted({str(row["thread_id"]) for row in rows})
+        # Chats with cards and no messages (a chat in a scratch folder is not captured, but
+        # may have a card from before): the forget of the messages does not reach them.
+        only_cards = sorted(carded - set(conversations))
+        cards_of = len(dev.store.rows(
+            "SELECT card_id FROM chat_cards WHERE chat_key IN (SELECT value FROM json_each(?))",
+            (json.dumps(only_cards),)))
+        if not cards_of and not queued_chats:
+            # A resumed job already finished this chat. Do not replace its meaningful audit
+            # receipt with a second, empty job (or reopen a completed copy-scrub window).
+            only_cards = [chat for chat in only_cards if not cards._forgets(dev.store.rows, chat)]
         if not ids:
-            print(f"no messages of {args.conversation} in memory: nothing to forget")
+            if dry:
+                print(f"dry run, nothing changed. No messages of {args.conversation} in memory; "
+                      f"this would forget for good {cards_of} chat cards of it.")
+            elif only_cards:
+                inspector.forget_for_good(
+                    dev, [], why=args.reason or "forgotten by the user", what="forget", by="cli",
+                    card_chats=only_cards, conversations=only_cards,
+                    log={"conversation": args.conversation, "chat_cards": cards_of})
+                forgotten = cards_of
+                print(f"no messages of {args.conversation} in memory; forgot {forgotten} chat "
+                      "cards of it, and none is saved for it again")
+            elif dropped := cards.drop_held(memory.HOME, held):
+                print(f"no messages of {args.conversation} in memory; deleted {dropped} chat "
+                      "cards waiting for the memory server")
+            else:
+                print(f"no messages of {args.conversation} in memory: nothing to forget")
             return
         if dry:
             planned = inspector.forget_plan(dev, ids)
             print(f"dry run, nothing changed. This would forget for good {len(ids)} messages of "
-                  f"{args.conversation} and {len(planned['facts'])} facts built on them.")
+                  f"{args.conversation} and {len(planned['facts'])} facts built on them"
+                  + (f", and {cards_of} chat cards of chats with no messages." if cards_of
+                     else "."))
             _same_claim_lines(planned["same_claim"])
             for key in planned["briefings"]:
                 print(f"  briefing {key} removed (written again at the next sync)")
@@ -779,13 +952,18 @@ def forget(args: argparse.Namespace) -> None:
         # claim formed elsewhere, briefings, date ranges and local copies.
         done = inspector.forget_for_good(
             dev, ids, why=args.reason or "forgotten by the user", what="forget", by="cli",
-            conversations=conversations, log={"conversation": args.conversation})
+            conversations=sorted(set(conversations) | set(only_cards)),
+            card_chats=sorted(carded | set(conversations)),
+            log={"conversation": args.conversation})
+        extra = cards.drop_held(memory.HOME, held)  # those of chats with no messages here
+        extra += cards_of
     except (TimeoutError, PermissionError):
         sys.exit(inspector.busy("forget"))
     finally:
         dev.store.close()
     print(f"forgot {len(ids)} messages of {args.conversation}"
-          + (f" and {len(done['facts'])} facts built on them" if done["facts"] else ""))
+          + (f" and {len(done['facts'])} facts built on them" if done["facts"] else "")
+          + (f", and {extra} chat cards of chats with no messages" if extra else ""))
     _same_claim_lines(done["same_claim"], undo=done["undo"])
     _file_clean_line(done)
 
@@ -1246,8 +1424,17 @@ def _set_up_by_hand(command: str) -> bool:
     """Whether ``neocore setup`` already put this hook in the host's own settings: the Claude
     Code and Codex plugins then stay quiet, so a machine set up both ways recalls once."""
     try:
+        if command in ("claude-compact-hook", "claude-session-hook"):
+            # Newer than some setups: the plugin's runs unless setup put this very hook in.
+            settings = memory._read_json(_claude_settings())
+            return any(_is_ours(h) and str(h.get("command") or "").endswith(" " + command)
+                       for groups in (settings.get("hooks") or {}).values()
+                       for g in groups for h in g.get("hooks", []))
         if command.startswith("claude-"):
             return _has_claude_hooks(memory._read_json(_claude_settings()))
+        if command == "codex-compact-hook":
+            text = _codex_config().read_text(encoding="utf-8")
+            return BEGIN in text and f' {command}"' in text.split(BEGIN, 1)[1].split(END, 1)[0]
         if command.startswith("codex-"):
             return BEGIN in _codex_config().read_text(encoding="utf-8")
     except OSError:

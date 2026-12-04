@@ -3,12 +3,14 @@
 #   powershell -ExecutionPolicy Bypass -File install.ps1 setup
 #   powershell -ExecutionPolicy Bypass -File install.ps1 connect --url URL --key-file FILE
 #
-# Makes (or reuses) a private Python in %USERPROFILE%\.neocore\venv, installs NeoCore into it
-# and runs `neocore` with the arguments given. Running it again upgrades and changes nothing
-# twice. NEOCORE_PACKAGE picks what to install (a wheel file, for instance).
+# Makes (or reuses) a private Python in %USERPROFILE%\.neocore\venv, installs NeoCore's latest
+# release from PyPI into it and runs `neocore` with the arguments given. Running it again
+# upgrades and changes nothing twice. The Python it makes is NeoCore's own, so NeoCore keeps it
+# up to date by itself (`neocore update status`). NEOCORE_PACKAGE picks what to install (a
+# wheel file, for instance).
 $ErrorActionPreference = 'Stop'
 
-$Package = if ($env:NEOCORE_PACKAGE) { $env:NEOCORE_PACKAGE } else { 'neocore-memory[embed] @ git+https://github.com/VincentPorquet777/neocore' }
+$Package = if ($env:NEOCORE_PACKAGE) { $env:NEOCORE_PACKAGE } else { 'neocore-memory[embed]' }
 $Venv = if ($env:NEOCORE_VENV) { $env:NEOCORE_VENV } else { Join-Path $HOME '.neocore\venv' }
 $Python = Join-Path $Venv 'Scripts\python.exe'
 
@@ -23,7 +25,8 @@ $uv = Get-Command uv -ErrorAction SilentlyContinue
 if (-not (Test-Path $Python)) {
     New-Item -ItemType Directory -Force (Split-Path $Venv) | Out-Null
     if ($uv) {
-        & uv venv -q --python '>=3.10' $Venv
+        # --seed: pip inside, so updates work even where uv is not on the PATH
+        & uv venv -q --seed --python '>=3.10' $Venv
         if ($LASTEXITCODE -ne 0) { Fail "uv could not make $Venv" }
     } else {
         $found = $null
@@ -37,6 +40,8 @@ if (-not (Test-Path $Python)) {
         & $found[0] $found[1] -m venv $Venv
         if ($LASTEXITCODE -ne 0) { Fail "could not make $Venv" }
     }
+    # NeoCore's own environment: it may update itself here (neocore.update)
+    New-Item -ItemType File -Force (Join-Path $Venv 'neocore-owned') | Out-Null
 }
 
 Write-Host "Installing $Package into $Venv ..."

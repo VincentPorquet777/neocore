@@ -369,8 +369,9 @@ def test_rules_never_install_hooks_on_a_host_neocore_is_not_set_up_on(
     cli.install_hooks(claude=True, codex=False)   # setup now installs them
     claude = json.loads(homes["claude"].read_text(encoding="utf-8"))
     assert claude["theme"] == "dark"
-    assert "session-start --host claude-code" in claude["hooks"]["SessionStart"][0]["hooks"][0][
-        "command"]
+    starts = [h["command"] for g in claude["hooks"]["SessionStart"] for h in g["hooks"]]
+    assert any("session-start --host claude-code" in c for c in starts)
+    assert any(c.endswith(" claude-session-hook") for c in starts)  # the chat index beside it
     assert "PreToolUse" not in claude["hooks"]   # a standing rule needs no tool hook
 
 

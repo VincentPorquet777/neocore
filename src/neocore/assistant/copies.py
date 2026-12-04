@@ -94,7 +94,18 @@ def replace(temporary: Path, path: Path, wait: float = REPLACE_WAIT) -> None:
         except PermissionError:
             if time.monotonic() >= end:
                 raise
-            time.sleep(0.01)
+            time.sleep(min(0.01, max(0.0, end - time.monotonic())))
+
+
+@contextmanager
+def file_lock(path: Path, wait: float = 0.0, busy: str = "busy") -> Iterator[None]:
+    """An OS lock on ``path`` (made when missing) for the block: one holder across processes,
+    dropped by the OS if the holder dies. ``TimeoutError`` after ``wait`` seconds."""
+    handle = _take(path, time.monotonic() + wait, busy)
+    try:
+        yield
+    finally:
+        _release(handle)
 
 
 def _take(path: Path, end: float,

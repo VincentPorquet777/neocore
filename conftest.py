@@ -8,7 +8,11 @@ code itself refuses on it (no backend found on its own, every ``ask`` and hosted
 no detached sync starts), and processes the tests start inherit it. ``monkeypatch.undo()`` in a
 test cannot take it away. A test that checks a real ``ask`` builds its command with
 ``subprocess.run`` stubbed and clears the flag for itself only (``monkeypatch.delenv``). The
-fixture below adds the stand-ins on top."""
+fixture below adds the stand-ins on top.
+
+Tests never update NeoCore either: ``NEOCORE_NO_UPDATE`` turns the daily PyPI check off for the
+session, and no background ``neocore update apply`` is ever started. ``test_update`` clears the
+flag for itself and stubs the network, the installer and the clock."""
 
 from __future__ import annotations
 
@@ -17,10 +21,11 @@ from typing import Any
 
 import pytest
 
-from neocore import llm
+from neocore import llm, update
 from neocore.assistant import memory as dev_memory
 
 os.environ[llm.NO_MODEL] = "1"
+os.environ["NEOCORE_NO_UPDATE"] = "1"
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +34,7 @@ def _no_real_model(monkeypatch: pytest.MonkeyPatch) -> None:
     # find the CLI and spend real calls after the test is over. Tests that check the spawn
     # replace this with their own stand-in.
     monkeypatch.setattr(dev_memory, "_detached", lambda *args: None)
+    monkeypatch.setattr(update, "spawn_apply", lambda: None)
     monkeypatch.setattr(llm, "backend",
                         lambda config: str((config or {}).get("llm") or "none"))
     real_asker = llm.asker

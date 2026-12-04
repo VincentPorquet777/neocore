@@ -20,6 +20,7 @@ from typing import Any
 
 from neocore.assistant.validity import label as _validity_label
 from neocore.recall import _SPEAKER_PREFIX, _parse_time, word_count
+from neocore.store import NOT_ACTIVE
 
 # -- repairing and comparing text ---------------------------------------------------------------
 
@@ -183,9 +184,7 @@ def project_name(cwd: str) -> str:
 
 # Evidence whose latest access decision is not "active" (revoked or forgotten). The order
 # written (rowid) breaks a tie on the clock.
-WITHDRAWN = ("SELECT d.evidence_id FROM evidence_access d WHERE d.state<>'active' "
-             "AND d.rowid=(SELECT x.rowid FROM evidence_access x "
-             "WHERE x.evidence_id=d.evidence_id ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)")
+WITHDRAWN = NOT_ACTIVE
 
 
 def unreadable_source(marks: str, fact: str) -> str:

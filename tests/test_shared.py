@@ -462,8 +462,10 @@ def test_a_server_holds_a_recall_only_once_its_key_confirms_it(rig: Rig, tmp_pat
     # The client side: ``ask(ack=True)`` then ``acknowledge`` once printed.
     key_file = tmp_path / "laptop.key"
     keys.write_key_file(key_file, key)
-    remote = client.Remote(url=f"http://127.0.0.1:{rig.port}", key_file=str(key_file))
     home = tmp_path / "dev"
+    manage.connect(home, url=f"http://127.0.0.1:{rig.port}", key_file=key_file)
+    remote = client.load(home)
+    assert remote is not None
     answer = client.ask(remote, home, "zebra gateway port", "chat2", "claude-code",
                         since="", ack=True)
     assert "8791" in answer["text"] and answer["receipt"]["request_id"]

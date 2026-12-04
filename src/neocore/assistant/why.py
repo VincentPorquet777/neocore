@@ -10,7 +10,7 @@ the predicted outcome and the observed one.
 A record (``why.jsonl``, append-only, one JSON object per line)::
 
     {"id": "w-1a2b3c4d", "at": "2026-11-25T12:07:19Z", "by": "claude-code",
-     "model": "Claude Opus 5.5", "host": "anigma", "domain": "neocore",
+     "model": "Claude Opus 5.5", "host": "gateway-host-2", "domain": "neocore",
      "anchors": ["src/neocore/shared/client.py", "upload_new"],
      "change": "upload_new reads a transcript again from 0 when it shrank",
      "cause": "Claude Code rewrites long transcripts shorter; the saved offset pointed past the end",

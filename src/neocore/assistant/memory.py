@@ -23,6 +23,13 @@ Commands (``neocore <command>``; ``neocore setup`` installs the hooks):
     claude-stop-hook     Stop hook: starts a detached ``sync`` and returns immediately
     codex-prompt-hook    the same two hooks for Codex (``[hooks]`` in ``~/.codex/config.toml``)
     codex-stop-hook
+    claude-compact-hook  PostCompact: Claude Code's compaction summary becomes the chat's card
+    claude-session-hook  SessionStart: the other chats' cards, newest first (no model call)
+    codex-compact-hook   Codex PostCompact: the index shows again on the next prompt; with
+                         ``"codex_cards": true`` a capped writer makes the card
+                         (``neocore.assistant.codex_cards``)
+    chats [--query Q]    recent chats with a card; ``card ID|CHAT`` opens one
+    threads [NAME]       the opt-in map of subjects across chats (``--run``, ``--clear``)
     serve                warm localhost daemon used by the hooks and tools (idle-exits)
     embed-all            embed every span not yet embedded (one-off backlog)
     mcp                  stdio MCP server with the memory tools (syncs every few minutes)
@@ -59,6 +66,35 @@ BRANCH = "main"
 ASSISTANT_CHARACTERS = 8000
 RECALL_BUDGET = 8000
 MIN_PROMPT_TERMS = 3
+CARD_EXTRA = 20  # new items an overview request's second search (with the chat's goal) may add
+
+# "What's the latest?", "give me an update", "catch me up": a request for the chat's overall
+# picture is about the chat's own subject, whatever the last reply was about. Only these read the
+# chat's card (``card_context``). Any other prompt, however short, answers the last reply ("go
+# ahead and test it"): steering every short prompt by the card made 31 of 43 real ones worse
+# (blind-judged useful minus off-topic items) and only 9 better, where steering just these made
+# 10 of 15 real overview requests better and 4 worse.
+_OVERVIEW = re.compile(
+    r"\bwhat'?s the latest\b|\bwhat is the latest\b|\bany (?:news|updates?)\b"
+    r"|\b(?:give|get|send) me (?:a|an|the) (?:quick |short |brief |full )?"
+    r"(?:update|status|progress report)\b|\b(?:status|progress) update\b|\bupdate,? please\b"
+    r"|\bhow(?:'s| is| are) (?:everything|things|it all|we doing)\b"
+    r"|\bwhere (?:are|were) we\b|\bwhere we(?:'re| are) at\b|\bwhere are things\b"
+    r"|\bcatch me up\b|\bbring me up to (?:speed|date)\b"
+    r"|\b(?:haven'?t|have not) (?:been )?follow(?:ed|ing)\b"
+    r"|\bwhat'?s (?:going on|happening)\s*\?",
+    re.I,
+)
+
+
+def asks_for_overview(prompt: str) -> bool:
+    """Whether ``prompt`` asks for the chat's overall picture rather than about the last reply."""
+    return bool(_OVERVIEW.search(" ".join(prompt.replace("\u2019", "'").split())))
+
+
+def scored_prompt(query: str, focus: str) -> str:
+    """What the relevance scorer reads as the prompt: the prompt, then the chat's goal."""
+    return f"{query}\n[this chat] {focus}" if focus else query
 
 
 @dataclass(frozen=True)
@@ -642,6 +678,11 @@ class DevMemory:
         if not (turn.session_id and turn.turn_id) or is_scratch_project(turn.project):
             return "rejected"
         conversation = f"{turn.host}:{turn.session_id}"
+        from neocore.assistant import cards
+
+        if any(not (scopes := json.loads(row[0] or "[]")) or scope in scopes
+               for row in cards._forgets(self.store.rows, conversation)):
+            return "rejected"
         stored = self.store.capture_turn(
             thread_id=conversation,
             # Branch identity is global, so each conversation owns its branch.
@@ -652,6 +693,7 @@ class DevMemory:
             occurred_at=turn.occurred_at or None,
             scope=scope,
             metadata={"host": turn.host, "project": turn.project},
+            respect_chat_tombstone=True,
         )
         return "captured" if stored else "duplicate"
 
@@ -764,8 +806,10 @@ class DevMemory:
             thread = f"{host}:{exclude_session}"
             excluded = [
                 str(r["evidence_id"])
-                for r in rows("SELECT evidence_id FROM evidence WHERE thread_id=? AND timestamp>=?",
-                              (thread, since))
+                for r in rows("SELECT evidence_id FROM evidence WHERE thread_id=? AND "
+                              "(neocore_instant(timestamp) IS NULL OR neocore_instant(?) IS NULL "
+                              "OR neocore_instant(timestamp)>=neocore_instant(?))",
+                              (thread, since, since))
             ]
             if last is None:
                 recent = _bounded_stage(
@@ -791,7 +835,23 @@ class DevMemory:
         budget = int(self.config.get("budget_bytes") or RECALL_BUDGET)
         pool: dict[str, Any] = {"budget_bytes": budget, "top_facts": 40}
         inquiry, expanded = query, False
+        focus = ""
+        card_note: dict[str, Any] = {}
         scored = self.gate.wide and self.gate.reads(query)
+        if (scored and exclude_session and self.config.get("card_context", True)
+                and asks_for_overview(query)):
+            # The chat's own card says what a request for the overall picture is about ("give
+            # me an update" in a chat about the billing service means that service, whatever
+            # the last reply was about): its goal steers this recall's search and scoring. The
+            # card itself is never injected. Optional: recall goes on without it.
+            import sqlite3
+
+            try:
+                ident, focus = self._chat_focus(host, exclude_session, allowed, deadline)
+                if ident:
+                    card_note["id"] = ident
+            except (sqlite3.Error, OSError, ValueError, TimeoutError) as error:
+                card_note["error"] = type(error).__name__
         if scored:
             # Only the best-scored items are injected, so recall wide from a query without
             # paths/URLs. A short follow-up ("ok do it") answers the assistant's last reply, so
@@ -950,6 +1010,25 @@ class DevMemory:
 
         items = eligible(result)
         lap("items")
+        if focus:
+            # The prompt read with the chat's goal: what the chat is about, which neither the
+            # prompt's words nor the last reply's may reach. Its best new items follow the main
+            # search's (they are scored in the same pass). Searching with the goal instead of
+            # the last reply's opening was worse: on 15 real overview requests it lost to recall
+            # without the card in 8 (this way: 10 better, 4 worse).
+            from neocore.assistant.filter import clean_query
+
+            extra_card = int(self.config.get("card_extra", CARD_EXTRA))
+            try:
+                led = (eligible(search(clean_query(query) + "\n" + focus))
+                       if extra_card > 0 else [])
+            except TimeoutError:
+                led = []
+            have = {i["id"] for i in items}
+            added = [i for i in led if i["id"] not in have][:extra_card]
+            items += added
+            card_note["added"] = len(added)
+            lap("card")
         extra = int(self.config.get("solo_extra", SOLO_EXTRA)) if expanded else 0
         if extra > 0:
             # The reply's opening steers a short follow-up toward the current topic and away
@@ -1004,7 +1083,12 @@ class DevMemory:
                                 "host": host, "mode": self.gate.mode, "status": "deadline",
                                 "kept": 0}
         else:
-            keep, record = self.gate.select(query, scorer_context(), items, host, timeout=scoring)
+            # The scorer reads the chat's goal after the prompt, so a memory of the chat's
+            # subject outranks one about the last reply's side topic.
+            keep, record = self.gate.select(scored_prompt(query, focus), scorer_context(), items,
+                                            host, timeout=scoring)
+        if card_note:
+            record["card"] = {**card_note, "chars": len(focus)}
         if (deadline and keep == [] and record.get("status") == "error:TimeoutError"
                 and not briefing):
             raise TimeoutError("recall deadline")
@@ -1034,7 +1118,8 @@ class DevMemory:
                 pool_items += more
                 lap("hop")
                 if more and keep is not None:
-                    keep = self.gate.extend(query, scorer_context(), keep, more, record,
+                    keep = self.gate.extend(scored_prompt(query, focus), scorer_context(),
+                                            keep, more, record,
                                             timeout=deadline.remaining() if deadline else None)
                     lap("hop_select")
             except TimeoutError:
@@ -1211,6 +1296,22 @@ class DevMemory:
             entry = _read_json(self.home / "held.json").get(f"{host}:{session}") or {}
         return entry if _epoch_order(since, str(entry.get("since") or "")) == 0 else {}
 
+    def _chat_focus(self, host: str, session: str, scopes: Collection[str],
+                    deadline: RecallDeadline | None) -> tuple[str, str]:
+        """The asking chat's newest card the asker may read: its id and its focus (goal and
+        next step, ``cards.card_focus``). ``("", "")`` when the chat has none. No model call."""
+        from neocore.assistant import cards
+        from neocore.assistant.filter import clean_query
+
+        def read() -> tuple[str, str]:
+            found = cards.readable(self.store.rows, scopes, chat_key=f"{host}:{session}")
+            if not found:
+                return "", ""
+            focus = clean_query(cards.card_focus(found[0].text, found[0].title))
+            return found[0].card_id, " ".join(focus.split())
+
+        return _bounded_stage(read, deadline)
+
     def _held(self, host: str, session: str, since: str) -> set[str]:
         return set(self._entry(host, session, since).get("ids", []))
 
@@ -1381,6 +1482,21 @@ class DevMemory:
                             fact_support=self.recall_engine.fact_support))
                     except Exception as error:  # the model may be away; the next sync retries
                         receipt["profile"].append({"error": type(error).__name__})
+        from neocore.assistant import threads as dev_threads
+
+        if ask is not None and dev_threads.enabled(self.config) and not send:
+            # A forget is running in another process: the pass waits for the next sync rather
+            # than spend calls on material the forget is taking out.
+            receipt["threads"] = "busy"
+        elif ask is not None and dev_threads.enabled(self.config):
+            # Opt-in: one capped pass a night, none when nothing is new (threads.py).
+            renew()
+            try:
+                receipt["threads"] = dev_threads.nightly(
+                    self, _renewing(ask, renew),
+                    set().union(*(profile_scopes or [frozenset({SCOPE})])))
+            except Exception as error:  # noqa: BLE001 - the next night tries again
+                receipt["threads"] = {"error": type(error).__name__}
         return receipt
 
 
@@ -1572,7 +1688,10 @@ def _sync_due(home: Path | None = None, now: float | None = None) -> bool:
 
 
 def _sync(home: Path | None = None) -> dict[str, Any]:
+    from neocore import update
+
     home = home or HOME
+    update.register_served_home(home)
     lock = home / "sync.lock"
     home.mkdir(parents=True, exist_ok=True)
     if not _claim_sync(lock):
@@ -1582,25 +1701,30 @@ def _sync(home: Path | None = None) -> dict[str, Any]:
     except OSError:
         pass
     try:
+        from neocore.shared import client
+
+        if (remote := client.load(home)) is not None:
+            return {**client.upload_new(remote, home, keep=lambda: _renew_sync(lock)),
+                    **_maybe_update(home)}
         memory = DevMemory(home)
 
         def keep() -> None:
             _renew_sync(lock)
 
-        return {"ingested": memory.ingest(keep), **memory.maintain(keep), **_maybe_update()}
+        return {"ingested": memory.ingest(keep), **memory.maintain(keep), **_maybe_update(home)}
     finally:
         _release_sync(lock)
 
 
-def _maybe_update() -> dict[str, Any]:
+def _maybe_update(home: Path | None = None) -> dict[str, Any]:
     """The once-a-day update check (``neocore.update``); never costs the sync."""
     try:
         from neocore import update
 
-        result = update.check(HOME)
+        result = update.check(home or HOME)
     except Exception:  # noqa: BLE001
         return {}
-    return {} if result.get("status") in ("not due", "off") else {"update": result}
+    return {} if result.get("status") in ("off", "current") else {"update": result}
 
 
 # -- hosts ----------------------------------------------------------------------------------
@@ -1633,9 +1757,10 @@ def _alive(pid: int) -> bool:
         kernel.CloseHandle(handle)  # 259 = STILL_ACTIVE
 
 
-def _claim_daemon(lock: Path | None = None) -> bool:
+def _claim_daemon(lock: Path | None = None, *, max_age: float | None = None) -> bool:
     """One warm daemon per store: claim ``serve.lock`` (or ``lock``) unless a live process
-    holds it."""
+    holds it. ``max_age``: a lock older than this is taken over even when a process with its
+    id is alive (after a restart the id can be another process's)."""
 
     lock = lock or HOME / "serve.lock"
     for _ in range(2):
@@ -1643,12 +1768,19 @@ def _claim_daemon(lock: Path | None = None) -> bool:
             descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             try:
-                holder = int(lock.read_text(encoding="utf-8").strip() or 0)
-            except (OSError, ValueError):
-                holder = 0
-            if _alive(holder):
-                return False
-            lock.unlink(missing_ok=True)  # left by a daemon that died
+                age = time.time() - lock.stat().st_mtime
+                text = lock.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue  # released meanwhile
+            holder = int(text) if text.isdigit() else 0
+            if max_age is None or age < max_age:
+                # An empty lock was made a moment ago: its holder writes its id next.
+                if (not text and age < 10) or _alive(holder):
+                    return False
+            try:
+                lock.unlink(missing_ok=True)  # left by a daemon that died
+            except OSError:
+                return False  # held open elsewhere (Windows): the next try may claim it
             continue
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(str(os.getpid()))
@@ -1662,7 +1794,12 @@ def serve() -> None:
     import secrets
     import socket
 
+    from neocore import update
+
     HOME.mkdir(parents=True, exist_ok=True)
+    if update.installing(HOME):
+        return  # an update is replacing the code: the next prompt starts it on the new code
+    update.register_served_home(HOME)
     if not _claim_daemon():
         return
     try:
@@ -1834,10 +1971,13 @@ def _serve(token: str, socket: Any) -> None:
     owner = _Owner(memory, _Compactions())
     # Published only once warm: start-up takes ~30 s, and a prompt that connected meanwhile
     # waited out its whole timeout (5 of 6 after a release) instead of hearing "starting".
+    # ``stop``: it can be asked to stop before an update replaces its code (``neocore.update``).
     _write_json(HOME / "daemon.json",
-                {"port": listener.getsockname()[1], "token": token, "pid": os.getpid()})
+                {"port": listener.getsockname()[1], "token": token, "pid": os.getpid(),
+                 "version": __version__, "stop": True})
     sockets = threading.BoundedSemaphore(16)
     activity = [time.monotonic()]
+    stop = threading.Event()
 
     def handle(connection: Any) -> None:
         try:
@@ -1857,6 +1997,9 @@ def _serve(token: str, socket: Any) -> None:
                                              "acked": acked}
                 elif action == "tool":
                     reply = owner.tool(request)
+                elif action == "stop":  # an update is about to replace the code
+                    stop.set()
+                    reply = {"state": "ok"}
                 elif time.time() > float(request.get("deadline") or "inf"):
                     # its hook gave up (or is about to); recalling would delay the next one
                     reply = {"error": "late"}
@@ -1877,13 +2020,17 @@ def _serve(token: str, socket: Any) -> None:
     running, looked = update.installed(), time.monotonic()
     loaded = _embedder_dir()
     try:
-        while time.monotonic() - activity[0] < IDLE_SECONDS:
+        while not stop.is_set() and time.monotonic() - activity[0] < IDLE_SECONDS:
             if time.monotonic() - looked > 60:
                 looked = time.monotonic()
                 if update.installed() != running:
                     break  # updated: the next prompt starts a daemon on the new code
                 if _embedder_dir() != loaded:
                     break  # `neocore embedder` switched model: the next prompt loads it
+                try:  # local only (update.json, no network): starts a waiting update once idle
+                    update.check(HOME, network=False)
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 connection, _ = listener.accept()
             except TimeoutError:
@@ -2129,7 +2276,13 @@ def claude_prompt_hook(host: str = "claude-code") -> None:
     try:
         if os.environ.get("NEOCORE_DISABLED"):
             return
+        from neocore import update
+
+        update.touch_activity(HOME)  # in use: an update waits (``neocore.update``)
         event = read_event()
+        # A reply can run for many minutes without a memory call: no update until it ends.
+        update.turn_started(HOME, str(event.get("session_id") or ""))
+        update.record_turn_hooks(HOME, host)
         prompt, replaced = _repair(str(event.get("prompt") or ""))
         prompt = prompt.strip()
         if host == "codex":
@@ -2138,14 +2291,25 @@ def claude_prompt_hook(host: str = "claude-code") -> None:
                                   str(event.get("transcript_path") or ""), started=started,
                                   deadline=deadline, request_id=request_id, replaced=replaced)
         answer, remote = found if found is not None else ({}, None)
+        context = [str(answer["text"])] if answer.get("text") else []
+        left = HOOK_SECONDS - 1.5 - (time.monotonic() - started)
+        if host == "codex" and left >= 1:
+            # Codex has no SessionStart hook: the other chats' index rides on a chat's first
+            # prompt and on its first after each compaction (cards.codex_index).
+            from neocore.assistant import cards
+
+            try:
+                index = cards.codex_index(HOME, str(event.get("session_id") or ""),
+                                          min(4.0, left))
+            except Exception:  # noqa: BLE001 - the index never costs the prompt its recall
+                index = ""
+            context = [index, *context] if index else context
         output: dict[str, Any] = {}
-        if answer.get("text"):
+        if context:
             output["hookSpecificOutput"] = {"hookEventName": "UserPromptSubmit",
-                                            "additionalContext": answer["text"]}
+                                            "additionalContext": "\n\n".join(context)}
         notices = [str(answer["notice"])] if answer.get("notice") else []
         if host in NOTICE_HOSTS:
-            from neocore import update
-
             notices += [n for n in [update.take_notice(HOME)] if n]
         if notices:
             output["systemMessage"] = " ".join(notices)  # shown to the user, not the model
@@ -2158,10 +2322,24 @@ def claude_prompt_hook(host: str = "claude-code") -> None:
         return  # never block the prompt
 
 
-def claude_stop_hook() -> None:
+def claude_stop_hook(session: str | None = None) -> None:
+    """``Stop`` hook (Claude Code and Codex; other hosts' reply hooks pass ``session``): the
+    reply has ended, so an update no longer waits for it; then the background sync."""
     if os.environ.get("NEOCORE_DISABLED"):
         return
+    from neocore import update
     from neocore.shared import client
+
+    if session is None:
+        try:
+            event = read_event()
+        except Exception:  # noqa: BLE001 - no event: the reply's mark ages out by itself
+            event = {}
+        session = str(event.get("session_id") or "") if isinstance(event, dict) else ""
+    update.touch_activity(HOME)
+    # This hook runs in the background: it may finish after the next prompt's hook, whose mark
+    # must stay. Only marks made before this process started are this reply's.
+    update.turn_ended(HOME, session, update.process_started())
 
     remote = client.load(HOME)
     if remote is None:
@@ -2172,8 +2350,10 @@ def claude_stop_hook() -> None:
 
 def _upload() -> dict[str, Any]:
     """Send this machine's new turns to the memory server, one upload at a time."""
+    from neocore import update
     from neocore.shared import client
 
+    update.register_served_home(HOME)
     remote = client.load(HOME)
     if remote is None:
         return {"skipped": "not connected to a memory server"}
@@ -2221,25 +2401,265 @@ def _tool_daemon(name: str, arguments: Any) -> dict[str, Any] | None:
 MCP_CONVERSATION = uuid.uuid4().hex[:16]
 
 
-def _with_conversation(name: str, arguments: Any) -> Any:
-    if name != "neocore_feedback" or not isinstance(arguments, dict):
+def _asking_chat(params: Any) -> str:
+    """The chat whose AI calls a tool, so its own chat list leaves it out: the MCP request's
+    ``_meta`` ("neocore/exclude_chat"), else Claude Code's session in this MCP server's
+    environment ('' when neither says)."""
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    given = meta.get("neocore/exclude_chat") if isinstance(meta, dict) else None
+    if isinstance(given, str) and given.strip():
+        return given.strip()[:200]
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+    return f"claude-code:{session[:120]}" if session else ""
+
+
+def _with_conversation(name: str, arguments: Any, params: Any = None) -> Any:
+    """``arguments`` with what the transport knows and the AI does not fill in: the chat
+    process for feedback, the asking chat for the chat list."""
+    if not isinstance(arguments, dict):
         return arguments
-    return {**arguments, "_conversation": f"mcp-{MCP_CONVERSATION}"}
+    if name == "neocore_feedback":
+        return {**arguments, "_conversation": f"mcp-{MCP_CONVERSATION}"}
+    asking = _asking_chat(params) if name == "neocore_chats" else ""
+    return {**arguments, "_exclude_chat": asking} if asking else arguments
+
+
+TOOLS_CHANGED = json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+RELAY_LOOK = 2.0  # seconds between looks at the installed version, per request
+# The newer server gets this long for each answer (a tool call has TOOL_SECONDS, after waiting
+# up to DAEMON_WAIT for a daemon to start); silent longer, it counts as not answering.
+RELAY_WAIT = TOOL_SECONDS + DAEMON_WAIT + 30.0
+
+
+class _Relay:
+    """A chat keeps its MCP server for its whole life, so a release would otherwise reach it
+    only when the chat restarts. Once a different release is installed here (and its install
+    has finished), a fresh server running it answers every later request, and the host is told
+    the tool list changed. If that server will not start, this one carries on."""
+
+    def __init__(self) -> None:
+        from neocore import update
+
+        self.loaded = update.installed_version()
+        self.out = threading.Lock()
+        self.look = threading.Lock()
+        self.switched = threading.Event()
+        self.refused = ""  # a release whose server would not start: not tried again
+        self.looked = float("-inf")
+        self.params: dict[str, Any] = {}
+        self.proc: subprocess.Popen[str] | None = None
+        self.lines: Any = None  # the newer server's output lines (None at its end)
+
+    def send(self, line: str) -> None:
+        with self.out:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+
+    def due(self) -> bool:
+        """True once requests go to the installed release (a local look every 2 s at most)."""
+        if self.switched.is_set():
+            return True
+        with self.look:
+            if self.switched.is_set() or time.monotonic() - self.looked < RELAY_LOOK:
+                return self.switched.is_set()
+            self.looked = time.monotonic()
+            from neocore import update
+
+            found = update.installed_version()
+            if not self.loaded or found in ("", self.loaded, self.refused) or \
+                    update.installing(HOME):
+                return False
+            self.switched.set()
+        self.send(TOOLS_CHANGED)
+        return True
+
+    @staticmethod
+    def command() -> list[str]:
+        return [sys.executable, "-m", "neocore", "mcp"]
+
+    def _reply(self, proc: subprocess.Popen[str], ident: Any) -> str | None:
+        """The newer server's answer to ``ident``; its notifications pass straight through.
+        None when it ends, or says nothing for ``RELAY_WAIT``."""
+        import queue
+
+        while True:
+            try:
+                line = self.lines.get(timeout=RELAY_WAIT)
+            except queue.Empty:
+                return None
+            if line is None:
+                return None
+            line = line.rstrip("\n")
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and message.get("id") == ident and "method" not in message:
+                return line
+            self.send(line)
+
+    def _start(self) -> subprocess.Popen[str]:
+        import queue
+
+        proc = subprocess.Popen(  # noqa: S603
+            self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+            creationflags=_NO_WINDOW)
+        lines: queue.Queue[str | None] = queue.Queue()
+
+        def pump() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    lines.put(line)
+            except (OSError, ValueError):
+                pass
+            lines.put(None)
+
+        threading.Thread(target=pump, name="neocore-relay", daemon=True).start()
+        self.lines = lines
+        return proc
+
+    def forward(self, line: str, ident: Any) -> str | None:
+        """Hand one message to the installed release's server: its answer ("" for a
+        notification), or None when it does not answer (this process answers from now on)."""
+        try:
+            proc = self.proc
+            if proc is None or proc.poll() is not None:
+                proc = self.proc = self._start()
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": "neocore-upgrade",
+                                             "method": "initialize", "params": self.params})
+                                 + "\n" + json.dumps({"jsonrpc": "2.0",
+                                                      "method": "notifications/initialized"})
+                                 + "\n")
+                proc.stdin.flush()
+                if self._reply(proc, "neocore-upgrade") is None:
+                    raise OSError("the installed release's MCP server did not start")
+            assert proc.stdin is not None
+            proc.stdin.write(line.rstrip("\n") + "\n")
+            proc.stdin.flush()
+            reply = "" if ident is None else self._reply(proc, ident)
+            if reply is None:
+                raise OSError("the installed release's MCP server stopped")
+            return reply
+        except (OSError, ValueError):
+            from neocore import update
+
+            self.refused = update.installed_version()
+            self.switched.clear()
+            self.close()
+            return None
+
+    def close(self) -> None:
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()  # the newer server ends with its input
+        except OSError:
+            pass
+        if proc.poll() is not None:
+            return
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _mcp_loop(relay: _Relay, answer: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    """Read the host's messages; answer each here (``answer``: the whole reply), or through
+    the relay once a different release is installed."""
+    from neocore import update
+
+    host = "unknown"
+    try:
+        for line in sys.stdin:
+            try:
+                request = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(request, dict):
+                continue
+            method, ident = request.get("method"), request.get("id")
+            if method == "initialize":
+                params = request.get("params")
+                info = params.get("clientInfo") if isinstance(params, dict) else None
+                host = str(info.get("name") or "unknown") if isinstance(info, dict) else "unknown"
+            if not os.environ.get("NEOCORE_UPDATE_PROBE") or method == "tools/call":
+                update.record_host(HOME, host)
+            if method == "tools/call":
+                update.touch_activity(HOME)  # in use: an update waits
+            if method != "initialize" and relay.due():
+                reply = relay.forward(line, ident)
+                if reply is not None:
+                    if reply:
+                        relay.send(reply)
+                    continue
+            if ident is None:
+                if method == "notifications/initialized":
+                    # A host that reconnects a restarted server may keep the tool list it had;
+                    # asking it to list them again costs one cheap request.
+                    relay.send(TOOLS_CHANGED)
+                continue  # a notification
+            if method == "initialize":
+                params = request.get("params")
+                relay.params = dict(params) if isinstance(params, dict) else {}
+            relay.send(json.dumps(answer(request)))
+    finally:
+        relay.close()
+
+
+def _mcp_answer(request: dict[str, Any], call: Callable[[dict[str, Any]], dict[str, Any]]
+                ) -> dict[str, Any]:
+    """The reply to one request: ``initialize``, the tool list and ``ping`` here; a tool call
+    by ``call`` (its whole reply)."""
+    from neocore.shared.tools import INSTRUCTIONS, TOOLS, protocol_version
+
+    method, ident = request.get("method"), request.get("id")
+    params = request.get("params") if isinstance(request.get("params"), dict) else {}
+    if method == "initialize":
+        result: dict[str, Any] = {
+            "protocolVersion": protocol_version(params.get("protocolVersion")),
+            "capabilities": {"tools": {"listChanged": True}},
+            "serverInfo": {"name": "neocore", "version": __version__},
+            "instructions": INSTRUCTIONS,
+        }
+    elif method == "tools/list":
+        result = {"tools": TOOLS}
+    elif method == "tools/call":
+        return call(request)
+    elif method == "ping":
+        result = {}
+    else:
+        return {"jsonrpc": "2.0", "id": ident,
+                "error": {"code": -32601, "message": "method not found"}}
+    return {"jsonrpc": "2.0", "id": ident, "result": result}
 
 
 def mcp_server() -> None:
     """stdio MCP server with the memory tools (``neocore.shared.tools``): with ``remote.json``
     each call goes to the memory server, under this device's key and scopes; otherwise to the
-    warm local daemon, which keeps the one loaded copy of the index for every chat."""
+    warm local daemon, which keeps the one loaded copy of the index for every chat. A release
+    installed while it runs answers through it (``_Relay``)."""
+    from neocore import llm, update
     from neocore.shared import client
+
+    if not os.environ.get("NEOCORE_UPDATE_PROBE"):
+        update.register_served_home(HOME)
 
     if hasattr(sys.stdin, "reconfigure"):  # hosts write UTF-8; Windows would read cp1252
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     remote = client.load(HOME)
+    relay = _Relay()
+    stopped = threading.Event()
 
     def background() -> None:
-        while True:
+        while not stopped.is_set():
             try:
+                if relay.due():
+                    return  # the installed release's server syncs from now on
                 if not _sync_due():
                     pass
                 elif remote is None:
@@ -2248,20 +2668,32 @@ def mcp_server() -> None:
                     _upload()
             except Exception:
                 pass
-            time.sleep(SYNC_EVERY)
+            stopped.wait(60)  # local file checks; stop when this server's stdio closes
 
-    threading.Thread(target=background, daemon=True).start()
-    if remote is not None:
-        _remote_mcp(remote)
-        return
-    from neocore.shared.tools import TOOLS, ToolError, Tools, protocol_version
+    worker = None
+    if not os.environ.get("NEOCORE_UPDATE_PROBE") and not llm.models_off():
+        worker = threading.Thread(target=background, daemon=True)
+        worker.start()
+    try:
+        if remote is not None:
+            _remote_mcp(remote, relay)
+        else:
+            _local_mcp(relay)
+    finally:
+        stopped.set()
+        if worker is not None:
+            worker.join(timeout=1)
+
+
+def _local_mcp(relay: _Relay) -> None:
+    from neocore.shared.tools import ToolError, Tools
 
     own: dict[str, Any] = {}  # this process's own copy, only when no daemon can start
 
-    def call(name: str, arguments: Any) -> tuple[str, bool]:
+    def call(name: str, arguments: Any, params: Any = None) -> tuple[str, bool]:
         if name == "neocore_recall":  # the single tool of 0.2: a search by another name
             name = "neocore_search"
-        arguments = _with_conversation(name, arguments)
+        arguments = _with_conversation(name, arguments, params)
         try:
             answer = _tool_daemon(name, arguments)
             if answer is not None:
@@ -2277,79 +2709,54 @@ def mcp_server() -> None:
         except Exception as error:  # report, never crash the host
             return f"(memory unavailable: {type(error).__name__})", True
 
-    for line in sys.stdin:
-        try:
-            request = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(request, dict):
-            continue
-        method, ident = request.get("method"), request.get("id")
-        if ident is None:
-            continue  # notification
+    def tool(request: dict[str, Any]) -> dict[str, Any]:
         params = request.get("params") if isinstance(request.get("params"), dict) else {}
-        if method == "initialize":
-            result: dict[str, Any] = {
-                "protocolVersion": protocol_version(params.get("protocolVersion")),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "neocore", "version": __version__},
-            }
-        elif method == "tools/list":
-            result = {"tools": TOOLS}
-        elif method == "tools/call":
-            text, failed = call(str(params.get("name") or ""), params.get("arguments") or {})
-            result = {"content": [{"type": "text", "text": text}], "isError": failed}
-        elif method == "ping":
-            result = {}
-        else:
-            print(json.dumps({"jsonrpc": "2.0", "id": ident,
-                              "error": {"code": -32601, "message": "method not found"}}),
-                  flush=True)
-            continue
-        print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+        text, failed = call(str(params.get("name") or ""), params.get("arguments") or {},
+                            params)
+        return {"jsonrpc": "2.0", "id": request.get("id"),
+                "result": {"content": [{"type": "text", "text": text}], "isError": failed}}
+
+    _mcp_loop(relay, lambda request: _mcp_answer(request, tool))
 
 
-def _remote_mcp(remote: Any) -> None:
+def _remote_mcp(remote: Any, relay: _Relay | None = None) -> None:
     """The memory tools of the server this device is connected to. ``initialize`` and the tool
     list are answered here, so a host starts even while the server is away; calls go to it."""
     from neocore.shared import client
-    from neocore.shared.tools import TOOLS, protocol_version
 
-    for line in sys.stdin:
-        try:
-            request = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(request, dict) or request.get("id") is None:
-            continue  # a notification
-        method, ident = request.get("method"), request.get("id")
+    def tool(request: dict[str, Any]) -> dict[str, Any]:
         params = request.get("params") if isinstance(request.get("params"), dict) else {}
-        if method == "initialize":
-            reply: Any = {"jsonrpc": "2.0", "id": ident, "result": {
-                "protocolVersion": protocol_version(params.get("protocolVersion")),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "neocore", "version": __version__}}}
-        elif method == "tools/list":
-            reply = {"jsonrpc": "2.0", "id": ident, "result": {"tools": TOOLS}}
-        elif method == "ping":
-            reply = {"jsonrpc": "2.0", "id": ident, "result": {}}
-        elif method == "tools/call":
-            arguments = _with_conversation(str(params.get("name")), params.get("arguments"))
-            if arguments is not params.get("arguments"):
-                request = {**request, "params": {**params, "arguments": arguments}}
-            reply = client.mcp(remote, HOME, request)
-        else:
-            reply = {"jsonrpc": "2.0", "id": ident,
-                     "error": {"code": -32601, "message": "method not found"}}
-        print(json.dumps(reply), flush=True)
+        arguments = _with_conversation(str(params.get("name")), params.get("arguments"),
+                                       params)
+        if arguments is not params.get("arguments"):
+            request = {**request, "params": {**params, "arguments": arguments}}
+        return client.mcp(remote, HOME, request)
+
+    _mcp_loop(relay or _Relay(), lambda request: _mcp_answer(request, tool))
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="neocore")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("sync", "claude-prompt-hook", "claude-stop-hook", "codex-prompt-hook",
-                 "codex-stop-hook", "mcp", "status", "serve", "embed-all", "upload"):
+                 "codex-stop-hook", "mcp", "status", "serve", "embed-all", "upload",
+                 "claude-compact-hook", "claude-session-hook", "codex-compact-hook"):
         sub.add_parser(name)
+    sub.add_parser("codex-card-writer").add_argument("event_file")
+    one = sub.add_parser("chats", help="recent chats with a card, newest first")
+    one.add_argument("--query", default="")
+    one.add_argument("--host", default="")
+    one.add_argument("--limit", type=int, default=15)
+    sub.add_parser("card", help="one chat's card and what changed after it").add_argument(
+        "id", help="a card id, or a chat (host:session, session id or title)")
+    one = sub.add_parser("cards", help="explicit per-chat permission after a legacy upgrade")
+    one.add_argument("action", choices=("allow", "block"))
+    one.add_argument("chat", help="one whole chat key (host:session)")
+    one = sub.add_parser("threads", help="opt-in: subjects followed across chats")
+    one.add_argument("name", nargs="?", default="")
+    one.add_argument("--run", action="store_true",
+                     help="run the capped pass now (needs \"chat_threads\": true and a model)")
+    one.add_argument("--clear", action="store_true", help="delete the map and its stories")
     sub.add_parser("recall").add_argument("query")
     sub.add_parser("stats").add_argument("--days", type=float, default=7.0)
     sub.add_parser("reopen-history").add_argument("--calls", type=int, default=0)
@@ -2366,6 +2773,42 @@ def main(argv: list[str] | None = None) -> None:
         claude_prompt_hook("codex")
     elif args.command in ("claude-stop-hook", "codex-stop-hook"):
         claude_stop_hook()
+    elif args.command in ("claude-compact-hook", "claude-session-hook"):
+        from neocore.assistant import cards
+
+        (cards.compact_hook if args.command == "claude-compact-hook" else cards.session_hook)()
+    elif args.command == "codex-compact-hook":
+        from neocore.assistant import codex_cards
+
+        codex_cards.compact_hook()
+    elif args.command == "codex-card-writer":
+        from neocore.assistant import codex_cards
+
+        try:
+            result = codex_cards.writer(Path(args.event_file), HOME)
+        except Exception as error:  # noqa: BLE001 - detached: the log is the only witness
+            result = f"error {type(error).__name__}"
+        (HOME / codex_cards.FOLDER).mkdir(parents=True, exist_ok=True)
+        with (HOME / codex_cards.FOLDER / "writer.log").open("a", encoding="utf-8") as log:
+            log.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                  "result": result}) + "\n")
+    elif args.command == "cards":
+        from neocore.assistant import cards
+        from neocore.shared import client
+        from neocore.store import Store
+
+        if client.load(HOME) is not None:
+            print("Run cards allow/block on the authoritative memory server.")
+            return
+        store = Store(HOME / "neocore.db")
+        try:
+            cards.permission(store, args.chat, allow=args.action == "allow")
+        finally:
+            store.close()
+        print(f"Cards for {args.chat}: {args.action} recorded; erasure tombstones still apply.")
+    elif args.command in ("chats", "card", "threads"):
+        sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]  # Windows console
+        print(_cards_command(args))
     elif args.command == "mcp":
         mcp_server()
     elif args.command == "serve":
@@ -2440,6 +2883,68 @@ def main(argv: list[str] | None = None) -> None:
             "vectors": rows("SELECT count(*) n FROM recall_vectors")[0]["n"],
             "facts": rows("SELECT count(*) n FROM recall_facts")[0]["n"],
         }, indent=1))
+
+
+def _cards_command(args: argparse.Namespace) -> str:
+    """``neocore chats``, ``card`` and ``threads``: read here, or from the memory server this
+    machine is connected to (through its own tools, under the key's scopes). No model call,
+    except ``threads --run``."""
+    from neocore.assistant import cards, threads
+    from neocore.shared import client
+
+    if args.command == "chats":
+        tool, arguments = "neocore_chats", {"query": args.query, "host": args.host,
+                                            "limit": args.limit}
+    elif args.command == "card":
+        key = "id" if args.id.startswith("card_") else "chat"
+        tool, arguments = "neocore_open", {key: args.id}
+    elif args.name:
+        tool, arguments = "neocore_open", {"thread": args.name}
+    else:
+        tool, arguments = "neocore_chats", {"kind": "threads"}
+    remote = client.load(HOME)
+    if remote is not None:
+        if args.command == "threads" and (args.run or args.clear):
+            return "The memory server keeps the threads: run this there."
+        reply = client.mcp(remote, HOME, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                          "params": {"name": tool, "arguments": arguments}})
+        result = reply.get("result") if isinstance(reply, dict) else None
+        if not isinstance(result, dict):
+            return str((reply or {}).get("error", {}).get("message") or "no answer")
+        return "".join(str(c.get("text") or "") for c in result.get("content") or []
+                       if isinstance(c, dict))
+    memory = DevMemory(embedder=None)
+    rows, scopes = memory.store.rows, {SCOPE}
+    if args.command == "chats":
+        return cards.chats_text(rows, scopes, host=args.host, limit=args.limit,
+                                query=args.query)
+    if args.command == "card":
+        return (cards.open_card(rows, scopes, card_id=args.id) if args.id.startswith("card_")
+                else cards.open_card(rows, scopes, chat=args.id))
+    if args.clear:
+        from neocore.assistant import inspector
+
+        try:
+            gone = inspector.clear_threads(memory)
+        except TimeoutError:
+            return "Threads are busy; clear them after the current pass finishes."
+        return f"Deleted {gone} threads and their stories."
+    if args.run:
+        if not threads.enabled(memory.config):
+            return "Threads are off: set \"chat_threads\": true in config.json first."
+        ask = _ask(memory.config)
+        if ask is None:
+            return "No background model configured (llm in config.json)."
+        # The background sync's budget for today: a run never adds calls past the caps.
+        from datetime import datetime
+
+        budget = threads.Budget.night(memory.store, memory.config,
+                                      datetime.now().astimezone().strftime("%Y-%m-%d"))
+        return json.dumps([threads.form(memory.store, scope, ask, config=memory.config,
+                                        budget=budget, force=True)
+                           for scope in sorted(scopes)], indent=1)
+    return (threads.open_text(rows, scopes, args.name) if args.name
+            else threads.map_text(rows, scopes))
 
 
 def _remote_status() -> dict[str, Any] | None:

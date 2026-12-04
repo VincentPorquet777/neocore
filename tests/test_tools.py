@@ -113,7 +113,7 @@ def test_gemini_prompt_hook_adds_recall_and_reply_hook_keeps_the_turn(home: Path
 
     monkeypatch.setattr(memory, "recall_for_prompt", recall)
     monkeypatch.setattr(memory, "confirm_delivery", lambda *a: confirmed.append(a))
-    monkeypatch.setattr(memory, "claude_stop_hook", lambda: None)
+    monkeypatch.setattr(memory, "claude_stop_hook", lambda *a, **k: None)
     event = {"session_id": "g1", "prompt": "which port does the memory server use?",
              "cwd": "/srv/app", "hook_event_name": "BeforeAgent"}
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(event)))
@@ -136,7 +136,7 @@ def test_cursor_hooks_let_the_prompt_through_and_pair_prompt_with_reply(home: Pa
                                                                        capsys) -> None:
     monkeypatch.setattr(memory, "recall_for_prompt",
                         lambda *a, **k: pytest.fail("Cursor's prompt hook cannot add recall"))
-    monkeypatch.setattr(memory, "claude_stop_hook", lambda: None)
+    monkeypatch.setattr(memory, "claude_stop_hook", lambda *a, **k: None)
     base = {"conversation_id": "c9", "workspace_roots": ["/work/site"]}
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({**base, "prompt": "fix the nav"})))
     hosts.main(["cursor", "prompt"])

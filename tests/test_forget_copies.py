@@ -467,7 +467,7 @@ def test_a_fact_only_forget_keeps_every_unrelated_undo(tmp_path: Path) -> None:
     for run in (unrelated, related):  # the briefing copy resting on its facts went from both
         copies = "".join(p.read_text(encoding="utf-8")
                          for p in (tmp_path / changes.UNDO / run).iterdir())
-        assert "listens on port 8793" not in copies and "Vincent's memory server" not in copies
+        assert "listens on port 8793" not in copies and "the owner's memory server" not in copies
         assert "Restart the memory server on port 8793" not in copies
     dev = memory.DevMemory(tmp_path, embedder=None)
     assert changes.undo(dev, unrelated)["messages_restored"] == 1

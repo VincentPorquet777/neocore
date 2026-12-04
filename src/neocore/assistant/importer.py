@@ -48,6 +48,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, TextIO
 
+from neocore._time import register
 from neocore.store import evidence_id_for
 
 SOURCES = {"chatgpt": "ChatGPT", "claude-ai": "Claude.ai", "claude-mem": "claude-mem"}
@@ -680,6 +681,7 @@ class _Existing:
         self.db: sqlite3.Connection | None = None
         if db_path.exists():
             self.db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            register(self.db)
 
     def split(self, ids: list[str]) -> tuple[dict[str, list[str] | None], dict[str, str],
                                              dict[str, tuple[str, str]]]:
@@ -700,9 +702,12 @@ class _Existing:
                         f"WHERE evidence_id IN ({marks})", batch):
                     present[str(evidence_id)] = _source_ids(meta)
                 for evidence_id, state, by, words in self.db.execute(
-                        "SELECT evidence_id,state,authorized_by,tombstone_hash FROM "
+                        "SELECT evidence_id,CASE WHEN state='active' AND "
+                        "neocore_instant(created_at) IS NULL THEN 'revoked' ELSE state END,"
+                        "authorized_by,tombstone_hash FROM "
                         f"evidence_access WHERE evidence_id IN ({marks}) "
-                        "ORDER BY created_at,rowid", batch):
+                        "ORDER BY neocore_instant(created_at) IS NULL,"
+                        "neocore_instant(created_at),rowid", batch):
                     if state == "forgotten":
                         forgotten[str(evidence_id)] = str(words or "")
                     decided[str(evidence_id)] = (str(state), str(by))
@@ -946,9 +951,11 @@ def _replace_older(dev: Any, record: Record, to: str) -> None:
     (a reply switched back to after a regenerate) go into ``to``, which holds the same words,
     with their facts (``Store.move``)."""
     if record.replaces:
-        dev.store.move(record.replaces, to, by=IMPORT,
-                       reason="stored again as the turn's newest revision (the chat shows this "
-                              "reply again after a regenerate)")
+        from neocore.assistant import inspector
+
+        inspector.move_messages(dev, record.replaces, to, by=IMPORT,
+            why="stored again as the turn's newest revision (the chat shows this reply again "
+                "after a regenerate)")
 
 
 def _follow_branch(existing: _Existing, dev: Any, conversation: Conversation,
@@ -966,11 +973,12 @@ def _follow_branch(existing: _Existing, dev: Any, conversation: Conversation,
     moved["unformed"] += existing.unformed(back)
     if dev is None:
         return
-    for evidence_id in aside:
-        dev.store.revoke(evidence_id, by=IMPORT,
-                         reason=f"{SOURCES[conversation.source]} no longer shows it (the prompt "
-                                "was edited or the reply regenerated); an import that shows it "
-                                "again brings it back")
+    if aside:
+        from neocore.assistant import inspector
+
+        inspector.withdraw_messages(dev, aside, by=IMPORT,
+            why=f"{SOURCES[conversation.source]} no longer shows it (the prompt was edited or "
+                "the reply regenerated); an import that shows it again brings it back")
     for evidence_id in back:
         dev.store.restore(evidence_id, by=IMPORT,
                           reason=f"{SOURCES[conversation.source]} shows it again")

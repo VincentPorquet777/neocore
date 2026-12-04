@@ -62,6 +62,9 @@ def _read_only(home: Path) -> Iterator[sqlite3.Connection]:
     db = sqlite3.connect(f"{(home / 'neocore.db').resolve().as_uri()}?mode=ro", uri=True,
                          timeout=30)
     db.row_factory = sqlite3.Row
+    from neocore._time import register
+
+    register(db)
     try:
         yield db
     finally:

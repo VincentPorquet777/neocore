@@ -99,11 +99,13 @@ def note_erased(home: Path, ids: Collection[str]) -> None:
     """A forget erased ``ids`` (messages and facts): written down before it edits the undo
     runs, so a run that ends after that takes them out of its record. Ids only, never text.
     Called holding the copies lock."""
+    from neocore._time import erasure_instant, instant
     from neocore.assistant import copies
 
     path = home / ERASED
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=ERASED_DAYS)).strftime("%Y%m%dT%H%M%S")
-    kept = [line for line in _erased_lines(path) if str(line.get("at") or "") >= cutoff]
+    cutoff = instant((datetime.now(timezone.utc) - timedelta(days=ERASED_DAYS)).isoformat())
+    kept = [line for line in _erased_lines(path)
+            if (stamp := erasure_instant(line.get("at"))) is None or stamp >= cutoff]
     kept.append({"at": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f"),
                  "ids": sorted(set(ids))})
     temporary = path.with_name(f"{ERASED}.{os.getpid()}.tmp")
@@ -129,8 +131,12 @@ def _erased_lines(path: Path) -> list[dict[str, Any]]:
 
 def erased(home: Path, since: str = "") -> set[str]:
     """Every id a forget erased since ``since`` (a run id's start: ``%Y%m%dT%H%M%S%f``)."""
+    from neocore._time import erasure_instant
+
+    boundary = erasure_instant(since)
     return {str(i) for line in _erased_lines(home / ERASED)
-            if str(line.get("at") or "") >= since for i in line.get("ids") or []}
+            if boundary is None or (stamp := erasure_instant(line.get("at"))) is None
+            or stamp >= boundary for i in line.get("ids") or []}
 
 
 def _unerase(memory: Any, facts_back: list[dict[str, Any]]) -> None:
@@ -186,7 +192,9 @@ def _settle(memory: Any, run_id: str, private: dict[str, Any]) -> dict[str, Any]
 
 def _facts_since(store: Any, since: str) -> list[str]:
     return [str(r["fact_id"]) for r in store.rows(
-        "SELECT fact_id FROM recall_facts WHERE formed_at>=? ORDER BY formed_at", (since,))]
+        "SELECT fact_id FROM recall_facts WHERE "
+        "neocore_instant(formed_at)>=neocore_instant(?) ORDER BY neocore_instant(formed_at)",
+        (since,))]
 
 
 @contextmanager
@@ -376,8 +384,10 @@ def _undo(memory: Any, run_id: str) -> dict[str, Any]:
         raise ValueError("undo these later runs first: " + ", ".join(later))
     folder = home / UNDO / run_id
     deleted = memory.recall_engine.delete_facts(target["facts"])
-    for evidence_id in target.get("withdraw_on_undo") or []:
-        memory.store.revoke(evidence_id, reason="undo " + run_id, by="user")
+    if target.get("withdraw_on_undo"):
+        from neocore.assistant import inspector
+
+        inspector.withdraw_messages(memory, target["withdraw_on_undo"], why="undo " + run_id)
     withdrawn = target.get("withdrawn") or []
     for evidence_id in withdrawn:
         memory.store.restore(evidence_id, reason="undo " + run_id, by="user")

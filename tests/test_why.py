@@ -31,7 +31,7 @@ def test_a_path_anchor_matches_the_edited_file_and_a_shell_command_naming_it(hom
     edit = {"file_path": "C:\\work\\openneocore\\scripts\\release\\neocore_deploy.sh",
             "old_string": "x", "new_string": "y"}
     assert why.matches(record, edit) == ["scripts/release/neocore_deploy.sh"]
-    assert why.matches(record, {"command": "bash /tmp/b153/neocore_deploy.sh willow deploy"})
+    assert why.matches(record, {"command": "bash /tmp/b153/neocore_deploy.sh customer-a deploy"})
     assert why.matches(record, {"command": "sed -i 's/IDLE_MIN=10/IDLE_MIN=2/' x"}) == ["IDLE_MIN"]
     assert not why.matches(record, {"file_path": "/repo/scripts/neocore_deploy.sh.bak"})
     assert not why.matches(record, {"command": "echo idle_minutes"})
@@ -40,8 +40,8 @@ def test_a_path_anchor_matches_the_edited_file_and_a_shell_command_naming_it(hom
 
 def test_the_record_shows_cause_rationale_prediction_and_what_happened(home: Path) -> None:
     record = _deploy_gate()
-    why.observe(record["id"], "held", "b152 waited for Charlie, no lost replies")
-    text = why.context(why.relevant(why.load(), {"command": "neocore_deploy.sh charlie deploy"}))
+    why.observe(record["id"], "held", "b152 waited for customer B, no lost replies")
+    text = why.context(why.relevant(why.load(), {"command": "neocore_deploy.sh customer-b deploy"}))
     for part in ("Changed: Deploy refuses", "Root cause: A deploy restarts",
                  "Why this way: Never deploy", "Expected: No lost replies",
                  "Observed: held", "b152 waited"):
@@ -145,7 +145,7 @@ def test_reading_an_anchored_file_shows_nothing_changing_it_does(home: Path) -> 
         assert why.read_only(command) and not why.matches(record, {"command": command})
     for command in ("sed -i 's/10/2/' scripts/release/neocore_deploy.sh",
                     "cat new > scripts/release/neocore_deploy.sh",
-                    "ssh h 'bash /tmp/b1/neocore_deploy.sh charlie deploy'"):
+                    "ssh h 'bash /tmp/b1/neocore_deploy.sh customer-b deploy'"):
         assert not why.read_only(command) and why.matches(record, {"command": command})
 
 

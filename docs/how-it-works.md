@@ -82,8 +82,17 @@ is your own Codex or Claude CLI sign-in.
   transcripts. It keeps the prompts and final replies and skips tool output. Obvious secrets
   are redacted, and the turns are indexed.
 - **MCP server.** Codex also gets the memory tools: `neocore_profile`, `neocore_search`,
-  `neocore_open`, `neocore_timeline`, `neocore_facts` and `neocore_remember`. They are
-  answered by the same warm process as the prompt hook, so every chat shares one index.
+  `neocore_open`, `neocore_timeline`, `neocore_facts`, `neocore_chats` and `neocore_remember`.
+  They are answered by the same warm process as the prompt hook, so every chat shares one index.
+- **Chat cards.** Claude Code's compaction summary is saved as the chat's card (its
+  `PostCompact` hook; no model call), and a new or compacted chat gets an index of the other
+  chats' cards (`SessionStart`; Codex: its first prompt and its first after a compaction).
+  Cards are read on demand (`neocore_chats`, `neocore_open id=card_...`). Recall reads the
+  asking chat's own card only for a request for the overall picture ("give me an update"), to
+  search with the chat's goal too. Codex cards (`"codex_cards": true`) and threads
+  (`"chat_threads": true`) are opt-in and capped; see the README. A forget deletes its chat's
+  cards and, whole, every thread that drew on it; a Codex chat with a forgotten or withdrawn
+  message is never sent to a model.
 - **Provenance.** Every injected memory is labelled with date, assistant and project, for example
   `[27 Sep 2026 17:42 · Codex · my-app]`. You always know where a memory came from.
 

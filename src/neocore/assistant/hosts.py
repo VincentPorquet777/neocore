@@ -105,7 +105,7 @@ def reply_hook(host: str, event: dict[str, Any]) -> bool:
     kept = spool.save_turn(memory.HOME, host, session, reply, user=prompt,
                            project=_project(fields, event, fallback=prompt is not None))
     if kept:
-        memory.claude_stop_hook()  # the same detached sync (or upload) as Claude Code's Stop
+        memory.claude_stop_hook(session)  # the same detached sync (or upload) as Claude Code's
     return kept
 
 
@@ -115,14 +115,24 @@ def main(argv: list[str]) -> None:
     try:
         if os.environ.get("NEOCORE_DISABLED"):
             return
-        from neocore.assistant.memory import read_event
+        from neocore import update
+        from neocore.assistant import memory
 
-        event = read_event()
+        update.touch_activity(memory.HOME)  # in use: an update waits (``neocore.update``)
+        event = memory.read_event()
         if not isinstance(event, dict):
             return
+        # A reply in progress holds any update back until its reply event (``neocore.update``).
+        session = _first(event, *EVENTS[argv[0]]["session"])
         if argv[1] == "prompt":
+            update.turn_started(memory.HOME, session)
+            if argv[0] == "gemini-cli":
+                update.record_turn_hooks(memory.HOME, argv[0])
+            else:
+                update.record_host(memory.HOME, argv[0])
             prompt_hook(argv[0], event)
         else:
+            update.turn_ended(memory.HOME, session, update.process_started())
             reply_hook(argv[0], event)
     except Exception:
         return  # never block the host

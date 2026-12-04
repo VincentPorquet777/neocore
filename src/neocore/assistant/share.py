@@ -157,6 +157,9 @@ def _readable(home: Path, ids: set[str], unstored: Collection[str] = ()) -> set[
         return set()
     wanted = json.dumps(sorted(ids))
     db = sqlite3.connect(str(path), timeout=30)
+    from neocore._time import register
+
+    register(db)
     try:
         db.execute("PRAGMA query_only=ON")
         tables = {str(r[0]) for r in db.execute("SELECT name FROM sqlite_master")}

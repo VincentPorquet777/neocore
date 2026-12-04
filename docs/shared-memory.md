@@ -8,7 +8,13 @@ NeoCore does this with two things on each machine and one memory somewhere:
 - **Hooks** feed each new prompt the memories that matter for it, and hand each finished turn back
   to the memory. Nothing to remember to do.
 - **Memory tools** (MCP) let the AI look things up with intent: `neocore_search`,
-  `neocore_open`, `neocore_timeline`, `neocore_facts`, `neocore_remember`.
+  `neocore_open`, `neocore_timeline`, `neocore_facts`, `neocore_chats`, `neocore_remember`.
+  A device's chat cards are filed on the server under its key's write scope (`POST /v1/cards`)
+  and read only within each key's read scopes. Before a Codex card is written, the device asks
+  the server about the chat (`POST /v1/cards` with `{"check": true, "host", "session_id"}`,
+  answered `{"status": "ok" | "forgotten" | "withdrawn", "previous"}`); no answer, no card. A
+  `neocore_chats` call may name the asking chat in its `_meta` (`"neocore/exclude_chat":
+  "host:session"`), which the list then leaves out.
 
 ## Pick a rung
 

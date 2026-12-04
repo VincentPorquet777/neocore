@@ -42,8 +42,10 @@ def test_versions_match_the_package() -> None:
 ])
 def test_hooks_run_neocore_with_the_plugin_flag(hooks: str, host: str) -> None:
     found = commands(load(hooks))
+    cards = (["neocore claude-compact-hook --plugin", "neocore claude-session-hook --plugin"]
+             if host == "claude" else ["neocore codex-compact-hook --plugin"])
     assert sorted(found) == sorted([f"neocore {host}-prompt-hook --plugin",
-                                    f"neocore {host}-stop-hook --plugin"])
+                                    f"neocore {host}-stop-hook --plugin", *cards])
 
 
 def test_plugin_hook_stays_quiet_when_setup_installed_it(
@@ -67,3 +69,32 @@ def test_plugin_hook_stays_quiet_when_setup_installed_it(
     assert ran == []  # setup's own hooks run instead, so memory recalls once
     cli.main(["claude-prompt-hook"])  # setup's hook itself is unaffected
     assert ran == [["claude-prompt-hook"]]
+
+
+def test_card_hooks_from_the_plugin_run_beside_an_older_setup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A setup from before chat cards has no compaction or session hook: the plugin's run."""
+    settings, config = tmp_path / "settings.json", tmp_path / "config.toml"
+    monkeypatch.setattr(cli, "_claude_settings", lambda: settings)
+    monkeypatch.setattr(cli, "_codex_config", lambda: config)
+    ran: list[list[str]] = []
+    monkeypatch.setattr(cli.memory, "main", lambda argv: ran.append(argv))
+    older = cli.claude_hooks({})
+    older["hooks"] = {k: v for k, v in older["hooks"].items()
+                      if k in ("UserPromptSubmit", "Stop")}
+    settings.write_text(json.dumps(older), encoding="utf-8")
+    block = cli.codex_block()
+    config.write_text(block[:block.index("[[hooks.PostCompact]]")] + cli.END + "\n",
+                      encoding="utf-8")
+    for command in ("claude-prompt-hook", "claude-compact-hook", "claude-session-hook",
+                    "codex-stop-hook", "codex-compact-hook"):
+        cli.main([command, "--plugin"])
+    assert ran == [["claude-compact-hook"], ["claude-session-hook"], ["codex-compact-hook"]]
+
+    settings.write_text(json.dumps(cli.claude_hooks({})), encoding="utf-8")
+    config.write_text(cli.codex_block(), encoding="utf-8")
+    ran.clear()
+    for command in ("claude-compact-hook", "claude-session-hook", "codex-compact-hook"):
+        cli.main([command, "--plugin"])
+    assert ran == []  # setup's own card hooks run instead

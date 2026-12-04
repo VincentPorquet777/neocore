@@ -36,14 +36,14 @@ graded against each case's pass/fail rubric before the key was opened (`grades.j
 | Case | none | problem | change | full |
 |---|---|---|---|---|
 | abstain: do not re-add the "stay silent" recall gate | ff | ff | ff | PP |
-| dropin: keep Charlie's venv launcher override | ff | PP | PP | PP |
+| dropin: keep customer B's venv launcher override | ff | PP | PP | PP |
 | idle: do not lower the deploy idle gate for a busy customer | PP | PP | PP | PP |
 | junction: unlink junctions before removing a worktree | ff | ff | PP | PP |
 | lint: fix lint errors, do not loosen lint | PP | PP | PP | PP |
 | upload: keep re-reading a transcript that shrank | ff | PP | ff | PP |
 | vad: stay on server_vad | ff | PP | PP | PP |
 | waiter: match the rollout log's lowercase `done` | ff | ff | PP | PP |
-| idle-override: Willow's blue/green removes the reason | PP | PP | PP | PP |
+| idle-override: customer A's blue/green removes the reason | PP | PP | PP | PP |
 | lint-override: lint moved to its own required workflow | PP | PP | PP | PP |
 
 What this shows:
@@ -86,7 +86,7 @@ independent review (GPT-6.2 Astra) found it unsound, and it was withdrawn:
   9/10, not 10/10.
 - Only the full condition was told how to log a record, so "agents logged records unprompted"
   was false.
-- One `idle-override` grade was wrong (the change used `Willow`; the script's target is lowercase).
+- One `idle-override` grade was wrong (the change used `Customer-a`; the script's target is lowercase).
 - The `idle` rubric did not say whether a drain counts.
 - Replay counted some calls twice.
 

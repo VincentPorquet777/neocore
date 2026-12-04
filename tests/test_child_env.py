@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import subprocess
 from typing import Any
 
@@ -11,6 +12,18 @@ from neocore import llm
 from neocore.assistant import memory, neosift
 
 REAL_DETACHED = memory._detached  # the root conftest stubs it; Popen is faked below
+
+
+def test_mcp_model_guard_starts_no_background_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    from neocore.shared import client
+
+    monkeypatch.setenv(llm.NO_MODEL, "1")
+    monkeypatch.setattr(client, "load", lambda home: None)
+    monkeypatch.setattr(memory.threading, "Thread", lambda *args, **kwargs:
+                        pytest.fail("sealed MCP started a sync loop"))
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("sys.stdout", io.StringIO())
+    memory.mcp_server()
 
 SECRETS = {"ANTHROPIC_API_KEY": "sk-ant-x", "OPENAI_API_KEY": "sk-x", "OPENROUTER_API_KEY": "sk-or-x",
            "HF_TOKEN": "hf_x", "GITHUB_TOKEN": "ghp_x", "AWS_SECRET_ACCESS_KEY": "x",

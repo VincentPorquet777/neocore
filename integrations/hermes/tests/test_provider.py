@@ -27,6 +27,7 @@ _spec.loader.exec_module(plugin)
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # the caller's profile = the provider's
     monkeypatch.setenv("NEOCORE_HOME", str(tmp_path / "neocore-home"))  # never the machine's own
+    monkeypatch.setenv("NEOCORE_NO_UPDATE", "1")  # no look at PyPI from a test
     folder = tmp_path / plugin.DATA_DIR
     folder.mkdir()
     # These tests are about Hermes's own memory; the shared memory has its own tests below.

@@ -37,7 +37,7 @@ def test_order_is_hermes_then_codex_then_claude(
 
 def test_hermes_call_is_isolated_and_reads_json(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-x")
-    monkeypatch.setenv("HERMES_HOME", "/h/profiles/willow")
+    monkeypatch.setenv("HERMES_HOME", "/h/profiles/customer-a")
     seen: dict[str, Any] = {}
 
     def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -62,4 +62,4 @@ def test_hermes_call_is_isolated_and_reads_json(monkeypatch: pytest.MonkeyPatch)
     assert seen["query"].startswith("Write facts.") and json.dumps({"type": "object"}) in seen["query"]
     assert "ANTHROPIC_API_KEY" not in seen["env"]
     assert seen["env"]["NEOCORE_DISABLED"] == "1"
-    assert seen["env"]["HERMES_HOME"] == "/h/profiles/willow"  # the right Hermes profile
+    assert seen["env"]["HERMES_HOME"] == "/h/profiles/customer-a"  # the right Hermes profile

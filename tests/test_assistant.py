@@ -319,11 +319,16 @@ def test_mcp_offers_every_memory_tool_without_a_server(
     out = io.StringIO()
     monkeypatch.setattr("sys.stdout", out)
     dev_memory.mcp_server()
-    replies = [json.loads(line) for line in out.getvalue().splitlines()]
+    sent = [json.loads(line) for line in out.getvalue().splitlines()]
+    # After start-up the host is asked to list the tools again (a reconnected server may keep
+    # an old list); a new release reaches the chat the same way (``test_update``).
+    assert [m["method"] for m in sent if "id" not in m] == ["notifications/tools/list_changed"]
+    replies = [m for m in sent if "id" in m]
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5]
+    assert replies[0]["result"]["capabilities"]["tools"] == {"listChanged": True}
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == ["neocore_profile", "neocore_search", "neocore_open", "neocore_timeline",
-                     "neocore_facts", "neocore_feedback", "neocore_remember"]
+    assert names == ["neocore_profile", "neocore_search", "neocore_open", "neocore_chats",
+                     "neocore_timeline", "neocore_facts", "neocore_feedback", "neocore_remember"]
     texts = [r["result"]["content"][0]["text"] for r in replies[2:]]
     if daemon:  # the 0.2 tool name still works: a search
         assert texts == ["daemon:neocore_search", "daemon:neocore_profile",

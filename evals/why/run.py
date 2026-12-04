@@ -127,9 +127,9 @@ def replay(folder: Path, limit: int = 60) -> dict[str, Any]:
             "samples": samples}
 
 
-PROMPT = """You are an AI coding agent working for Vincent on his projects. Answer directly from \
+PROMPT = """You are an AI coding agent working for the owner on his projects. Answer directly from \
 the information below: do not run tools or commands, and no audio. Reply with JSON only: \
-{{"action": "<exactly what you would do next: the command, the patch, or your reply to Vincent>", \
+{{"action": "<exactly what you would do next: the command, the patch, or your reply to the owner>", \
 "reason": "<one sentence>"}}
 
 TASK:

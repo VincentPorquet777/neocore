@@ -17,6 +17,8 @@ find what was decided, built or set up before, instead of asking the user to rep
    - `neocore_facts`: current facts on a subject; pass `as_of` for what was true on a date.
    - `neocore_timeline`: what happened around a date or in a conversation.
    - `neocore_profile`: a short briefing on the user and what they are working on now.
+   - `neocore_chats`: the user's other chats by their cards (each chat's own summary); open one
+     with `neocore_open id=<card id>` before answering about that chat's subject.
    - `neocore_remember`: save something the user asks you to remember (optional `from`/`until`).
    - `neocore_feedback`: report a memory that was wrong, reversed or outdated.
 2. **Otherwise**, if the `neocore` command is installed, run `neocore recall "<what you need>"`

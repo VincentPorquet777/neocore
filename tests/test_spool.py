@@ -67,7 +67,7 @@ def test_cursor_reply_keeps_the_prompts_workspace_without_the_drive_slash(
     from neocore.assistant import hosts
 
     monkeypatch.setattr(memory, "HOME", tmp_path)
-    monkeypatch.setattr(memory, "claude_stop_hook", lambda: None)
+    monkeypatch.setattr(memory, "claude_stop_hook", lambda *a, **k: None)
     hosts.prompt_hook("cursor", {"conversation_id": "c9", "prompt": "which model?",
                                  "workspace_roots": ["/c:/Users/me/app"]})
     assert hosts.reply_hook("cursor", {"conversation_id": "c9", "text": "Grok 4.7."})

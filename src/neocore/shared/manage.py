@@ -85,9 +85,10 @@ def connect(home: Path, *, url: str, key_file: Path, ssh_host: str = "", socket:
     if not url.startswith(("http://", "https://")):
         raise SystemExit("--url must start with http:// or https://")
     home.mkdir(parents=True, exist_ok=True)
+    from neocore.assistant import card_queue as queue
+    from neocore.assistant import cards
+
     target = home / "memory.key"
-    if not target.exists() or source.resolve() != target.resolve():
-        _write_private(target, key + "\n")
     config: dict[str, Any] = {"url": url.rstrip("/"), "key_file": target.as_posix()}
     if ssh_host:
         config["ssh_host"] = ssh_host
@@ -95,18 +96,42 @@ def connect(home: Path, *, url: str, key_file: Path, ssh_host: str = "", socket:
         config["socket"] = socket
     if tools_only:
         config["upload"] = False
-    _write_private(home / client.REMOTE, json.dumps(config, indent=1) + "\n")
+    with queue.locked(home):
+        _, before, _ = queue.refresh(home)
+        if before and before.ssh_host and (before.url, before.ssh_host, before.socket) != (
+                url.rstrip("/"), ssh_host, socket):
+            from neocore.shared import tunnel
+
+            tunnel.stop(home)  # kills only a process whose listener and unique argv marker match
+        if not target.exists() or source.resolve() != target.resolve():
+            _write_private(target, key + "\n")
+        _write_private(home / client.REMOTE, json.dumps(config, indent=1) + "\n")
+        queue.refresh(home)  # URL, SSH destination or key change invalidates the old generation
+        if before is not None and before.upload != (not tools_only):
+            cards.drop_held(home)
     return target
 
 
 def disconnect(home: Path) -> str:
-    """Back to a memory on this machine. The old settings are kept beside, switched off."""
+    """Back to a memory on this machine. The old settings are kept beside, switched off; chat
+    cards still waiting for that server are deleted (no later run sends them anywhere)."""
+    from neocore.assistant import card_queue as queue
+    from neocore.assistant import cards
+
     remote = home / client.REMOTE
-    if not remote.exists():
-        return "not connected"
-    parked = home / f"{client.REMOTE}.off-{time.strftime('%Y%m%d%H%M%S')}"
-    os.replace(remote, parked)
-    return f"disconnected (settings kept in {parked.name})"
+    end = time.monotonic() + client.SEND_SECONDS
+    with queue.locked(home, max(0.0, end - time.monotonic())):
+        dropped = cards.drop_held(home)
+        if not remote.exists():
+            return "not connected" + (f" (deleted {dropped} waiting chat cards)" if dropped else "")
+        parked = home / f"{client.REMOTE}.off-{time.strftime('%Y%m%d%H%M%S')}"
+        os.replace(remote, parked)
+        queue.refresh(home)
+        from neocore.shared import tunnel
+
+        tunnel.stop(home, max(0.0, end - time.monotonic()))
+    return (f"disconnected (settings kept in {parked.name}"
+            + (f"; deleted {dropped} chat cards waiting for it)" if dropped else ")"))
 
 
 def device_status(home: Path) -> dict[str, Any]:

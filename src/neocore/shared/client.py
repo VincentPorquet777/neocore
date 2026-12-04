@@ -13,19 +13,15 @@ reads the same Claude Code and Codex transcripts as local mode, with its own off
 turn on this machine, and moves an offset only after the server confirmed the batch: while the
 server is away the transcript itself is the queue. Removing ``remote.json`` returns to local mode.
 
-This module stays light: it runs inside every prompt hook, so it never opens the local store or
-loads the embedder.
+This module stays light: it runs inside every prompt hook and loads no embedder. Upload bans
+are checked through a read-only connection, without opening or migrating a writable store.
 """
 
 from __future__ import annotations
 
 import contextlib
-import http.client
+import hashlib
 import json
-import os
-import socket
-import subprocess
-import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -42,7 +38,7 @@ BATCH_BYTES = 3_000_000  # the server accepts 4 MB per request
 RETURN_RESERVE = 0.3  # seconds kept for the answer to travel back
 TUNNEL_WAIT = 3.0  # at most this long for a freshly started SSH forward
 MAX_REPLY = 4_000_000
-_NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+SEND_SECONDS = 10.0  # cleanup waits at most one bounded in-flight upload
 
 
 class RemoteError(Exception):
@@ -84,93 +80,32 @@ def load(home: Path) -> Remote | None:
 # -- transport ----------------------------------------------------------------------------------
 
 
-def _port_open(port: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-            return True
-    except OSError:
-        return False
-
-
 def ensure_tunnel(home: Path, remote: Remote, wait: float = 0.0) -> bool:
-    """With ``ssh_host``, start the SSH forward to the server's socket when it is not up (key
-    authentication only, no window) and wait up to ``wait`` seconds for it. True when reachable."""
-    port = remote.port
-    if not (remote.ssh_host and remote.socket and port):
-        return True  # nothing to forward: the URL is reachable as it is
-    if _port_open(port):
-        return True
-    from neocore.assistant.memory import _alive
+    """Only an owned forward verified for this destination authorizes a request."""
+    from neocore.shared import tunnel
 
-    pid_file = home / "remote_tunnel.pid"
-    try:
-        old = int(pid_file.read_text(encoding="utf-8").strip())
-        recent = time.time() - pid_file.stat().st_mtime < 30
-    except (OSError, ValueError):
-        old, recent = 0, False
-    if not (old and recent and _alive(old)):  # one forward at a time, even from many hooks
-        flags = _NO_WINDOW | 0x00000200 if os.name == "nt" else 0  # NO_WINDOW | NEW_PROCESS_GROUP
-        try:
-            process = subprocess.Popen(  # noqa: S603
-                ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-                 # A host entry may clear forwardings; the forward is the point here.
-                 "-o", "ClearAllForwardings=no", "-o", "ConnectTimeout=8",
-                 "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
-                 "-L", f"127.0.0.1:{port}:{remote.socket}", remote.ssh_host],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=flags, start_new_session=os.name != "nt",
-            )
-            pid_file.write_text(str(process.pid), encoding="utf-8")
-        except OSError:
-            return False
-    end = time.monotonic() + wait
-    while time.monotonic() < end:
-        if _port_open(port):
-            return True
-        time.sleep(0.05)
-    return _port_open(port)
+    return tunnel.ensure(home, remote, wait)
 
 
 def _call(remote: Remote, method: str, path: str, body: Any, key: str,
           seconds: float) -> Any:
     """One JSON request that cannot outlive ``seconds``. Raises ``RemoteError`` (a short reason)
     or ``TimeoutError``."""
-    if seconds <= 0:
-        raise TimeoutError("deadline")
-    parts = urlsplit(remote.url)
-    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    connection = kind(parts.hostname or "", parts.port, timeout=seconds)
-    stopped = threading.Event()
+    from neocore.shared import tunnel
+    from neocore.shared.transport import request
 
-    def cancel() -> None:  # a slow server must not hold the prompt past its deadline
-        stopped.set()
-        if connection.sock is not None:
-            with contextlib.suppress(OSError):
-                connection.sock.shutdown(socket.SHUT_RDWR)
-
-    timer = threading.Timer(seconds, cancel)
-    timer.daemon = True
-    timer.start()
     try:
-        payload = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Authorization": f"Bearer {key}", "Connection": "close"}
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
-        connection.request(method, parts.path.rstrip("/") + path, payload, headers)
-        response = connection.getresponse()
-        data, status = response.read(MAX_REPLY), response.status
-        if stopped.is_set():
-            raise TimeoutError("deadline")
+        status, data = request(remote.url, method, path, body, key, seconds, MAX_REPLY,
+                               tunnel.verifier(remote))
         if status != 200:
             raise RemoteError(f"http{status}")
-        return json.loads(data)
-    except (OSError, http.client.HTTPException, ValueError) as error:
-        if stopped.is_set() or isinstance(error, TimeoutError):
+        return data
+    except RemoteError:
+        raise
+    except Exception as error:
+        if isinstance(error, TimeoutError):
             raise TimeoutError("deadline") from error
         raise RemoteError(type(error).__name__) from error
-    finally:
-        timer.cancel()
-        connection.close()
 
 
 def _key(remote: Remote) -> str:
@@ -180,6 +115,16 @@ def _key(remote: Remote) -> str:
     if not key:
         raise RemoteError("no-key")
     return key
+
+
+def authority(remote: Remote | None, key: str | None = None) -> str:
+    """One-way identity of a server, SSH destination and key; never the credential itself."""
+    if remote is None:
+        return ""
+    secret = _key(remote) if key is None else key
+    identity = [remote.url.rstrip("/"), remote.ssh_host, remote.socket,
+                hashlib.sha256(secret.encode()).hexdigest()]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 # -- recall -------------------------------------------------------------------------------------
@@ -230,17 +175,14 @@ def ask(remote: Remote, home: Path, query: str, session: str, host: str, transcr
     end = started + seconds
     request_id = request_id or uuid.uuid4().hex
     try:
-        key = _key(remote)
         query, replaced = (normalize_request(query) if _read_json(home / "config.json").get(
             "normalize_request_text", True) is not False else (query, 0))
         if since is None:
             since, last = _session_state(home, transcript, host)
         elif last is not None:
             last = _shown(last)
-        if not ensure_tunnel(home, remote, min(TUNNEL_WAIT, end - time.monotonic())):
-            raise RemoteError("tunnel")
         left = end - time.monotonic()
-        reply = _call(remote, "POST", "/v1/recall", {
+        reply = _post(remote, home, "/v1/recall", {
             "query": redact(query), "host": host, "exclude_session": session, "since": since,
             "last_turn": last, "sent_epoch": time.time(),
             "deadline_epoch": time.time() + left - RETURN_RESERVE,
@@ -248,7 +190,7 @@ def ask(remote: Remote, home: Path, query: str, session: str, host: str, transcr
             "unicode_replacements": replaced + unicode_replacements,
             "timing": {**(timing or {}),
                        "hook_prepare": round((time.monotonic() - started) * 1000)},
-        }, key, left)
+        }, left)
         if not isinstance(reply, dict):
             raise RemoteError("bad-reply")
         if time.monotonic() >= end:
@@ -279,23 +221,86 @@ def acknowledge(answer: dict[str, Any], home: Path) -> bool:
               time.monotonic() + ACK_SECONDS,
               float(answer.get("_hook_deadline") or float("inf")))
     try:
-        reply = _call(remote, "POST", "/v1/ack",
+        reply = _post(remote, home, "/v1/ack",
                       {"request_id": receipt["request_id"],
                        "text_sha256": str(receipt.get("text_sha256") or "")},
-                      _key(remote), end - time.monotonic())
+                      end - time.monotonic())
     except (RemoteError, TimeoutError):
         return False
     return isinstance(reply, dict) and reply.get("acked") is True
 
 
-def mcp(remote: Remote, home: Path, message: dict[str, Any], *, seconds: float = 20.0) -> Any:
-    """One MCP JSON-RPC message forwarded to the server; a JSON-RPC error when it cannot be
-    reached, so the AI hears why instead of waiting."""
-    try:
+def _post(remote: Remote, home: Path, path: str, body: Any, seconds: float,
+          expected_authority: str = "", expected_generation: str = "", *,
+          method: str = "POST") -> Any:
+    """POST ``body`` within ``seconds`` in all, the wait for a freshly started SSH forward
+    included (a hook's own deadline holds). Raises like ``_call``."""
+    from neocore.assistant import card_queue as queue
+
+    upload = path in ("/v1/capture", "/v1/forget") or (
+        path == "/v1/cards" and not body.get("check"))
+    seconds = min(seconds, SEND_SECONDS)
+    end = time.monotonic() + seconds
+    if seconds <= 0:
+        raise TimeoutError("deadline")
+
+    def send(payload: Any) -> Any:
+        from neocore.shared import tunnel
+
+        if time.monotonic() >= end:
+            raise TimeoutError("deadline")
+        with tunnel.authorized(home, remote):
+            return _call(remote, method, path, payload, key, end - time.monotonic())
+    # Tunnel preparation may wait; its result authorizes nothing. The final check, credential
+    # read and request all share cleanup's lock. A retained Remote/key cannot outlive disconnect.
+    with queue.locked(home, max(0.0, end - time.monotonic())):
         key = _key(remote)
-        if not ensure_tunnel(home, remote, TUNNEL_WAIT):
+        state, current, _ = queue.refresh(home)
+        expected = (expected_generation or state["generation"],
+                    expected_authority or authority(remote, key))
+        if current != remote or queue.ticket(state) != expected:
+            raise RemoteError("connection changed")
+        if not ensure_tunnel(home, remote, min(TUNNEL_WAIT, end - time.monotonic())):
             raise RemoteError("tunnel")
-        return _call(remote, "POST", "/mcp", message, key, seconds)
+        state, current, _ = queue.refresh(home)
+        if current != remote or queue.ticket(state) != expected:
+            raise RemoteError("connection changed")
+        if time.monotonic() >= end:
+            raise TimeoutError("deadline")
+        if upload and path != "/v1/forget" and not current.upload:
+            raise RemoteError("tools-only")
+        if path == "/v1/capture":
+            original = body["turns"]
+            permitted = [queue.valid(home, state, expected,
+                                     f"{turn['host']}:{turn['session_id']}", card=False,
+                                     seconds=max(0.0, end - time.monotonic()))
+                         for turn in original]
+            batch = [turn for turn, ok in zip(original, permitted) if ok]
+            reply = send({"turns": batch}) if batch else {"results": []}
+            if not isinstance(reply, dict):
+                raise RemoteError("bad-reply")
+            results = reply.get("results")
+            if results is None and all(permitted):
+                return reply  # compatibility with older servers' aggregate-only replies
+            if not isinstance(results, list) or len(results) != len(batch):
+                raise RemoteError("bad-reply")
+            sent = iter(results)
+            results = [next(sent) if ok else {"status": "rejected"} for ok in permitted]
+            return {"results": results, **{status: sum(
+                isinstance(result, dict) and result.get("status") == status for result in results)
+                for status in ("captured", "duplicate", "rejected")}}
+        if upload and path == "/v1/cards" and not queue.valid(
+                home, state, expected, f"{body['host']}:{body['session_id']}",
+                seconds=max(0.0, end - time.monotonic())):
+            return {"status": "forgotten"}
+        return send(body)
+
+
+def mcp(remote: Remote, home: Path, message: dict[str, Any], *, seconds: float = 20.0) -> Any:
+    """One MCP JSON-RPC message forwarded to the server, all within ``seconds``; a JSON-RPC
+    error when it cannot be reached, so the AI hears why instead of waiting."""
+    try:
+        return _post(remote, home, "/mcp", message, seconds)
     except (RemoteError, TimeoutError) as error:
         reason = "the server took too long" if isinstance(error, TimeoutError) else str(error)
         return {"jsonrpc": "2.0", "id": message.get("id"),
@@ -325,11 +330,79 @@ def prepare(turn: Any) -> dict[str, Any] | None:
     return sent
 
 
+def send_card(remote: Remote, home: Path, card: dict[str, Any], *,
+              seconds: float = 10.0, expected_authority: str = "",
+              expected_generation: str = "") -> str:
+    """Send one chat card (``neocore.assistant.cards``), secrets redacted here; the server files
+    it under the key's write scope. ``captured``, ``duplicate``, ``forgotten``, ``rejected`` or
+    ``error``; never raises. ``cards.keep`` holds a card that could not be sent in its outbox
+    and tries it again on a later hook run."""
+    from neocore.assistant.memory import redact
+
+    sent = {k: redact(str(card.get(k) or "")) if k in ("text", "title") else str(card.get(k) or "")
+            for k in ("host", "session_id", "title", "as_of", "source", "text", "started_at")}
+    try:
+        reply = _post(remote, home, "/v1/cards", sent, seconds, expected_authority,
+                       expected_generation)
+    except (RemoteError, TimeoutError, ValueError):
+        return "error"
+    return str(reply.get("status") or "error") if isinstance(reply, dict) else "error"
+
+
+def forget_chat(remote: Remote, home: Path, *, conversation: str, request_id: str,
+                reason: str = "", dry_run: bool = False, expected_authority: str = "",
+                messages: list[str] | None = None,
+                expected_generation: str = "",
+                seconds: float = 10.0) -> dict[str, Any]:
+    """Idempotent, write-scope erasure on the authoritative server. No local success on error."""
+    try:
+        reply = _post(remote, home, "/v1/forget", {
+            "conversation": conversation, "request_id": request_id, "reason": reason,
+            "dry_run": dry_run, **({"messages": messages} if messages is not None else {})},
+            seconds, expected_authority, expected_generation)
+    except (RemoteError, TimeoutError):
+        return {"status": "pending"}
+    return reply if isinstance(reply, dict) else {"status": "pending"}
+
+
+def card_status(remote: Remote, home: Path, *, host: str, session_id: str,
+                seconds: float = 10.0, started_at: str = "") -> tuple[str, str]:
+    """Before a card is written from a chat's messages: what the server holds for the chat
+    (``cards.status_of``): ``ok`` with its current card the key may read, ``forgotten`` or
+    ``withdrawn``; ``unchecked`` when the server cannot say (away, or too old to know the
+    question). Never raises."""
+    try:
+        reply = _post(remote, home, "/v1/cards",
+                      {"check": True, "host": host, "session_id": session_id,
+                       "started_at": started_at}, seconds)
+    except (RemoteError, TimeoutError):
+        return "unchecked", ""
+    status = reply.get("status") if isinstance(reply, dict) else None
+    if status not in ("ok", "forgotten", "withdrawn"):
+        return "unchecked", ""
+    previous = reply.get("previous") if status == "ok" else ""
+    return str(status), previous if isinstance(previous, str) else ""
+
+
 def send_turns(remote: Remote, home: Path, turns: list[Any], *,
                seconds: float = 30.0) -> dict[str, Any]:
     """Send finished turns a host holds in memory (Hermes has no transcript file to upload
     from). ``{"captured", "duplicate", "rejected", "error"}``; never raises."""
     counts: dict[str, Any] = {"captured": 0, "duplicate": 0, "rejected": 0, "error": None}
+    from neocore.assistant import card_queue as queue
+    from neocore.assistant import cards
+
+    end = time.monotonic() + min(seconds, SEND_SECONDS)
+    try:
+        cards.send_pending(home, remote, seconds=max(0.0, end - time.monotonic()))
+        with queue.locked(home, max(0.0, end - time.monotonic())):
+            state, current, _ = queue.refresh(home)
+            if current != remote:
+                raise RemoteError("connection changed")
+            expected = queue.ticket(state)
+    except (RemoteError, TimeoutError, ValueError, OSError) as error:
+        counts["error"] = type(error).__name__
+        return counts
     if not remote.upload:
         counts["error"] = "tools-only"
         return counts
@@ -338,11 +411,9 @@ def send_turns(remote: Remote, home: Path, turns: list[Any], *,
     if not batch:
         return counts
     try:
-        key = _key(remote)
-        if not ensure_tunnel(home, remote, TUNNEL_WAIT):
-            raise RemoteError("tunnel")
-        reply = _call(remote, "POST", "/v1/capture", {"turns": batch}, key, seconds)
-    except (RemoteError, TimeoutError) as error:
+        reply = _post(remote, home, "/v1/capture", {"turns": batch},
+                       end - time.monotonic(), expected[1], expected[0])
+    except (RemoteError, TimeoutError, ValueError, OSError) as error:
         counts["error"] = str(error) or "timeout"
         return counts
     for status in ("captured", "duplicate", "rejected"):
@@ -355,29 +426,34 @@ def upload_new(remote: Remote, home: Path, *, keep: Callable[[], None] | None = 
     """Send the turns added to each transcript since ``upload_offsets.json``. An offset moves
     only after the server answered for the batch ending there; a failure stops the run with the
     offsets where they were, and the next run picks up from the transcripts."""
+    from neocore.assistant import card_queue as queue
+    from neocore.assistant import cards
     from neocore.assistant.memory import ReadGuard, transcript_sources
 
     counts: dict[str, Any] = {"captured": 0, "duplicate": 0, "rejected": 0, "skipped": 0,
                               "error": None}
+    end = time.monotonic() + seconds
+    try:
+        cards.send_pending(home, remote, seconds=min(seconds, SEND_SECONDS))
+        with queue.locked(home, max(0.0, min(SEND_SECONDS, end - time.monotonic()))):
+            state, current, _ = queue.refresh(home)
+            if current != remote:
+                raise RemoteError("connection changed")
+            expected = queue.ticket(state)
+    except (RemoteError, TimeoutError, ValueError, OSError) as error:
+        counts["error"] = type(error).__name__
+        return counts
     if not remote.upload:
         counts["error"] = "tools-only"
         return counts
-    end = time.monotonic() + seconds
     state_path = home / UPLOAD_OFFSETS
     state = _read_json(state_path)
-    try:
-        key = _key(remote)
-    except RemoteError as error:
-        counts["error"] = str(error)
-        return counts
-    if not ensure_tunnel(home, remote, TUNNEL_WAIT):
-        counts["error"] = "tunnel"
-        return counts
 
     def send(batch: list[dict[str, Any]]) -> bool:
         try:
-            reply = _call(remote, "POST", "/v1/capture", {"turns": batch}, key, 60.0)
-        except (RemoteError, TimeoutError) as error:
+            reply = _post(remote, home, "/v1/capture", {"turns": batch},
+                          min(SEND_SECONDS, end - time.monotonic()), expected[1], expected[0])
+        except (RemoteError, TimeoutError, ValueError, OSError) as error:
             counts["error"] = str(error) or "timeout"
             return False
         results = reply.get("results") if isinstance(reply, dict) else None
@@ -455,9 +531,7 @@ def status(remote: Remote, home: Path) -> dict[str, Any]:
 
     out: dict[str, Any] = {"mode": "remote", "url": remote.url, "upload": remote.upload}
     try:
-        key = _key(remote)
-        ensure_tunnel(home, remote, TUNNEL_WAIT)
-        out["server"] = _call(remote, "GET", "/v1/health", None, key, 10.0)
+        out["server"] = _post(remote, home, "/v1/health", None, SEND_SECONDS, method="GET")
     except (RemoteError, TimeoutError) as error:
         out["error"] = str(error) or "timeout"
     state = _read_json(home / UPLOAD_OFFSETS)

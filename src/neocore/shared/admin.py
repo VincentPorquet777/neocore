@@ -44,6 +44,9 @@ def _db(home: Path) -> Path:
 def _read_only(home: Path) -> Iterator[sqlite3.Connection]:
     connection = sqlite3.connect(f"{_db(home).resolve().as_uri()}?mode=ro", uri=True, timeout=30)
     connection.row_factory = sqlite3.Row
+    from neocore._time import register
+
+    register(connection)
     try:
         yield connection
     finally:
@@ -219,10 +222,11 @@ def export(home: Path, out: Path, *, scope: str, session: str = "") -> dict[str,
 # -- forget -------------------------------------------------------------------------------------
 
 
-def _targets(db: sqlite3.Connection, *, scope: str, session: str, turn: str) -> list[sqlite3.Row]:
-    """Active messages (both sides of each turn) that ``forget`` would withdraw."""
-    base = f"{CONVERSATION} AND evidence_id NOT IN ({WITHDRAWN})"
-    select = "SELECT evidence_id,speaker FROM evidence WHERE "
+def _targets(db: sqlite3.Connection, *, scope: str, session: str, turn: str,
+             erase: bool = False) -> list[sqlite3.Row]:
+    """Active messages for withdrawal; every held message, including withdrawn ones, for erase."""
+    base = CONVERSATION + ("" if erase else f" AND evidence_id NOT IN ({WITHDRAWN})")
+    select = "SELECT evidence_id,speaker,thread_id FROM evidence WHERE "
     if scope:
         return db.execute(f"{select}{base} AND sensitivity=?", (scope,)).fetchall()
     if session:
@@ -254,26 +258,67 @@ def forget(home: Path, *, scope: str = "", session: str = "", turn: str = "", re
     if not reason.strip():
         raise ValueError("a reason is required")
     with _read_only(home) as db:
-        targets = _targets(db, scope=scope, session=session, turn=turn)
+        targets = _targets(db, scope=scope, session=session, turn=turn, erase=erase)
         ids = sorted(str(r["evidence_id"]) for r in targets)
         facts = db.execute(
             "SELECT COUNT(DISTINCT fact_id) FROM recall_fact_sources WHERE evidence_id IN "
             f"({','.join('?' * len(ids))})", ids).fetchone()[0] if ids else 0
+        carded = _carded(db, scope=scope, session=session,
+                         chats=sorted({str(r["thread_id"]) for r in targets if r["thread_id"]})) if erase else {}
     receipt: dict[str, Any] = {"turns": sum(1 for r in targets if r["speaker"] == "User"),
                                "messages": len(ids), "facts": int(facts), "applied": apply,
                                "erase": erase}
-    if not apply or not ids:
+    if erase:
+        receipt["chat_cards"] = sum(carded.values())
+    if not apply or not (ids or carded):
         return receipt
-    from neocore.store import Store
+    if erase:
+        from neocore.assistant import inspector
 
-    store = Store(_db(home))
+        memory = inspector.open_memory(home)
+        try:
+            inspector.finish_forget(memory)
+            done = inspector.forget_for_good(memory, ids, why=reason.strip(),
+                                              what="admin: forget", by=authorized_by,
+                                              card_scope=scope, card_chats=sorted(carded))
+            receipt["file_clean"] = done["file_clean"]
+        finally:
+            memory.store.close()
+        receipt["withdrawn"] = len(ids)
+        return receipt
+    from neocore.assistant import inspector
+
+    memory = inspector.open_memory(home)
     try:
-        for evidence_id in ids:
-            if erase:
-                store.forget(evidence_id, reason=reason.strip(), by=authorized_by)
-            else:
-                store.revoke(evidence_id, reason=reason.strip(), by=authorized_by)
+        inspector.withdraw_messages(memory, ids, why=reason.strip(), by=authorized_by)
     finally:
-        store.close()
+        memory.store.close()
     receipt["withdrawn"] = len(ids)
     return receipt
+
+
+def _carded(db: sqlite3.Connection, *, scope: str, session: str,
+            chats: list[str] | None = None) -> dict[str, int]:
+    """The chats an erase deletes the cards of, with how many each has: the conversation's (its
+    key, or the part after the host), or the scope's. A chat with cards and no messages (one
+    run in a scratch folder is not captured) is erased all the same."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_cards'"
+                      ).fetchone():
+        return {}
+    if scope:
+        rows = db.execute("SELECT chat_key,COUNT(*) FROM chat_cards WHERE sensitivity=? GROUP BY chat_key",
+                          (scope,)).fetchall()
+    elif session:
+        rows = db.execute("SELECT chat_key,COUNT(*) FROM chat_cards WHERE chat_key=? OR "
+                          "substr(chat_key,-?)=? GROUP BY chat_key",
+                          (session, len(session) + 1, ":" + session)).fetchall()
+        if len(rows) > 1:
+            raise ValueError(f"{session!r} matches several conversations: "
+                             f"{', '.join(sorted(str(r[0]) for r in rows))}")
+    elif chats:
+        rows = db.execute("SELECT chat_key,COUNT(*) FROM chat_cards WHERE chat_key IN "
+                          "(SELECT value FROM json_each(?)) GROUP BY chat_key",
+                          (json.dumps(chats),)).fetchall()
+    else:
+        return {}
+    return {str(r[0]): int(r[1]) for r in rows}

@@ -173,6 +173,84 @@ def sift_home() -> Path:
 
 _SIFT_LOCK = threading.Lock()
 _SIFT_BUSY: set[str] = set()
+_USED = [float("-inf")]
+_UPDATE_LOOKED = threading.Event()
+
+
+def updater() -> Any:
+    """NeoCore's updater module, when the copy Hermes loaded has the safe one; None otherwise.
+    In neocore-memory 0.3.12-0.3.15, ``update.check`` installs a newer release into the Python
+    that calls it, which here is Hermes's own: those copies are never asked anything."""
+    try:
+        from neocore import update
+    except Exception:  # noqa: BLE001
+        return None
+    safe = all(hasattr(update, name) for name in ("environment", "turn_started", "turn_ended"))
+    return update if safe else None
+
+
+def in_use() -> None:
+    """Tell NeoCore's updater this machine's assistant is in use: it installs a release only
+    after some idle minutes (``neocore.update``). One file touch a minute at most."""
+    if time.monotonic() - _USED[0] < 60:
+        return
+    _USED[0] = time.monotonic()
+    update = updater()
+    if update is None:
+        return
+    try:
+        update.touch_activity(sift_home())
+    except Exception:  # noqa: BLE001 - never in a turn's way
+        pass
+
+
+_SENT: dict[str, float] = {}  # each session's turn in progress: when its mark was made
+
+
+def turn(session: str, *, started: bool) -> None:
+    """A turn began (``prefetch``) or ended (``sync_turn``): while one is in progress no NeoCore
+    on this machine installs an update (``neocore.update``). A turn's end clears only its own
+    mark (and older ones), even when the next turn has begun."""
+    update = updater()
+    if update is None:
+        return
+    chat = f"hermes:{session or '-'}"
+    try:
+        if started:
+            _SENT[chat] = update.turn_started(sift_home(), chat)
+            if hasattr(update, "record_turn_hooks"):
+                update.record_turn_hooks(sift_home(), "hermes")
+        else:
+            update.turn_ended(sift_home(), chat, _SENT.pop(chat, None))
+    except Exception:  # noqa: BLE001 - never in a turn's way
+        pass
+
+
+def look_for_update() -> None:
+    """Once per process, in the background: is a newer NeoCore out? Hermes runs its own copy,
+    which `hermes plugins update neocore` updates, so this only says so in Hermes's log. Nothing
+    reaches a conversation."""
+    if _UPDATE_LOOKED.is_set():
+        return
+    _UPDATE_LOOKED.set()
+    update = updater()
+    if update is None:
+        return  # an older copy: its check would install into Hermes's Python
+
+    def look() -> None:
+        try:
+            home = sift_home()
+            # PyPI at most once a day, shared with this machine's other hosts; never installs
+            # here (``update.environment``: Hermes's Python is Hermes's own).
+            if update.check(home).get("status") != "available":
+                return
+            notice = update.take_notice(home)
+            if notice:
+                logger.warning("NeoCore: %s", notice)
+        except Exception:  # noqa: BLE001
+            pass
+
+    spawn_context_thread(look, name="neocore-update").start()
 
 
 class SharedMemory:
@@ -419,6 +497,7 @@ class NeoCoreMemoryProvider(MemoryProvider):
         self._folder = Path(kwargs["hermes_home"]) / DATA_DIR
         self._folder.mkdir(parents=True, exist_ok=True)
         self._config = load_config(self._folder)
+        look_for_update()
         self._session_id = session_id
         self._scope = scope_for(self._config["scope"], kwargs)
         self._shared_chat = self._scope != PROFILE_SCOPE
@@ -519,6 +598,8 @@ class NeoCoreMemoryProvider(MemoryProvider):
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         self._status = None
+        in_use()
+        turn(session_id or self._session_id, started=True)
         if is_trivial_prompt(query):
             return ""
         session = session_id or self._session_id
@@ -650,6 +731,8 @@ class NeoCoreMemoryProvider(MemoryProvider):
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   messages: list[dict[str, Any]] | None = None,
                   turn_author: dict[str, Any] | None = None) -> None:
+        in_use()
+        turn(session_id or self._session_id, started=False)
         if not self._writes or self._jobs is None:
             return
         user, assistant = clean(user_content), clean(assistant_content)

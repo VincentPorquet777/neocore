@@ -57,7 +57,7 @@ def _world(home: Path) -> dict[str, str]:
         a: ["duplicate", c, now],        # sleep kept C as the one copy of this claim
         old: ["superseded", c, now],     # and C replaced the 8700 fact
     }}), encoding="utf-8")
-    profile._write(home, {"internal": {"text": "Vincent's memory server is on 8793.",
+    profile._write(home, {"internal": {"text": "the owner's memory server is on 8793.",
                                        "inputs": [{"fact_id": c}, {"fact_id": b}]}})
     validity.set_range(home, b, start="2026-11-10")
     (home / "pending.jsonl").write_text(json.dumps({

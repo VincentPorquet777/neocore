@@ -14,6 +14,15 @@ Every endpoint takes ``Authorization: Bearer <key>`` (``neocore.shared.keys``):
                        it showed (an older device's answer counts once sent in time)
     POST /v1/capture   {turns: [Turn]} -> {results: [{turn_id, status}]}, status being
                        captured | duplicate | rejected (200 turns / 4 MB per request)
+    POST /v1/cards     {host, session_id, text, title?, as_of?, source?} -> {status}: one chat
+                       card (``neocore.assistant.cards``), filed under the key's write scope;
+                       status being captured | duplicate | forgotten | rejected
+                       {check: true, host, session_id} -> {status, previous}: asked before a
+                       card is written from the chat's messages (``cards.status_of``): ok (with
+                       its current card the key may read) | forgotten | withdrawn | rejected
+    POST /v1/forget    {conversation, request_id, dry_run?} -> {status, request_id}: erase the
+                       exact chat (or trailing-* prefix) in the key's write scope only;
+                       acknowledge only after messages, cards and dependent copies are erased
     POST /mcp          MCP over streamable HTTP (JSON replies): ``neocore.shared.tools``
 
 A key carries the scopes it may read and the one it writes: every captured turn is stamped with
@@ -175,6 +184,9 @@ class MemoryService:
     def __init__(self, home: Path, *, rate: float = 10.0, burst: float = 30.0) -> None:
         self.home = home
         home.mkdir(parents=True, exist_ok=True)
+        from neocore import update
+
+        update.register_served_home(home)
         self.keys = KeyStore(home / "keys.json")
         self.limiter = TokenBucket(rate, burst)
         self.memory = DevMemory(home)
@@ -190,6 +202,17 @@ class MemoryService:
         self._counts: tuple[float, dict[str, int]] = (0.0, {})
         self._tools: Any = None
         self._tools_lock = threading.Lock()
+        self._used = float("-inf")
+
+    def in_use(self) -> None:
+        """A client's recall, capture or tool call: an update of this server waits until it
+        has been idle for some minutes (``neocore.update``). One file touch a minute at most."""
+        if time.monotonic() - self._used < 60:
+            return
+        self._used = time.monotonic()
+        from neocore import update
+
+        update.touch_activity(self.home)
 
     def audit(self, record: dict[str, Any]) -> None:
         """One JSON line per request: who, what, status, how long. Never any text."""
@@ -212,7 +235,7 @@ class MemoryService:
             name = route[len(API) + 1:]
         else:
             return _bad("not found", 404)
-        if name not in ("health", "recall", "ack", "capture", "mcp"):
+        if name not in ("health", "recall", "ack", "capture", "cards", "forget", "mcp"):
             return _bad("not found", 404)
         if (name == "health") != (method == "GET"):
             return Reply(405, {"error": "method not allowed"},
@@ -229,7 +252,12 @@ class MemoryService:
             self.audit({"endpoint": name, **who, "status": 429})
             return Reply(429, {"error": "rate limited"}, {"Retry-After": "1"})
         if name == "health":
-            return Reply(200, self.health(key))
+            return Reply(200, self.health(key))  # monitors poll it: not counted as use
+        if name != "mcp":
+            from neocore import update
+
+            update.record_host(self.home, "rest-client")  # body.host cannot attest to turn hooks
+        self.in_use()
         if content_length <= 0:
             return _bad("a JSON body is required", 411 if content_length < 0 else 400)
         if content_length > MAX_BODY:
@@ -247,6 +275,10 @@ class MemoryService:
                 reply = self.recall(key, body)
             elif name == "ack":
                 reply = self.ack(key, body)
+            elif name == "cards":
+                reply = self.card(key, body)
+            elif name == "forget":
+                reply = self.forget(key, body)
             else:
                 reply = self.capture(key, body)
         except Exception as error:
@@ -257,7 +289,8 @@ class MemoryService:
         self.audit({"endpoint": name, **who, "status": reply.status,
                     "ms": round((time.monotonic() - started) * 1000),
                     **{k: v for k, v in shown.items()
-                       if k in ("state", "captured", "duplicate", "rejected", "acked")},
+                       if k in ("state", "captured", "duplicate", "rejected", "acked",
+                                "status")},
                     **({"error": shown["error"]} if isinstance(shown.get("error"), str) else {}),
                     **({"tool": reply.headers.pop("X-Tool")}
                        if reply.headers and "X-Tool" in reply.headers else {})})
@@ -345,6 +378,105 @@ class MemoryService:
             self.captured.set()
         return Reply(200, {"results": results, **counts})
 
+    def forget(self, key: KeyInfo, body: dict[str, Any]) -> Reply:
+        """Erase a conversation in the key's write scope, including a card-only conversation.
+        Repeating a request is safe; acknowledge its id only after erasure completes."""
+        from neocore.assistant import cards, inspector
+        from neocore.store import begin_write
+
+        chat, request = body.get("conversation"), body.get("request_id")
+        if (not isinstance(chat, str) or not 1 < len(chat) <= 240 or ":" not in chat
+                or "*" in chat.rstrip("*") or chat.endswith("**")
+                or not isinstance(request, str) or not _REQUEST_ID.fullmatch(request)):
+            return _bad("invalid forget request")
+        prefix = chat[:-1] if chat.endswith("*") else ""
+        messages = body.get("messages")
+        if messages is not None and (prefix or not isinstance(messages, list)
+                or not messages
+                or any(not isinstance(m, str) or not m.startswith("ev_") for m in messages)):
+            return _bad("invalid message erasure")
+        where = "substr(thread_id,1,?)=?" if prefix else "thread_id=?"
+        params = (len(prefix), prefix) if prefix else (chat,)
+        store = self.writer.store
+        with self._capture_lock:
+            ids = [str(r[0]) for r in store.rows("SELECT evidence_id FROM evidence WHERE "
+                                                + where + " AND sensitivity=?",
+                                                (*params, key.write_scope))]
+            if messages is not None:
+                ids = sorted(set(ids) & set(messages))
+            card_where = where.replace("thread_id", "chat_key")
+            held = store.rows("SELECT chat_key FROM chat_cards WHERE " + card_where
+                              + " AND sensitivity=?", (*params, key.write_scope))
+            if body.get("dry_run") is True:
+                return Reply(200, {"status": "dry-run", "messages": len(ids),
+                                    "chat_cards": len(held), "request_id": request})
+            inspector.finish_forget(self.writer)
+            chats = {str(r[0]) for r in held}
+            chats.update(str(r[0]) for r in store.rows("SELECT DISTINCT thread_id FROM evidence "
+                                                      "WHERE " + where + " AND sensitivity=?",
+                                                      (*params, key.write_scope)))
+            if not prefix:
+                chats.add(chat)
+            if prefix:
+                with store.connection() as db:
+                    begin_write(db)
+                    db.execute("INSERT OR REPLACE INTO chat_cards_forgotten_prefixes "
+                               "(prefix,sensitivity,at) VALUES(?,?,?)",
+                               (prefix, key.write_scope, cards.now()))
+            # Preserve card wording until the shared, resumable scrub has consumed it.
+            count = len(held)
+            inspector.forget_for_good(self.writer, ids, why="forgotten by device",
+                                       what="forget", by=f"device:{key.key_id}",
+                                       card_scope=key.write_scope, card_chats=sorted(chats))
+            store.settle_erasure()
+        return Reply(200, {"status": "forgotten", "request_id": request,
+                            "messages": len(ids), "chat_cards": count})
+
+    def card(self, key: KeyInfo, body: dict[str, Any]) -> Reply:
+        """One chat card from a device, saved under the key's write scope (never the device's
+        choice). The device redacted it; the store redacts again."""
+        from neocore.assistant import cards
+
+        if body.get("check") is True:
+            host, session = body.get("host"), body.get("session_id")
+            if not (isinstance(host, str) and host in HOSTS and isinstance(session, str)
+                    and 0 < len(session) <= _LIMITS["session_id"]):
+                return Reply(200, {"status": "rejected"})
+            # Only the key's own scopes: another person's forget or withdrawal is not told.
+            started = body.get("started_at")
+            if isinstance(started, str):
+                cards.chat_started(self.writer.store, f"{host}:{session}", started)
+            status, previous = cards.status_of(self.writer.store.rows, f"{host}:{session}",
+                                               frozenset(key.read_scopes),
+                                               {*key.read_scopes, key.write_scope})
+            return Reply(200, {"status": status, "previous": previous})
+        fields = {k: body.get(k) for k in ("host", "session_id", "text", "title", "as_of",
+                                           "source")}
+        if not all(isinstance(v, str) for k, v in fields.items() if v is not None) or not (
+                isinstance(fields["host"], str) and fields["host"] in HOSTS
+                and isinstance(fields["session_id"], str)
+                and 0 < len(fields["session_id"]) <= _LIMITS["session_id"]
+                and isinstance(fields["text"], str) and len(fields["text"]) <= _TEXT_LIMIT):
+            return Reply(200, {"status": "rejected"})
+        source = fields["source"] if fields["source"] in cards.SOURCES else "writer"
+        try:
+            with self._capture_lock:
+                status = cards.save(self.writer.store, host=str(fields["host"]),
+                                    session_id=str(fields["session_id"]),
+                                    text=str(fields["text"]), title=str(fields["title"] or ""),
+                                    as_of=str(fields["as_of"] or "")[:64], source=str(source),
+                                    started_at=str(body.get("started_at") or "")[:64],
+                                    scope=key.write_scope)
+                if status == "forgotten":
+                    visible, _ = cards.status_of(
+                        self.writer.store.rows, f"{fields['host']}:{fields['session_id']}", (),
+                        {*key.read_scopes, key.write_scope})
+                    if visible != "forgotten":
+                        status = "rejected"  # legacy tombstone with unknown scopes: no disclosure
+        except ValueError:
+            status = "rejected"
+        return Reply(200, {"status": "rejected" if status == "skipped" else status})
+
     # -- MCP -----------------------------------------------------------------------------------
 
     def tools(self) -> Any:
@@ -375,7 +507,7 @@ class MemoryService:
         return Reply(200, replies if isinstance(body, list) else replies[0], headers)
 
     def _mcp_one(self, key: KeyInfo, message: Any) -> dict[str, Any] | None:
-        from neocore.shared.tools import TOOLS, ToolError, protocol_version
+        from neocore.shared.tools import INSTRUCTIONS, TOOLS, ToolError, protocol_version
 
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return {"jsonrpc": "2.0", "id": None,
@@ -384,26 +516,39 @@ class MemoryService:
         if "id" not in message:
             return None  # a notification (initialized, cancelled): nothing to answer
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        if method != "initialize":
+            from neocore import update
+
+            # Stateless HTTP calls do not carry clientInfo: do not borrow another host's hooks.
+            update.record_host(self.home, "unknown-http-client")
         result: dict[str, Any]
         if method == "initialize":
+            from neocore import update
+
+            info = params.get("clientInfo")
+            host = str(info.get("name") or "unknown") if isinstance(info, dict) else "unknown"
+            update.record_host(self.home, host)
             result = {
                 "protocolVersion": protocol_version(params.get("protocolVersion")),
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "neocore", "version": _version()},
-                "instructions": (
-                    "The user's shared memory across all their AIs and machines. Search it "
-                    "when earlier work, decisions or preferences may matter; open a hit for the "
-                    "whole turn; remember only what the user asks you to keep; report a "
-                    "correction with neocore_feedback."),
+                "instructions": INSTRUCTIONS,
             }
         elif method == "ping":
             result = {}
         elif method == "tools/list":
             result = {"tools": TOOLS}
         elif method == "tools/call":
+            arguments = params.get("arguments") or {}
+            meta = params.get("_meta")
+            asking = meta.get("neocore/exclude_chat") if isinstance(meta, dict) else None
+            if (params.get("name") == "neocore_chats" and isinstance(arguments, dict)
+                    and isinstance(asking, str) and asking.strip()):
+                # The asking chat, from the request's _meta: left out of its own list.
+                arguments = {**arguments, "_exclude_chat": asking.strip()[:200]}
             try:
                 text = self.tools().call(
-                    str(params.get("name")), params.get("arguments") or {},
+                    str(params.get("name")), arguments,
                     scopes=frozenset(key.read_scopes), write_scope=key.write_scope,
                     device=key.device)
                 result = {"content": [{"type": "text", "text": text}], "isError": False}

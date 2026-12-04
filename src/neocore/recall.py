@@ -36,7 +36,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from neocore.store import begin_write, not_live, revision_family_key, revision_thread_bucket
+from neocore._time import register
+from neocore.store import (
+    NOT_ACTIVE,
+    begin_write,
+    forget_threads,
+    not_live,
+    revision_family_key,
+    revision_thread_bucket,
+)
 from neocore.temporal import annotate
 
 # The empty bucket preserves older Evidence with missing or non-string turn IDs.
@@ -341,6 +349,7 @@ class GovernedRecall:
         self._span_vectors = _VectorCache("recall_vectors", "span_id")
         self._fact_vectors = _VectorCache("recall_fact_vectors", "fact_id")
         with self.store.connection() as connection:
+            register(connection)  # custom read-only Store adapters need the same time functions
             connection.executescript(_SCHEMA)
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS recall_evidence_turn "
@@ -376,9 +385,7 @@ class GovernedRecall:
                 "AND coalesce(json_extract(e.metadata_json,'$.experience_role'),'user') "
                 "IN ('user','assistant') "
                 # Revoked Evidence stays out; restored Evidence comes back in.
-                "AND coalesce((SELECT d.state FROM evidence_access d "
-                "WHERE d.evidence_id=e.evidence_id "
-                "ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1),'active')='active'"
+                f"AND e.evidence_id NOT IN ({NOT_ACTIVE})"
                 # An index on turn identity must not reorder the bounded embedding backlog.
                 " ORDER BY e.rowid"
             ).fetchall()
@@ -419,10 +426,8 @@ class GovernedRecall:
             revoked = [
                 str(r[0])
                 for r in connection.execute(
-                    "SELECT DISTINCT s.evidence_id FROM recall_spans s WHERE ("
-                    "SELECT d.state FROM evidence_access d "
-                    "WHERE d.evidence_id=s.evidence_id "
-                    "ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1) != 'active'"
+                    "SELECT DISTINCT s.evidence_id FROM recall_spans s WHERE "
+                    f"s.evidence_id IN ({NOT_ACTIVE})"
                 )
             ]
             for evidence_id in revoked:
@@ -482,12 +487,11 @@ class GovernedRecall:
         stale = [
             str(r[0])
             for r in connection.execute(
-                "SELECT DISTINCT fs.fact_id FROM recall_fact_sources fs WHERE ("
-                "SELECT d.state FROM evidence_access d "
-                "WHERE d.evidence_id=fs.evidence_id "
-                "ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1) != 'active'"
+                "SELECT DISTINCT fs.fact_id FROM recall_fact_sources fs WHERE "
+                f"fs.evidence_id IN ({NOT_ACTIVE})"
             )
         ]
+        texts = []
         for fact_id in stale:
             row = connection.execute(
                 "SELECT rowid,text FROM recall_facts WHERE fact_id=?", (fact_id,)
@@ -498,14 +502,19 @@ class GovernedRecall:
                     "VALUES('delete',?,?)",
                     (row[0], row[1]),
                 )
+                texts.append(str(row[1]))
             connection.execute("DELETE FROM recall_fact_vectors WHERE fact_id=?", (fact_id,))
             connection.execute("DELETE FROM recall_fact_sources WHERE fact_id=?", (fact_id,))
             connection.execute("DELETE FROM recall_facts WHERE fact_id=?", (fact_id,))
+        if stale:  # the threads built on them go whole (store.forget_threads)
+            forget_threads(connection, "", stale, texts)
         return len(stale)
 
     def delete_facts(self, fact_ids: Sequence[str]) -> int:
-        """Delete these formed facts (``neocore undo``); the turns they cite stay."""
-        deleted = 0
+        """Delete these formed facts (a forget, a correction, ``neocore undo``); the turns they
+        cite stay. The threads built on them go whole in the same transaction
+        (``store.forget_threads``): a story never outlives a fact it was written from."""
+        deleted, texts = [], []
         with self.store.connection() as connection:
             for fact_id in fact_ids:
                 row = connection.execute(
@@ -518,8 +527,11 @@ class GovernedRecall:
                 connection.execute("DELETE FROM recall_fact_vectors WHERE fact_id=?", (fact_id,))
                 connection.execute("DELETE FROM recall_fact_sources WHERE fact_id=?", (fact_id,))
                 connection.execute("DELETE FROM recall_facts WHERE fact_id=?", (fact_id,))
-                deleted += 1
-        return deleted
+                deleted.append(str(fact_id))
+                texts.append(str(row[1]))
+            if deleted:
+                forget_threads(connection, "", deleted, texts)
+        return len(deleted)
 
     def fact_records(self, fact_ids: Sequence[str]) -> list[dict[str, Any]]:
         """These facts as they are stored, with their sources, for ``put_facts`` later."""
@@ -782,11 +794,8 @@ class GovernedRecall:
         return {
             str(r["evidence_id"])
             for r in self.store.rows(
-                "SELECT d.evidence_id,d.state FROM evidence_access d WHERE "
-                "d.rowid=(SELECT x.rowid FROM evidence_access x WHERE x.evidence_id=d.evidence_id "
-                "ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)"
+                NOT_ACTIVE
             )
-            if str(r["state"]) != "active"
         }
 
     # -- recall ----------------------------------------------------------------------------
@@ -1043,15 +1052,17 @@ class GovernedRecall:
         store = self.store
         with store.read_snapshot():
             candidates = store.rows(
-                "SELECT evidence_id FROM evidence WHERE thread_id=? AND timestamp>=? "
+                "SELECT evidence_id FROM evidence WHERE thread_id=? AND "
+                "neocore_instant(timestamp) IS NOT NULL AND "
+                "(?='' OR neocore_instant(timestamp)>=neocore_instant(?)) "
                 "AND sensitivity IN (SELECT value FROM json_each(?))",
-                (thread, since, json.dumps(sorted(scopes))),
+                (thread, since, since, json.dumps(sorted(scopes))),
             )
             wanted = {str(r["evidence_id"]) for r in candidates}
             visible = self._permitted_evidence(scopes, set(), only=wanted)
             return list(store.rows(
                 "SELECT speaker,content,timestamp,evidence_id FROM evidence WHERE evidence_id IN "
-                "(SELECT value FROM json_each(?)) ORDER BY timestamp DESC,rowid DESC LIMIT ?",
+                "(SELECT value FROM json_each(?)) ORDER BY neocore_instant(timestamp) DESC,rowid DESC LIMIT ?",
                 (json.dumps(sorted(visible)), limit),
             ))
 
@@ -1099,8 +1110,9 @@ class GovernedRecall:
         branch_status: dict[str, str] = {
             str(r["branch_id"]): str(r["disposition"])
             for r in self.store.rows(
-                "SELECT branch_id,disposition FROM branch_status "
-                "ORDER BY created_at,rowid"
+                "SELECT branch_id,CASE WHEN neocore_instant(created_at) IS NULL THEN 'abandoned' "
+                "ELSE disposition END disposition FROM branch_status "
+                "ORDER BY neocore_instant(created_at) IS NULL,neocore_instant(created_at),rowid"
             )
         }
         winners: dict[tuple[str, str, str, str], tuple[str, str, str | None]] = {}

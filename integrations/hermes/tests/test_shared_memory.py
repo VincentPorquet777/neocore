@@ -35,6 +35,7 @@ def machine(tmp_path, monkeypatch):
     neocore = tmp_path / "neocore-home"
     monkeypatch.setenv("HERMES_HOME", str(hermes))
     monkeypatch.setenv("NEOCORE_HOME", str(neocore))
+    monkeypatch.setenv("NEOCORE_NO_UPDATE", "1")  # no look at PyPI from a test
     monkeypatch.setattr(plugin, "SPAWN_SYNC", False)
     monkeypatch.setattr(plugin, "_SHARED", {})
     (hermes / plugin.DATA_DIR).mkdir(parents=True)
