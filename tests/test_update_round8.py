@@ -267,7 +267,10 @@ def test_r8_tcp_health_reaches_a_nondefault_loopback_address() -> None:
             socketserver.TCPServer.server_bind(self)  # no reverse-DNS lookup
             self.server_name, self.server_port = self.server_address
 
-    server = LocalServer(("127.0.0.2", 0), Handler)
+    try:
+        server = LocalServer(("127.0.0.2", 0), Handler)
+    except OSError:  # macOS configures only 127.0.0.1 on its loopback interface
+        pytest.skip("this machine has no 127.0.0.2 loopback address")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
