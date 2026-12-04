@@ -831,7 +831,7 @@ state during the call, and honours a legacy sync lock. A pin permits restoration
 transaction's recorded previous version if the pinned update fails and your choice has not
 changed. New settings, activity and the disable flag are still checked before restoration.
 
-**Upgrading from 0.3.12?0.3.15 to 0.4.0.** The step to 0.4.0 is made by the updater of the release you
+**Upgrading from 0.3.12 through 0.3.15 to 0.4.0.** The step to 0.4.0 is made by the updater of the release you
 have, which installs at its daily check without waiting for idle. To avoid that, run
 `neocore update auto off` on the old release before its daily check; close your assistants and
 run `neocore update` by hand when you are ready. From 0.4.0 on, updates work as described here.
