@@ -99,6 +99,29 @@ def test_a_pass_maps_and_tells_and_a_night_with_nothing_new_costs_nothing(
     assert forced.get("idle") is True and len(ask.prompts) == 2  # `threads --run`: still none
 
 
+@pytest.mark.parametrize("day", ["2026-10-01", "2026-11-05"])
+def test_backdated_new_members_update_the_story(
+    world: tuple[DevMemory, list[str]], day: str,
+) -> None:
+    dev, _ = world
+    threads.form(dev.store, "internal", Asker(), now=_night(6))
+    before = _threads(dev)["Blue Harbour"]
+    text = "Blue Harbour approved the archive migration."
+    said = dev.store.capture(text, role="user", thread_id="codex:imported",
+                             occurred_at=day + "T10:00:00+00:00")
+    assert said
+    fact = dev.recall_engine.add_fact(text, [said], former="test")
+    assert fact and fact not in before.story_sources
+    ask = Asker()
+    updated = threads.form(dev.store, "internal", ask, now=_night(7))
+    assert updated["calls"] == 1 and updated["stories"] == 1
+    assert text in ask.prompts[0]
+    after = _threads(dev)["Blue Harbour"]
+    assert fact in after.story_sources and after.story_at == before.story_at
+    assert threads.form(dev.store, "internal", ask, now=_night(8))["calls"] == 0
+    assert len(ask.prompts) == 1
+
+
 def test_the_night_is_claimed_before_any_call_and_unfinished_work_retries(
     world: tuple[DevMemory, list[str]],
 ) -> None:

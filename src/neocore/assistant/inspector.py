@@ -1156,7 +1156,8 @@ def move_messages(memory: Any, messages: Collection[str], to: str, *, why: str, 
 
 def abandon_branch(memory: Any, branch: str, *, why: str) -> None:
     messages = [str(r[0]) for r in memory.store.rows(
-        "SELECT evidence_id FROM evidence WHERE branch_id=?", (branch,))]
+        "SELECT evidence_id FROM evidence WHERE "
+        "json_extract(metadata_json,'$.conversation_branch_id')=?", (branch,))]
     withdraw_messages(memory, messages, why=why,
                       _change=lambda: memory.store.abandon_branch(branch, reason=why))
 

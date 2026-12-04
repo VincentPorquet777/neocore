@@ -777,12 +777,14 @@ def _form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | N
         kept.append(thread)
     _only_from_material(kept, members)
     # Stories: the threads with the most new material first.
+    # Event dates can predate the story when imports or newly formed facts arrive late.
+    # Only source identity tells us whether the story has already seen a member.
+    new_members = {t.thread_id: {i.ident for i in members[t.thread_id]} - set(t.story_sources)
+                   for t in kept}
     waiting = sorted(
         (t for t in kept if t.mentions >= STORY_MIN_MENTIONS
-         and (not t.story or day_instant(t.story_at) is None or any(
-             day_instant(i.at) > day_instant(t.story_at) for i in members[t.thread_id]))),
-        key=lambda t: -sum(1 for i in members[t.thread_id] if day_instant(t.story_at) is None
-                          or day_instant(i.at) > day_instant(t.story_at)))
+         and (not t.story or new_members[t.thread_id])),
+        key=lambda t: -len(new_members[t.thread_id]))
     for thread in waiting:
         own = members[thread.thread_id]
         lines, used, sources = [], 0, []

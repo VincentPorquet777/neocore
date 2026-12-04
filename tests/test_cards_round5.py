@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import threading
-import types
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +17,7 @@ from neocore.assistant.memory import DevMemory
 from neocore.shared import client, manage
 from neocore.shared.server import MemoryService
 from neocore.store import Store
+from tests.legacy_store_0_3_15 import Store as LegacyStore
 from tests.test_cards import CARD
 from tests.test_codex_cards import OTHER, SESSION, Asker, _event, _rollout
 from tests.test_threads import Echo, _night, world  # noqa: F401 - fixture
@@ -70,12 +69,8 @@ def test_withdrawn_card_prose_is_never_reused_in_a_model_prompt(
     assert ask.prompts and all("Restricted card wording" not in p for p in ask.prompts)
 
 
-def _legacy_store(path: Path) -> Any:
-    result = subprocess.run(["git", "show", "77395c5:src/neocore/store.py"],
-                            capture_output=True, check=True)
-    module = types.ModuleType("legacy_store_0315")
-    exec(compile(result.stdout, "legacy_store_0315.py", "exec"), module.__dict__)
-    return module.Store(path)
+def _legacy_store(path: Path) -> LegacyStore:
+    return LegacyStore(path)
 
 
 def test_upgrade_attributes_0315_erasure_to_a_surviving_turn_side(tmp_path: Path) -> None:

@@ -1,9 +1,9 @@
 """Nothing private in the repository. The maintainer keeps a list of private terms (names of
 people, assistants, customers and hosts) outside it, in a file named by
 ``NEOCORE_PRIVATE_TERMS`` (one term a line, ``#`` for a comment); no tracked file may hold one,
-written apart, joined or with ``_``/``-`` between its words. Added lines versus origin/main
-are checked too, including uncommitted tracked edits. Without the list the test is skipped:
-the list is private itself. History is left alone; the branch is squashed at merge."""
+written apart, joined or with ``_``/``-`` between its words. The index is checked too, including
+staged content no longer in the working tree. No commit history or remote refs are needed.
+Without the list the test is skipped: the list is private itself."""
 
 from __future__ import annotations
 
@@ -31,21 +31,17 @@ def _pattern(term: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![A-Za-z0-9]){joined}(?![A-Za-z0-9])", re.I)
 
 
-def _added_lines() -> list[tuple[str, int, str]]:
-    diff = subprocess.run(
-        ["git", "diff", "--no-ext-diff", "--no-textconv", "--unified=0", "origin/main", "--"],
-        cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8", "replace")
-    name, number = "?", 0
-    added = []
-    for line in diff.splitlines():
-        if line.startswith("+++ b/"):
-            name = line[6:]
-        elif line.startswith("@@"):
-            number = int(re.search(r"\+(\d+)", line).group(1))
-        elif line.startswith("+"):
-            added.append((name, number, line[1:]))
-            number += 1
-    return added
+def _indexed_lines() -> list[tuple[str, int, str]]:
+    result = subprocess.run(
+        ["git", "grep", "--cached", "--no-color", "-n", "-I", "-z", "-e", ".", "--"],
+        cwd=ROOT, capture_output=True)
+    if result.returncode not in (0, 1):  # 1 means no matching text in the index
+        result.check_returncode()
+    lines = []
+    for record in result.stdout.decode("utf-8", "replace").splitlines():
+        name, number, text = record.split("\0", 2)
+        lines.append((name, int(number), text))
+    return lines
 
 
 def test_no_private_term_is_in_a_tracked_file() -> None:
@@ -65,31 +61,27 @@ def test_no_private_term_is_in_a_tracked_file() -> None:
             if any(pattern.search(line) for pattern in patterns):
                 # The place only: printing the line would print the private term.
                 found.append(f"{path.relative_to(ROOT).as_posix()}:{number}")
-    for name, number, line in _added_lines():
+    for name, number, line in _indexed_lines():
         if any(pattern.search(line) for pattern in patterns):
-            found.append(f"added:{name}:{number}")
+            found.append(f"index:{name}:{number}")
     assert found == [], f"private terms at {', '.join(found[:20])}"
 
 
-def test_privacy_guard_checks_branch_added_lines(
+def test_privacy_guard_checks_index_without_commit_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def git(*args: str) -> None:
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
 
     git("init", "-q")
-    git("config", "user.email", "test@example.invalid")
-    git("config", "user.name", "Test")
-    (tmp_path / "notes.txt").write_text("public\n", encoding="utf-8")
-    git("add", "notes.txt")
-    git("commit", "-qm", "base")
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
-    # Exercise the branch gate independently of the current-file scanner.
+    # Exercise the index gate independently of the current-file scanner, before any commit.
     (tmp_path / "notes.txt").write_text("public\nCedar_Cove\n", encoding="utf-8")
+    git("add", "notes.txt")
+    (tmp_path / "notes.txt").write_text("public\n", encoding="utf-8")
     listed = tmp_path / "terms.txt"
     listed.write_text("Cedar Cove\n", encoding="utf-8")
     monkeypatch.setenv("NEOCORE_PRIVATE_TERMS", str(listed))
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
-    monkeypatch.setitem(globals(), "_tracked", lambda: [])  # isolate the added-line gate
-    with pytest.raises(AssertionError, match="added:notes.txt"):
+    monkeypatch.setitem(globals(), "_tracked", lambda: [])  # isolate the index gate
+    with pytest.raises(AssertionError, match="index:notes.txt"):
         test_no_private_term_is_in_a_tracked_file()

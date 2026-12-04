@@ -91,6 +91,21 @@ def test_current_turn_and_abandoned_branch_are_excluded(tmp_path: Path) -> None:
     assert "What is the boat called?" not in result.rendered
 
 
+def test_public_memory_abandons_only_the_selected_branch(tmp_path: Path) -> None:
+    memory = Memory(tmp_path / "memory.db", embedder_dir=None)
+    try:
+        memory.add(conversation="boats", user="The boat is called Heron.", branch="old")
+        memory.add(conversation="boats", user="The boat is called Osprey.", branch="current")
+        assert "Heron" in memory.recall("boat name").rendered
+        memory.abandon_branch("old", reason="edited away")
+        recalled = memory.recall("boat name").rendered
+        assert "Heron" not in recalled and "Osprey" in recalled
+        assert [r[0] for r in memory.store.rows(
+            "SELECT branch_id FROM branch_status WHERE disposition='abandoned'")] == ["old"]
+    finally:
+        memory.store.close()
+
+
 def test_only_latest_revision_of_an_edited_turn_is_recalled(tmp_path: Path) -> None:
     store = Store(tmp_path / "m.db")
     _capture(store, "t1", "Dinner is at the Lotus restaurant.")
