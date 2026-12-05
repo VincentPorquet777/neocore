@@ -449,6 +449,18 @@ class MemoryService:
             status, previous = cards.status_of(self.writer.store.rows, f"{host}:{session}",
                                                frozenset(key.read_scopes),
                                                {*key.read_scopes, key.write_scope})
+            if body.get("historical") is True:
+                from neocore.assistant.render import WITHDRAWN
+
+                if status == "unchecked":
+                    status = "rejected"  # known server-side authority refusal, not an outage
+                if status == "ok" and (cards._forgets(
+                        self.writer.store.rows, f"{host}:{session}") or self.writer.store.rows(
+                    "SELECT 1 FROM evidence WHERE thread_id=? AND (sensitivity<>? OR "
+                        f"evidence_id IN ({WITHDRAWN})) LIMIT 1",
+                        (f"{host}:{session}", key.write_scope))):
+                    status, previous = "rejected", ""  # no foreign audience is disclosed
+                return Reply(200, {"status": status, "previous": previous, "historical": True})
             return Reply(200, {"status": status, "previous": previous})
         fields = {k: body.get(k) for k in ("host", "session_id", "text", "title", "as_of",
                                            "source")}
@@ -466,7 +478,7 @@ class MemoryService:
                                     text=str(fields["text"]), title=str(fields["title"] or ""),
                                     as_of=str(fields["as_of"] or "")[:64], source=str(source),
                                     started_at=str(body.get("started_at") or "")[:64],
-                                    scope=key.write_scope)
+                                    scope=key.write_scope, historical=body.get("historical") is True)
                 if status == "forgotten":
                     visible, _ = cards.status_of(
                         self.writer.store.rows, f"{fields['host']}:{fields['session_id']}", (),

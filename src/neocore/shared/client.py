@@ -341,6 +341,12 @@ def send_card(remote: Remote, home: Path, card: dict[str, Any], *,
 
     sent = {k: redact(str(card.get(k) or "")) if k in ("text", "title") else str(card.get(k) or "")
             for k in ("host", "session_id", "title", "as_of", "source", "text", "started_at")}
+    if card.get("historical") is True:
+        status, _ = card_status(remote, home, host=sent["host"], session_id=sent["session_id"],
+                                started_at=sent["started_at"], historical=True, seconds=seconds)
+        if status != "ok":
+            return "error" if status == "unchecked" else status
+        sent["historical"] = True
     try:
         reply = _post(remote, home, "/v1/cards", sent, seconds, expected_authority,
                        expected_generation)
@@ -366,7 +372,8 @@ def forget_chat(remote: Remote, home: Path, *, conversation: str, request_id: st
 
 
 def card_status(remote: Remote, home: Path, *, host: str, session_id: str,
-                seconds: float = 10.0, started_at: str = "") -> tuple[str, str]:
+                seconds: float = 10.0, started_at: str = "",
+                historical: bool = False) -> tuple[str, str]:
     """Before a card is written from a chat's messages: what the server holds for the chat
     (``cards.status_of``): ``ok`` with its current card the key may read, ``forgotten`` or
     ``withdrawn``; ``unchecked`` when the server cannot say (away, or too old to know the
@@ -374,11 +381,14 @@ def card_status(remote: Remote, home: Path, *, host: str, session_id: str,
     try:
         reply = _post(remote, home, "/v1/cards",
                       {"check": True, "host": host, "session_id": session_id,
-                       "started_at": started_at}, seconds)
+                       "started_at": started_at, **({"historical": True} if historical else {})},
+                      seconds)
     except (RemoteError, TimeoutError):
         return "unchecked", ""
+    if historical and (not isinstance(reply, dict) or reply.get("historical") is not True):
+        return "unchecked", ""  # older servers cannot attest historical-summary authority
     status = reply.get("status") if isinstance(reply, dict) else None
-    if status not in ("ok", "forgotten", "withdrawn"):
+    if status not in ("ok", "forgotten", "withdrawn") and not (historical and status == "rejected"):
         return "unchecked", ""
     previous = reply.get("previous") if status == "ok" else ""
     return str(status), previous if isinstance(previous, str) else ""

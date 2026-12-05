@@ -193,10 +193,14 @@ def hermes(executable: str, model: str = "", effort: str = "low") -> Ask:
     return ask
 
 
+class NoJSON(ValueError):
+    """No answer object: usually a CLI/service message, rather than malformed answer JSON."""
+
+
 def _json_in(text: str) -> dict[str, Any]:
     match = re.search(r"\{[\s\S]*\}", text)
     if not match:
-        raise ValueError("the model returned no JSON")
+        raise NoJSON("the model returned no JSON")
     return dict(json.loads(match.group(0)))
 
 

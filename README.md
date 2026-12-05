@@ -257,8 +257,30 @@ things stand, the decisions, what comes next. Any AI can read the cards of your 
   a forgotten or withdrawn message is never sent to a model. On a memory server the server
   answers (and gives the chat's previous card); a server that cannot be asked means no card
   that time.
-- **Threads are opt-in** (`"chat_threads": true`). A thread follows one subject across chats (a
-  project, a customer, a person) with its story in time order. One pass a night (from
+- **Threads** (`"chat_threads": true`; enabled by a fresh `neocore setup`, existing explicit
+  choices preserved) follow one subject across chats (a project, a customer, a person) with
+  its story in time order. First-install catch-up runs on ordinary syncs at any hour **until
+  every qualifying story is written**, without a token, map-call or story-call budget.
+  `"first_install_catchup": false` disables it. Progress and approximate token usage survive
+  restarts; old `catchup_tokens` settings and exhausted-budget markers no longer stop it.
+  Three bad-answer failures or interrupted pending attempts for a story or map batch cause it
+  to be skipped and reported in `neocore status` / `doctor` and `thread_state`'s `catchup_attempts`,
+  so one bad input cannot block healthy work or retry forever. The input identifiers, attempt
+  counts and error types are stored, not model prompts or raw error messages.
+  CLI non-zero exits (including usage limits, sign-in and credit errors), the no-model switch,
+  network/timeouts/HTTP errors and replies with no JSON mean the **model is away**, not that
+  the input is bad. Transient errors get the bounded retries below first. If still away,
+  catch-up stops the sync, keeps each input's preceding failure count, drains in-flight
+  successes and starts no new calls. Its shared durable wait is 15, 30, 60, 120, 240, then
+  360 minutes (6 hours maximum), reset by the first successful answer. An in-flight success
+  cannot cancel the wait just set by an away stop. Syncs and forced catch-up passes make
+  no catch-up model calls while waiting; status shows the deadline. Restarting preserves the wait,
+  which starts when the failed call ends, even if the call itself took a long time.
+  Every loop also ends the sync if a pass made calls without storing a new story, processing
+  a new name (including rejection), or newly skipping an input. Repeated old skips do not
+  count as progress; receipt counters alone cannot keep the loop running.
+  No model calls happen when nothing needs writing. After catch-up finishes (with any failures
+  explicitly reported), normal caps apply: one pass a night (from
   `thread_hour`, default 3 local time), capped at 1 map call, 6 story calls and about 120,000
   tokens (`thread_map_calls`, `thread_story_calls` and `thread_tokens` can lower them); the caps
   are per night, shared by every pass that night, `neocore threads --run` included. A night
@@ -267,6 +289,41 @@ things stand, the decisions, what comes next. Any AI can read the cards of your 
   answers, and after 4 failures the same material waits for something new as well. Reading the
   map and stories costs none. Overlapping passes skip under a nonblocking scope lock;
   manual runs and clearing the map preserve failure waits and the day's spent budget.
+- **Existing summaries catch up too.** The first sync reads the compaction summaries already
+  present in Claude Code transcripts (`isCompactSummary`) and Codex rollouts (`compacted`).
+  They become redacted `host_summary` cards locally, without calling a model or needing the
+  optional Codex card writer. Up to 32 MiB of transcript lines are scanned per sync; independent
+  offsets resume interrupted scans, including transcripts ingested before upgrading. Unchanged
+  files are skipped. Helper/tool sessions, scratch projects, forgotten chats, withdrawn messages
+  and material from another audience cannot supply these cards. Legacy erasure restrictions
+  remain in force. Connected devices run this scan too: they use the existing cards check call
+  and upload/outbox, under the server key's scope. The server must affirm historical-summary
+  checks before any card text is sent; an older or unavailable server leaves the exact summary
+  checkpoint pending for a later sync. The server checks privacy again in the save transaction.
+  Tools-only connections send none. Connection/erasure generations bind checkpoints and queued
+  cards; changing the destination cannot reuse the preceding destination's scan offsets.
+  An outbox item alone does not advance a backfill checkpoint: server acknowledgement does.
+- **Stories stay useful while catching up.** Threads with the most unseen sources go first;
+  a story too large for a nightly allowance does not block smaller ones. By default **six story
+  calls run concurrently** (`thread_workers`, 1 for serial, up to 32); mapping stays single.
+  Transient failures and rate limits retry with waits of 2 then 4 seconds, at most three
+  attempts, honoring numeric provider Retry-After guidance up to 60 seconds and rechecking
+  source authority before each call. Nightly retries still spend the same
+  nightly caps. One coordinator saves completed stories immediately and drains in-flight
+  successes before releasing the scope lock on interruption; a restart resumes missing work.
+  Nested JSON/`structured_output` wrappers are removed before any story is saved. A story over
+  6,000 characters gets one shortening request (subject to the same retry/authority rules);
+  if still too long, only complete sentences inside the limit are kept. If no sentence fits,
+  it is skipped and reported instead of saving a broken fragment. Claude CLI uses **Sonnet** for both map and story
+  calls (`thread_model` changes it), while facts and other backends keep their own models.
+  Each prompt mentioning a thread can carry its story plus up to three newest unseen facts,
+  with those facts placed first and labelled as taking precedence. The thread block is at most
+  1,800 UTF-8 bytes and shares recall's overall byte limit. It checks current scope and source
+  authority, including facts that arrived after the last map pass or have older event dates.
+  `neocore status` and `neocore doctor` show catch-up progress and approximate tokens used, including reservations
+  left by an interrupted call. Usage is estimated from prompt/answer text, not provider billing
+  or CLI cache-token metering. Catch-up's finite-input failure guards and normal nightly
+  failure backoff are separate; no model is used as a polling timer.
 - **On a memory server**, a card the server cannot take (away, a slow tunnel) waits in
   `~/.neocore/cards-outbox/` and is sent on a later hook run: at most 20 wait, each for 5 tries
   or 7 days. Cards are redacted before they wait on disk. Forgetting a chat deletes its queued
@@ -309,6 +366,10 @@ its memory folder and run there).
 
 Off switches: `"chat_cards": false` (no cards saved or shown), `"codex_cards": false`,
 `"chat_threads": false`. `NEOCORE_DISABLED=1` stops them all.
+
+For development, the Hermes plugin's lock points at this checkout's matching package through
+`tool.uv.sources`, so an unpublished release can be verified without fabricated PyPI hashes.
+Its published dependency requirement remains `neocore-memory[embed]>=0.4.2,<0.5`.
 
 ## Rules check: your standing rules, at the moment of action
 
