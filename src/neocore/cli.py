@@ -523,8 +523,9 @@ def setup(args: argparse.Namespace) -> None:
             "filter)"))
     plan.append(f"background model for facts, sleep and lessons: {llm.backend(config)}")
     plan.append("first-install catch-up: existing Claude Code/Codex summaries become cards "
-                "locally; enabled threads catch up on sync with a separate one-time budget "
-                "of about 2,000,000 tokens (Claude CLI: Sonnet). "
+                "locally or through the connected server's checked cards upload; enabled "
+                "threads catch up on sync until finished, with no token or call budget "
+                "(Claude CLI: Sonnet; 6 story writers by default, thread_workers configures it). "
                 "Off: first_install_catchup: false" if config.get("first_install_catchup", True)
                 else "first-install catch-up: off")
     plan.append("threads: " + ("on; fresh setup enables automatic catch-up, then nightly passes"

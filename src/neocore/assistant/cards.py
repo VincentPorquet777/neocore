@@ -735,7 +735,8 @@ def title_of(transcript: str, tail_bytes: int = 4_000_000) -> str:
 
 def keep(home: Path, *, host: str, session_id: str, text: str, title: str = "",
          as_of: str = "", source: str = "host_summary",
-         expected: tuple[str, str] | None = None, seconds: float = 10.0) -> str:
+         expected: tuple[str, str] | None = None, seconds: float = 10.0,
+         historical: bool = False) -> str:
     """Save a card where this machine's memory lives: the local file, or the memory server it is
     connected to (which files it under the key's own scope). A tools-only device sends none. A
     card the server does not answer for is held (``held``) and sent on a later hook run."""
@@ -768,17 +769,24 @@ def keep(home: Path, *, host: str, session_id: str, text: str, title: str = "",
         store = Store(home / "neocore.db")
         try:
             return save(store, host=host, session_id=session_id, text=text, title=title,
-                        as_of=as_of, source=source, scope=_memory().SCOPE)
+                        as_of=as_of, source=source, scope=_memory().SCOPE, historical=historical)
         finally:
             store.close()
     if not remote.upload:
         return "skipped"
+    if historical:
+        status, _ = chat_status(home, host, session_id,
+                                seconds=max(0.0, end - time.monotonic()), historical=True)
+        if status != "ok":
+            return status
     redact = _memory().redact  # before it leaves this process: held, it is a file on disk
     card = {"host": host, "session_id": session_id,
             "started_at": start_of(home, host, session_id),
             "text": redact(card_text(text))[:MAX_CARD_CHARS],
             "title": " ".join(redact(title).split())[:MAX_TITLE_CHARS], "as_of": as_of,
             "source": source}
+    if historical:
+        card["historical"] = True
     chat = f"{host}:{session_id}"
     with queue.locked(home, max(0.0, end - time.monotonic())):
         state, _, _ = queue.refresh(home)
@@ -1024,7 +1032,8 @@ def status_of(rows: Any, chat: str, scopes: Iterable[str],
     return "ok", found[0].text if found else ""
 
 
-def chat_status(home: Path, host: str, session_id: str, seconds: float = 10.0) -> tuple[str, str]:
+def chat_status(home: Path, host: str, session_id: str, seconds: float = 10.0, *,
+                historical: bool = False) -> tuple[str, str]:
     """``status_of`` where this machine's memory lives: the local file, or the memory server
     (``unchecked`` when it cannot be asked)."""
     from neocore import update
@@ -1062,7 +1071,7 @@ def chat_status(home: Path, host: str, session_id: str, seconds: float = 10.0) -
                 local.close()
         return client.card_status(remote, home, host=host, session_id=session_id,
                                   started_at=start_of(home, host, session_id),
-                                  seconds=seconds)
+                                  seconds=seconds, **({"historical": True} if historical else {}))
     path = home / "neocore.db"
     if not path.is_file():
         return "ok", ""

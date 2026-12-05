@@ -25,7 +25,7 @@ def test_daytime_catchup_then_nightly_caps(world):
     assert threads._state(dev.store.rows, "internal")["catchup_complete"]
     assert threads.Budget.night(dev.store, dev.config, "2026-11-06").remaining() == threads.CAPS
     spent = threads.Budget.catchup(dev.store, dev.config).remaining()
-    assert spent["tokens"] < 2_000_000
+    assert spent["tokens_used"] > 0
     assert threads.background(dev, ask, {"internal"}, now=now)["skipped"] == "waiting for the night"
     assert threads.Budget.catchup(dev.store, dev.config).remaining() == spent
     assert len(ask.prompts) == 2
@@ -52,16 +52,15 @@ def test_uncaught_existing_map_finishes_and_optout_waits(world):
     assert len(ask.prompts) == 1 and "Subject:" in ask.prompts[0]
 
 
-def test_lifetime_reservations_survive_a_new_budget_instance(world):
+def test_lifetime_usage_survives_without_any_stopping_budget(world):
     dev, _ = world
-    budget = threads.Budget.catchup(dev.store, {"catchup_tokens": 100})
-    assert budget.take("story", 80)
-    other = threads.Budget.catchup(dev.store, {"catchup_tokens": 100})
-    assert not other.take("story", 21)
-    assert other.remaining()["tokens"] == 20
-    other.settle(80, 40)
-    assert budget.remaining()["tokens"] == 60
-    assert threads.Budget.catchup(dev.store, {"catchup_tokens": 10**9}).top == threads.CATCHUP_CAPS
+    budget = threads.Budget.catchup(dev.store, {"catchup_tokens": 1})
+    assert budget.take("story", 3_000_000)
+    other = threads.Budget.catchup(dev.store, {})
+    assert other.take("story", 3_000_000)
+    assert other.remaining()["tokens_used"] == 6_000_000
+    other.settle(3_000_000, 40)
+    assert budget.remaining()["tokens_used"] == 3_000_040
 
 
 def test_interrupted_story_keeps_the_map_and_resumes_same_day(world):
@@ -129,15 +128,15 @@ def test_empty_catchup_and_failures_make_no_empty_calls(world, monkeypatch):
     assert ask.prompts == []
 
 
-def test_too_little_lifetime_allowance_falls_back_to_nightly(world):
+def test_legacy_exhausted_budget_does_not_stop_catchup(world):
     dev, _ = world
-    dev.config.update(chat_threads=True, catchup_tokens=1, thread_hour=23)
+    dev.config.update(chat_threads=True, catchup_tokens=1, thread_hour=23, facts_enabled=False)
+    threads._update_state(dev.store, threads.CATCHUP, lambda held: held.update(
+        exhausted=True, day="once", left={"tokens": 0, "map_calls": 0, "story_calls": 0}))
     ask = Asker()
-    now = datetime(2026, 11, 6, 9)
-    result = threads.background(dev, ask, {"internal"}, now=now)
-    assert "capped" in result["catchup"] and not ask.prompts
-    assert threads.background(dev, ask, {"internal"}, now=now)["skipped"] == "waiting for the night"
-    assert threads.background(dev, ask, {"internal"}, now=now.replace(hour=23))["passes"][0]["calls"] == 2
+    result = threads.background(dev, ask, {"internal"}, now=datetime(2026, 11, 6, 9))
+    assert result["passes"][0]["stories"] == 1 and len(ask.prompts) == 2
+    assert threads._state(dev.store.rows, "internal")["catchup_complete"]
 
 
 def test_source_import_pending_does_not_close_the_catchup_window(world):
@@ -151,14 +150,14 @@ def test_source_import_pending_does_not_close_the_catchup_window(world):
     assert len(ask.prompts) == 2  # no repeat map/story while waiting for source ingestion
 
 
-def test_real_failure_waits_during_catchup_too(world):
+def test_real_failure_is_skipped_after_three_attempts_during_catchup(world):
     dev, _ = world
     dev.config["chat_threads"] = True
     away = Asker(fail=True)
     first = datetime(2026, 11, 6, 9)
     threads.background(dev, away, {"internal"}, now=first)
     threads.background(dev, away, {"internal"}, now=first.replace(hour=10))
-    assert len(away.prompts) == 1
+    assert len(away.prompts) == 3
 
 
 def test_story_order_and_oversized_story_does_not_block_smaller(world):
@@ -181,7 +180,7 @@ def test_story_order_and_oversized_story_does_not_block_smaller(world):
 
     ask = Asker()
     result = threads.form(dev.store, "internal", ask, force=True,
-                          budget=SelectiveBudget(dict(threads.CAPS)))
+                          budget=SelectiveBudget(dict(threads.CAPS)), config={"thread_workers": 1})
     assert result["stories"] == 1 and len(asked) == 2
     assert "Subject: Dana Fox" in ask.prompts[0]  # Harbour has 8 new items, Dana 6
 

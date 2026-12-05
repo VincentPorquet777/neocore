@@ -1720,7 +1720,11 @@ def _sync(home: Path | None = None) -> dict[str, Any]:
         from neocore.shared import client
 
         if (remote := client.load(home)) is not None:
+            from neocore.assistant import catchup
+
             return {**client.upload_new(remote, home, keep=lambda: _renew_sync(lock)),
+                    "card_catchup": catchup.connected(home, remote,
+                                                       keep=lambda: _renew_sync(lock)),
                     **_maybe_update(home)}
         memory = DevMemory(home)
 
@@ -2367,6 +2371,7 @@ def claude_stop_hook(session: str | None = None) -> None:
 def _upload() -> dict[str, Any]:
     """Send this machine's new turns to the memory server, one upload at a time."""
     from neocore import update
+    from neocore.assistant import catchup
     from neocore.shared import client
 
     update.register_served_home(HOME)
@@ -2383,6 +2388,7 @@ def _upload() -> dict[str, Any]:
         pass
     try:
         return {**client.upload_new(remote, HOME, keep=lambda: _renew_sync(lock)),
+                "card_catchup": catchup.connected(HOME, remote, keep=lambda: _renew_sync(lock)),
                 **_maybe_update()}
     finally:
         _release_sync(lock)

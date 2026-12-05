@@ -1,4 +1,4 @@
-"""Recover existing host compaction summaries locally. No model, network or transcript copies.
+"""Recover existing host summaries, locally or through the existing authenticated cards upload.
 
 Offsets are independent of message ingestion: upgrading also visits already ingested chats.
 Only complete lines advance the checkpoint; the save precedes it, making interruption safe.
@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from neocore._time import instant
@@ -29,7 +32,19 @@ def _summary(host: str, record: dict[str, Any]) -> str:
     return ""
 
 
-def cards(memory: Any, *, keep: Callable[[], None] = lambda: None) -> dict[str, Any]:
+def connected(home: Path, remote: Any, *,
+              keep: Callable[[], None] = lambda: None) -> dict[str, Any]:
+    """Connected syncs need no local memory server/model. Tools-only connections send none."""
+    from neocore.assistant import memory
+
+    if not getattr(remote, "upload", False):
+        return {"skipped": "tools-only"}
+    return cards(SimpleNamespace(home=home, config=memory._read_json(home / "config.json")),
+                 keep=keep, remote=remote)
+
+
+def cards(memory: Any, *, keep: Callable[[], None] = lambda: None,
+          remote: Any = None) -> dict[str, Any]:
     """Backfill summaries from both hosts, respecting all existing card authority gates."""
     from neocore.assistant import codex_cards
     from neocore.assistant import memory as host_memory
@@ -39,9 +54,23 @@ def cards(memory: Any, *, keep: Callable[[], None] = lambda: None) -> dict[str, 
             or os.environ.get("NEOCORE_DISABLED")):
         return {"skipped": "off"}
     path = memory.home / "card-catchup.json"
+    expected = None
+    if remote is not None:
+        from neocore.assistant import card_queue as queue
+
+        with queue.locked(memory.home):
+            authority, current, _ = queue.refresh(memory.home)
+            if current != remote or not current.upload:
+                return {"skipped": "connection changed"}
+            expected = queue.ticket(authority)
+    end = time.monotonic() + 30.0  # yield a connected sync, preserving the exact next line
     try:
         with copies.file_lock(memory.home / "card-catchup.lock", 0):
             state = host_memory._read_json(path)
+            destination = list(expected) if expected is not None else "local"
+            if state.get("_destination", "local") != destination:
+                state = {}  # a previous destination's offsets authorize no skipped uploads
+            state["_destination"] = destination
             read = saved = 0
             for host, root, _ in host_memory.transcript_sources():
                 if host not in ("claude-code", "codex") or not root.is_dir():
@@ -77,6 +106,7 @@ def cards(memory: Any, *, keep: Callable[[], None] = lambda: None) -> dict[str, 
                             allowed = allowed and meta.get("source") in codex_cards.SOURCES
                         handle.seek(start)
                         while allowed and read < READ_BYTES:
+                            before_line = handle.tell()
                             raw = handle.readline()
                             if not raw or not raw.endswith(b"\n"):
                                 break
@@ -93,16 +123,33 @@ def cards(memory: Any, *, keep: Callable[[], None] = lambda: None) -> dict[str, 
                             if not summary or instant(stamp) is None or not session:
                                 continue
                             chat = f"{host}:{session}"
-                            newest = memory.store.rows(
+                            newest = [] if remote is not None else memory.store.rows(
                                 "SELECT 1 FROM chat_cards WHERE chat_key=? AND sensitivity=? "
                                 "AND neocore_instant(as_of)>=neocore_instant(?) LIMIT 1",
                                 (chat, host_memory.SCOPE, stamp))
                             if newest:
                                 continue
-                            result = chat_cards.save(
-                                memory.store, host=host, session_id=session, text=summary,
-                                as_of=stamp, title=chat_cards.title_of(str(transcript)),
-                                scope=host_memory.SCOPE, historical=True)
+                            if remote is not None:
+                                remaining = end - time.monotonic()
+                                result = "unchecked" if remaining <= 0 else chat_cards.keep(
+                                    memory.home, host=host, session_id=session, text=summary,
+                                    as_of=stamp, title=chat_cards.title_of(str(transcript)),
+                                    expected=expected, historical=True, seconds=min(5.0, remaining))
+                                keep()
+                                if result not in ("captured", "duplicate", "forgotten",
+                                                  "withdrawn", "rejected", "skipped"):
+                                    # A held outbox item may expire; do not advance until the
+                                    # server acknowledges it (or explicitly refuses authority).
+                                    state[key] = {"offset": before_line, "size": -1,
+                                                  "mtime": stat.st_mtime_ns}
+                                    host_memory._write_json(path, state)
+                                    return {"cards": saved, "bytes": read, "pending": True,
+                                            "waiting": result}
+                            else:
+                                result = chat_cards.save(
+                                    memory.store, host=host, session_id=session, text=summary,
+                                    as_of=stamp, title=chat_cards.title_of(str(transcript)),
+                                    scope=host_memory.SCOPE, historical=True)
                             saved += result == "captured"
                     if not allowed:
                         offset = stat.st_size
