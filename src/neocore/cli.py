@@ -34,6 +34,8 @@
     neocore connect --url URL --key-file FILE [--ssh HOST --socket PATH] [--tools-only]
     neocore disconnect
     neocore server init | serve | keys | scopes | audit | export | forget  (shared memory)
+    neocore gateway init | passphrase | serve | grants | revoke | check   (read-only remote MCP for
+                    ChatGPT and other OAuth AI apps; ``neocore gateway -h``, docs/gateway.md)
 
 Setup only edits what it names: ``~/.claude/settings.json`` (four hooks, merged, a backup
 kept), ``~/.claude/CLAUDE.md`` (the chat card recipe between marked lines, a backup kept; not
@@ -1448,6 +1450,10 @@ def main(argv: list[str] | None = None) -> None:
         from neocore.shared import manage
 
         sys.exit(manage.main(argv))
+    if argv[:1] == ["gateway"]:
+        from neocore.shared import gateway_cli
+
+        sys.exit(gateway_cli.main(argv[1:]))
     own = {"setup": setup, "uninstall": uninstall, "doctor": doctor, "forget": forget,
            "sift": sift, "share": share_command, "embedder": embedder_command}
     if argv[:1] in (["-h"], ["--help"], ["help"]):
