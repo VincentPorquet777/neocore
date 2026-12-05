@@ -38,7 +38,14 @@ def test_guard_expands_short_paths_in_audit_events(
     protected = tmp_path / "protected long folder"
     protected.mkdir()
     buffer = ctypes.create_unicode_buffer(32768)
-    assert ctypes.windll.kernel32.GetShortPathNameW(str(protected), buffer, len(buffer))
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_short_path = kernel.GetShortPathNameW
+    get_short_path.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint)
+    get_short_path.restype = ctypes.c_uint
+    result = get_short_path(str(protected), buffer, len(buffer))
+    if not result and ctypes.get_last_error() == 5:
+        pytest.skip("Windows denies querying 8.3 names in this environment")
+    assert result
     short = Path(buffer.value) / "absent.db"
     if str(short.parent).casefold() == str(protected).casefold():
         pytest.skip("8.3 names are disabled on this volume")

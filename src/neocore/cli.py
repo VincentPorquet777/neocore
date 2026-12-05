@@ -524,6 +524,14 @@ def setup(args: argparse.Namespace) -> None:
             "within the budget (set OPENROUTER_API_KEY and run setup again for the hosted "
             "filter)"))
     plan.append(f"background model for facts, sleep and lessons: {llm.backend(config)}")
+    plan.append("first-install catch-up: existing Claude Code/Codex summaries become cards "
+                "locally or through the connected server's checked cards upload; enabled "
+                "threads catch up on sync until finished, with no token or call budget "
+                "(Claude CLI: Sonnet; 6 story writers by default, thread_workers configures it). "
+                "Off: first_install_catchup: false" if config.get("first_install_catchup", True)
+                else "first-install catch-up: off")
+    plan.append("threads: " + ("on; fresh setup enables automatic catch-up, then nightly passes"
+                if config.get("chat_threads", True) else "off (chat_threads: false)"))
     if not args.no_claude:
         plan.append(f"Claude Code hooks in {_claude_settings()}")
         if config.get("chat_cards", True) is not False:
@@ -546,7 +554,7 @@ def setup(args: argparse.Namespace) -> None:
     if args.dry_run:
         return
     home.mkdir(parents=True, exist_ok=True)
-    defaults = {"budget_bytes": 8000, "facts_enabled": True,
+    defaults = {"budget_bytes": 8000, "facts_enabled": True, "chat_threads": True,
                 "relevance": "filter" if key else "off"}
     config = {**defaults, **config}
     if not args.no_embedder and not config.get("embedder_dir"):
@@ -683,6 +691,8 @@ def _cards_status(config: dict[str, Any], claude: str) -> dict[str, Any]:
                     "SELECT count(*) FROM chat_cards").fetchone()[0]
                 status["threads held"] = connection.execute(
                     "SELECT count(*) FROM threads").fetchone()[0]
+                status["first-install catch-up"] = threads.catchup_status(
+                    lambda sql, params: connection.execute(sql, params).fetchall(), config)
             finally:
                 connection.close()
         except sqlite3.Error:

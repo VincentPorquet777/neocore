@@ -705,6 +705,7 @@ class DevMemory:
         state = _read_json(state_path)
         counts: dict[str, int] = {"claude-code": 0, "codex": 0}
         guard = ReadGuard(self.home)
+        self._catchup_ingest_pending = False
         for host, root, reader in transcript_sources():
             if not root.is_dir():
                 continue
@@ -715,6 +716,8 @@ class DevMemory:
                 if start > size:  # rewritten shorter by the app: read again; capture skips repeats
                     start = 0
                 if start >= size or guard.skip(key, start, size):
+                    if start < size and guard.read >= guard.SYNC_READ_BYTES:
+                        self._catchup_ingest_pending = True
                     continue
                 for turn, after in reader(path, start):
                     if turn is not None:
@@ -1049,23 +1052,29 @@ class DevMemory:
         from neocore.assistant import profile as dev_profile
 
         profile_id = dev_render.PROFILE_ID + dev_profile.scope_key(allowed)
+        show_profile = last is None and profile_id not in held
         def read_briefing() -> str:
             from neocore.assistant import prefs as dev_prefs
+            from neocore.assistant import threads as dev_threads
 
             allowance = RecallDeadline(deadline.end, 0.0) if finalizing and deadline else deadline
             text = _bounded_stage(
                 lambda: dev_profile.get(
                     self.home, allowed, rows=self.store.rows,
                     fact_support=self.recall_engine.fact_support)
-                if self.config.get("profile", True) else "",
+                if show_profile and self.config.get("profile", True) else "",
                 allowance)
             # Rules learnt from repeated corrections ride with the briefing (no model call).
-            learnt = dev_prefs.block(self.home, allowed)
-            return normalize("\n\n".join(part for part in (text, learnt) if part))
+            learnt = dev_prefs.block(self.home, allowed) if show_profile else ""
+            thread_budget = min(1800, max(0, budget - len((dev_render.HEAD + dev_render.TAIL
+                + dev_render.PROFILE_HEAD + text + learnt).encode()) - 100))
+            thread_text = _bounded_stage(
+                lambda: dev_threads.prompt_block(self.store.rows, allowed, query + "\n" + focus,
+                                                 budget=thread_budget),
+                allowance)
+            return normalize("\n\n".join(part for part in (thread_text, text, learnt) if part))
 
-        briefing = ""
-        if last is None and profile_id not in held:
-            briefing = read_briefing()
+        briefing = read_briefing()
         # Scoring stops early enough to finish: given the whole remainder, a slow scorer used it
         # all and the recall then failed its own deadline, delivering nothing.
         scoring: float | None = None
@@ -1484,6 +1493,11 @@ class DevMemory:
                         receipt["profile"].append({"error": type(error).__name__})
         from neocore.assistant import threads as dev_threads
 
+        if send:
+            from neocore.assistant import catchup
+
+            receipt["card_catchup"] = catchup.cards(self, keep=renew)
+
         if ask is not None and dev_threads.enabled(self.config) and not send:
             # A forget is running in another process: the pass waits for the next sync rather
             # than spend calls on material the forget is taking out.
@@ -1492,9 +1506,11 @@ class DevMemory:
             # Opt-in: one capped pass a night, none when nothing is new (threads.py).
             renew()
             try:
-                receipt["threads"] = dev_threads.nightly(
-                    self, _renewing(ask, renew),
-                    set().union(*(profile_scopes or [frozenset({SCOPE})])))
+                receipt["threads"] = dev_threads.background(
+                    self, _renewing(dev_threads.asker(self.config) or ask, renew),
+                    set().union(*(profile_scopes or [frozenset({SCOPE})])),
+                    sources_pending=bool(receipt.get("card_catchup", {}).get("pending"))
+                    or getattr(self, "_catchup_ingest_pending", False))
             except Exception as error:  # noqa: BLE001 - the next night tries again
                 receipt["threads"] = {"error": type(error).__name__}
         return receipt
@@ -1704,7 +1720,11 @@ def _sync(home: Path | None = None) -> dict[str, Any]:
         from neocore.shared import client
 
         if (remote := client.load(home)) is not None:
+            from neocore.assistant import catchup
+
             return {**client.upload_new(remote, home, keep=lambda: _renew_sync(lock)),
+                    "card_catchup": catchup.connected(home, remote,
+                                                       keep=lambda: _renew_sync(lock)),
                     **_maybe_update(home)}
         memory = DevMemory(home)
 
@@ -2351,6 +2371,7 @@ def claude_stop_hook(session: str | None = None) -> None:
 def _upload() -> dict[str, Any]:
     """Send this machine's new turns to the memory server, one upload at a time."""
     from neocore import update
+    from neocore.assistant import catchup
     from neocore.shared import client
 
     update.register_served_home(HOME)
@@ -2367,6 +2388,7 @@ def _upload() -> dict[str, Any]:
         pass
     try:
         return {**client.upload_new(remote, HOME, keep=lambda: _renew_sync(lock)),
+                "card_catchup": catchup.connected(HOME, remote, keep=lambda: _renew_sync(lock)),
                 **_maybe_update()}
     finally:
         _release_sync(lock)
@@ -2872,6 +2894,8 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "status" and (remote := _remote_status()) is not None:
         print(json.dumps(remote, indent=1))
     elif args.command == "status":
+        from neocore.assistant import threads
+
         memory = DevMemory()
         rows = memory.store.rows
         print(json.dumps({
@@ -2882,6 +2906,7 @@ def main(argv: list[str] | None = None) -> None:
             "spans": rows("SELECT count(*) n FROM recall_spans")[0]["n"],
             "vectors": rows("SELECT count(*) n FROM recall_vectors")[0]["n"],
             "facts": rows("SELECT count(*) n FROM recall_facts")[0]["n"],
+            "first-install catch-up": threads.catchup_status(rows, memory.config),
         }, indent=1))
 
 
@@ -2932,7 +2957,7 @@ def _cards_command(args: argparse.Namespace) -> str:
     if args.run:
         if not threads.enabled(memory.config):
             return "Threads are off: set \"chat_threads\": true in config.json first."
-        ask = _ask(memory.config)
+        ask = threads.asker(memory.config) or _ask(memory.config)
         if ask is None:
             return "No background model configured (llm in config.json)."
         # The background sync's budget for today: a run never adds calls past the caps.
