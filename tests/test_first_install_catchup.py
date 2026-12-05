@@ -150,14 +150,19 @@ def test_source_import_pending_does_not_close_the_catchup_window(world):
     assert len(ask.prompts) == 2  # no repeat map/story while waiting for source ingestion
 
 
-def test_real_failure_is_skipped_after_three_attempts_during_catchup(world):
+def test_bad_answer_is_skipped_after_three_attempts_during_catchup(world):
     dev, _ = world
     dev.config["chat_threads"] = True
-    away = Asker(fail=True)
+    class BadAnswer(Asker):
+        def __call__(self, prompt, schema):
+            self.prompts.append(prompt)
+            return {"wrong": "malformed answer"}
+
+    bad = BadAnswer()
     first = datetime(2026, 11, 6, 9)
-    threads.background(dev, away, {"internal"}, now=first)
-    threads.background(dev, away, {"internal"}, now=first.replace(hour=10))
-    assert len(away.prompts) == 3
+    threads.background(dev, bad, {"internal"}, now=first)
+    threads.background(dev, bad, {"internal"}, now=first.replace(hour=10))
+    assert len(bad.prompts) == 3
 
 
 def test_story_order_and_oversized_story_does_not_block_smaller(world):

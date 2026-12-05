@@ -12,6 +12,16 @@ STORY_LIMIT = 6000
 ATTEMPTS = 3
 BACKOFF = (2.0, 4.0)
 DEFAULT_WORKERS = 6
+AWAY_WAIT_MINUTES = (15, 30, 60, 120, 240, 360)
+
+
+def answer_failure(error: Exception, *, answered: bool = False) -> bool:
+    """Only a malformed answer is charged to an input; unavailable writers are not."""
+    from neocore.llm import NoJSON
+
+    return not isinstance(error, NoJSON) and (
+        isinstance(error, json.JSONDecodeError)
+        or answered and isinstance(error, (ValueError, TypeError, KeyError)))
 
 
 def concurrency(config: dict[str, Any]) -> int:

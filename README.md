@@ -263,10 +263,22 @@ things stand, the decisions, what comes next. Any AI can read the cards of your 
   every qualifying story is written**, without a token, map-call or story-call budget.
   `"first_install_catchup": false` disables it. Progress and approximate token usage survive
   restarts; old `catchup_tokens` settings and exhausted-budget markers no longer stop it.
-  A story or map batch that fails three times (including interrupted pending attempts) is
-  skipped and reported in `neocore status` / `doctor` and `thread_state`'s `catchup_attempts`,
+  Three bad-answer failures or interrupted pending attempts for a story or map batch cause it
+  to be skipped and reported in `neocore status` / `doctor` and `thread_state`'s `catchup_attempts`,
   so one bad input cannot block healthy work or retry forever. The input identifiers, attempt
   counts and error types are stored, not model prompts or raw error messages.
+  CLI non-zero exits (including usage limits, sign-in and credit errors), the no-model switch,
+  network/timeouts/HTTP errors and replies with no JSON mean the **model is away**, not that
+  the input is bad. Transient errors get the bounded retries below first. If still away,
+  catch-up stops the sync, keeps each input's preceding failure count, drains in-flight
+  successes and starts no new calls. Its shared durable wait is 15, 30, 60, 120, 240, then
+  360 minutes (6 hours maximum), reset by the first successful answer. An in-flight success
+  cannot cancel the wait just set by an away stop. Syncs and forced catch-up passes make
+  no catch-up model calls while waiting; status shows the deadline. Restarting preserves the wait,
+  which starts when the failed call ends, even if the call itself took a long time.
+  Every loop also ends the sync if a pass made calls without storing a new story, processing
+  a new name (including rejection), or newly skipping an input. Repeated old skips do not
+  count as progress; receipt counters alone cannot keep the loop running.
   No model calls happen when nothing needs writing. After catch-up finishes (with any failures
   explicitly reported), normal caps apply: one pass a night (from
   `thread_hour`, default 3 local time), capped at 1 map call, 6 story calls and about 120,000

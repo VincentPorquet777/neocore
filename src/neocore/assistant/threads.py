@@ -6,9 +6,11 @@ facts and chat cards readable in that scope, so one scope's material never reach
 
 Setup enables threads unless explicitly disabled. With ``"chat_threads": true`` in config.json,
 first-install catch-up runs at any sync hour until finished, without a token or call budget.
-Six story writers work concurrently (``thread_workers``; 1 is serial), with three attempts
-per input and backoff for transient errors. Three failures/interrupted attempts skip and report
-that input; healthy inputs continue. Successful maps and stories are checkpointed.
+Six story writers work concurrently (``thread_workers``; 1 is serial). Three malformed answers
+or interrupted pending attempts skip and report that input. An unavailable model stops the sync
+without charging inputs, after bounded transient retries. A durable wait starts at 15 minutes,
+doubles to 6 hours, and resets on success. No stored progress ends the sync too.
+Successful maps and stories are checkpointed.
 ``first_install_catchup: false`` opts out. After catching up, the background sync runs one
 pass a night (the first sync from ``thread_hour``,
 default 3, local time), within hard caps per night: 1
@@ -664,6 +666,17 @@ def _validate_answer(answer: Any, schema: dict[str, Any]) -> None:
             _validate_answer(value, schema["properties"][key])
 
 
+def _catchup_progress(rows: Any, scope: str) -> tuple[set[Any], ...]:
+    """Actual stored progress, including rejected names; repeated skips are not progress."""
+    state = _state(rows, scope)
+    skipped = {key for key, value in (state.get("catchup_attempts") or {}).items()
+               if value.get("skipped") or value.get("failures", 0) >= 3}
+    stories = {tuple(row) for row in rows(
+        "SELECT thread_id,story,story_at,story_sources_json FROM threads "
+        "WHERE sensitivity=? AND story!=''", (scope,))}
+    return set(state.get("asked", [])), stories, skipped
+
+
 def form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | None = None,
          budget: dict[str, int] | Budget | None = None, now: datetime | None = None,
          force: bool = False) -> dict[str, Any]:
@@ -695,8 +708,14 @@ def _form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | N
     started = _now()
     receipt: dict[str, Any] = {"scope": scope, "at": started, "calls": 0, "tokens": 0}
     catching = budget.row == CATCHUP
+    stamp = moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
     if catching:
         _update_state(store, scope, lambda held: held.update(catchup_active=True))
+        availability = _state(rows, CATCHUP)
+        until = str(availability.get("away_until") or "")
+        if until > stamp:
+            return {**receipt, "away": availability.get("away_error", "model unavailable"),
+                    "waiting": f"model away until {until}", "retry_on": until}
     if not force and state.get("day") == today:
         return {**receipt, "skipped": "ran tonight"}
     sign = signature(rows, scope)
@@ -711,7 +730,7 @@ def _form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | N
     waiting = (f"until {state.get('retry_on')}" if not due
                else "for new material" if same and failures >= MAX_FAILURES else "") if failures else ""
     if catching:
-        waiting = ""  # catch-up uses per-input durable failure guards, not nightly delays
+        waiting = ""  # availability wait was checked above; these delays are nightly only
     if waiting or (same and not failures and not catching):
         receipt["idle"] = True
         if waiting:  # the model failed: no call until it is due
@@ -768,6 +787,37 @@ def _form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | N
                 attempt.pop("error", None)
         _update_state(store, scope, edit)
 
+    def away(error: Exception) -> None:
+        nonlocal complete
+        complete = False
+        cancelled.set()  # no new jobs, retries or shortening calls; running answers still drain
+        if receipt.get("away"):
+            return
+        away_moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        away_stamp = away_moment.isoformat(timespec="microseconds")
+
+        def edit(held: dict[str, Any]) -> None:
+            if str(held.get("away_until") or "") <= away_stamp:
+                failures = int(held.get("away_failures") or 0)
+                minutes = thread_writer.AWAY_WAIT_MINUTES[
+                    min(failures, len(thread_writer.AWAY_WAIT_MINUTES) - 1)]
+                held.update(away_failures=failures + 1, away_until=(
+                    away_moment + timedelta(minutes=minutes)).isoformat(
+                        timespec="microseconds"))
+            held["away_error"] = type(error).__name__
+            receipt.update(away=held["away_error"], retry_on=held["away_until"],
+                           waiting=f"model away until {held['away_until']}")
+        _update_state(store, CATCHUP, edit)
+
+    def recovered(held: dict[str, Any]) -> None:
+        held["away_failures"] = 0
+        # An in-flight success resets the streak, but cannot cancel this pass's new wait.
+        success_stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(
+            timespec="microseconds")
+        if str(held.get("away_until") or "") <= success_stamp:
+            held.pop("away_until", None)
+            held.pop("away_error", None)
+
     def call(prompt: str, schema: dict[str, Any], kind: str, room: int,
              sources: Iterable[str], key: str = "") -> dict[str, Any] | None:
         nonlocal complete
@@ -790,6 +840,8 @@ def _form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | N
                     return None
                 receipt["calls"] += 1
                 if catching:
+                    prior = (_state(rows, scope).get("catchup_attempts") or {}).get(guard_key)
+                    prior = dict(prior) if prior is not None else None
                     record(guard_key)  # pending attempts survive termination as failures
                 else:
                     tries = failures + 1
@@ -800,9 +852,11 @@ def _form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | N
             answer: Any = None
             raw_answer: Any = None
             completed = False
+            answered = False
             error: Exception | None = None
             try:
                 answer = ask(prompt, schema)
+                answered = True
                 raw_answer = answer
                 if kind == "story":
                     answer = thread_writer.normalize(answer)
@@ -825,8 +879,23 @@ def _form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | N
                 if catching:
                     with call_lock:
                         record(guard_key, success=True)
+                        _update_state(store, CATCHUP, recovered)
                 return answer
+            bad_answer = thread_writer.answer_failure(error, answered=answered)
             with call_lock:
+                if catching and not bad_answer:
+                    # This attempt proved nothing about the input. Keep earlier bad answers
+                    # and crash-while-pending counts, but never charge an outage to it.
+                    def restore(held: dict[str, Any]) -> None:
+                        held_attempts = held.setdefault("catchup_attempts", {})
+                        if prior is None:
+                            held_attempts.pop(guard_key, None)
+                        else:
+                            held_attempts[guard_key] = {**prior, "pending": False}
+                    _update_state(store, scope, restore)
+                    if not thread_writer.transient(error) or attempt == attempts - 1:
+                        away(error)
+                        return None
                 if not catching:
                     if not thread_writer.transient(error) or attempt == attempts - 1:
                         fail(type(error).__name__)
@@ -835,7 +904,7 @@ def _form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | N
                 def mark(held: dict[str, Any]) -> None:
                     held["catchup_attempts"][guard_key].update(
                         pending=False, error=type(error).__name__)
-                if catching:
+                if catching and bad_answer:
                     _update_state(store, scope, mark)
             last_error = error
             if thread_writer.transient(error) and attempt < attempts - 1:
@@ -955,6 +1024,8 @@ def _form(store: Any, scope: str, ask: Ask | None, *, config: dict[str, Any] | N
                 sources, "shorten:" + thread.thread_id)
             if shortened is not None:
                 answer = shortened
+            elif receipt.get("away"):
+                return None  # no sentence-fit decision until the shortening writer is available
         answer["story"] = _clip_story(answer["story"])
         if not answer["story"]:
             with call_lock:
@@ -1192,11 +1263,18 @@ def background(memory: Any, ask: Ask | None, scopes: Iterable[str], *,
         # Successful batches advance names/stories durably. No progress or a failed call ends
         # this sync; no empty model wakes and no model used as a timer.
         while True:
+            before = _catchup_progress(memory.store.rows, scope)
             result = form(memory.store, scope, ask, config=config,
                           budget=budget, now=now, force=True)
             passes.append(result)
-            if result.get("complete") or not result.get("calls") or result.get("errors"):
+            after = _catchup_progress(memory.store.rows, scope)
+            if result.get("calls") and not any(new - old for old, new in zip(before, after)):
+                result["stopped"] = "no progress"
+            if (result.get("complete") or not result.get("calls") or result.get("errors")
+                    or result.get("away") or result.get("stopped")):
                 break
+        if result.get("away") or result.get("stopped"):
+            break  # model availability/progress is shared; do not launch another scope this sync
     return {"catchup": catchup_status(memory.store.rows, memory.config), "passes": passes}
 
 
@@ -1216,6 +1294,9 @@ def catchup_status(rows: Any, config: dict[str, Any]) -> str:
                   and not key.startswith("story:shorten:"))
     phase = "catch-up finished with skips" if complete and skipped else (
         "catch-up complete" if complete else "catching up")
+    until = str(held.get("away_until") or "")
+    if not complete and until > _now():
+        phase = f"catch-up waiting until {until} (model away)"
     return (f"{phase}: {counts[1]} of {counts[0]} stories, about {used:,} tokens used"
             + (f", {skipped} skipped inputs (see thread_state for reasons)" if skipped else ""))
 

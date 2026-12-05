@@ -156,7 +156,7 @@ def test_failed_thread_does_not_block_healthy_parallel_writers_or_retry_forever(
     def story(prompt):
         if "Subject: Copper Wing 0\n" in prompt:
             failed.append(prompt)
-            raise ValueError("bad answer")
+            return {"wrong": "bad answer"}
         return {"story": "Done.", "about": "A project."}
 
     result = threads.background(dev, writer(names, story), {"internal"}, now=datetime(2026, 11, 6, 9))
