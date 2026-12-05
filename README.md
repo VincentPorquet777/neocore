@@ -257,8 +257,14 @@ things stand, the decisions, what comes next. Any AI can read the cards of your 
   a forgotten or withdrawn message is never sent to a model. On a memory server the server
   answers (and gives the chat's previous card); a server that cannot be asked means no card
   that time.
-- **Threads are opt-in** (`"chat_threads": true`). A thread follows one subject across chats (a
-  project, a customer, a person) with its story in time order. One pass a night (from
+- **Threads** (`"chat_threads": true`; enabled by a fresh `neocore setup`, existing explicit
+  choices preserved) follow one subject across chats (a project, a customer, a person) with
+  its story in time order. First-install catch-up runs on ordinary syncs at any hour with its
+  own one-time allowance: about **2,000,000 tokens, 20 map calls and 1,000 story calls**, shared
+  across scopes and persisted across restarts. The default leaves headroom over a measured
+  87-thread, 72-story build of about 1.4M tokens. `catchup_tokens` can lower the token allowance;
+  `"first_install_catchup": false` disables catch-up. No model calls happen when nothing needs
+  writing. After completion or exhaustion, normal caps apply: one pass a night (from
   `thread_hour`, default 3 local time), capped at 1 map call, 6 story calls and about 120,000
   tokens (`thread_map_calls`, `thread_story_calls` and `thread_tokens` can lower them); the caps
   are per night, shared by every pass that night, `neocore threads --run` included. A night
@@ -267,6 +273,26 @@ things stand, the decisions, what comes next. Any AI can read the cards of your 
   answers, and after 4 failures the same material waits for something new as well. Reading the
   map and stories costs none. Overlapping passes skip under a nonblocking scope lock;
   manual runs and clearing the map preserve failure waits and the day's spent budget.
+- **Existing summaries catch up too.** The first sync reads the compaction summaries already
+  present in Claude Code transcripts (`isCompactSummary`) and Codex rollouts (`compacted`).
+  They become redacted `host_summary` cards locally, without calling a model or needing the
+  optional Codex card writer. Up to 32 MiB of transcript lines are scanned per sync; independent
+  offsets resume interrupted scans, including transcripts ingested before upgrading. Unchanged
+  files are skipped. Helper/tool sessions, scratch projects, forgotten chats, withdrawn messages
+  and material from another audience cannot supply these cards. Legacy erasure restrictions
+  remain in force. On devices connected to a separate memory server, this local backfill is not
+  run by the upload-only sync; no new upload path or server permission is implied.
+- **Stories stay useful while catching up.** Threads with the most unseen sources go first;
+  a story too large for the remaining allowance does not block smaller ones. Successful maps
+  and stories are saved before the next call. Claude CLI uses **Sonnet** for both map and story
+  calls (`thread_model` changes it), while facts and other backends keep their own models.
+  Each prompt mentioning a thread can carry its story plus up to three newest unseen facts,
+  with those facts placed first and labelled as taking precedence. The thread block is at most
+  1,800 UTF-8 bytes and shares recall's overall byte limit. It checks current scope and source
+  authority, including facts that arrived after the last map pass or have older event dates.
+  `neocore status` and `neocore doctor` show catch-up progress and approximate tokens used, including reservations
+  left by an interrupted call. The allowance is approximate prompt/answer tokens, not provider
+  billing or CLI cache-token metering; a genuinely failed writer keeps the existing backoff.
 - **On a memory server**, a card the server cannot take (away, a slow tunnel) waits in
   `~/.neocore/cards-outbox/` and is sent on a later hook run: at most 20 wait, each for 5 tries
   or 7 days. Cards are redacted before they wait on disk. Forgetting a chat deletes its queued
@@ -309,6 +335,10 @@ its memory folder and run there).
 
 Off switches: `"chat_cards": false` (no cards saved or shown), `"codex_cards": false`,
 `"chat_threads": false`. `NEOCORE_DISABLED=1` stops them all.
+
+For development, the Hermes plugin's lock points at this checkout's matching package through
+`tool.uv.sources`, so an unpublished release can be verified without fabricated PyPI hashes.
+Its published dependency requirement remains `neocore-memory[embed]>=0.4.2,<0.5`.
 
 ## Rules check: your standing rules, at the moment of action
 

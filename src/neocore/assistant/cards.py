@@ -232,7 +232,7 @@ def _forgets(read: Any, chat: str) -> list[Any]:
 
 def save(store: Any, *, host: str, session_id: str, text: str, title: str = "",
          as_of: str = "", source: str = "host_summary", scope: str = "internal",
-         saved_at: str = "", started_at: str = "") -> str:
+         saved_at: str = "", started_at: str = "", historical: bool = False) -> str:
     """Save one card for the chat ``host:session_id`` in ``scope``. Returns ``captured``,
     ``duplicate`` (the chat's newest card says the same), ``forgotten`` (the chat has a forgotten
     message: no card again; ``rejected`` when that forget was in other scopes than ``scope``,
@@ -263,6 +263,14 @@ def save(store: Any, *, host: str, session_id: str, text: str, title: str = "",
         _record_start(db, chat, started_at or session_birth(host, session_id))
         if not db.execute("SELECT 1 WHERE " + permitted_sql("?"), (chat,) * 4).fetchone():
             return "rejected"
+        if historical:
+            from neocore.assistant.render import WITHDRAWN
+
+            # A transcript summary is not scoped evidence. Never promote another audience's
+            # material or recreate a summary of withdrawn messages, even during a race.
+            if db.execute("SELECT 1 FROM evidence WHERE thread_id=? AND (sensitivity<>? OR "
+                          f"evidence_id IN ({WITHDRAWN})) LIMIT 1", (chat, scope)).fetchone():
+                return "rejected"
         latest = db.execute(
             "SELECT text_sha256,title FROM chat_cards WHERE chat_key=? AND sensitivity=? "
             "AND neocore_instant(as_of) IS NOT NULL AND neocore_instant(saved_at) IS NOT NULL "
