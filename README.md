@@ -727,6 +727,15 @@ is away: a device's transcripts are its queue. Admin commands (`neocore server s
 Linux, macOS and Windows are in `scripts/install/`. Full guide:
 [docs/shared-memory.md](docs/shared-memory.md).
 
+## Your memory inside ChatGPT: the gateway
+
+`neocore gateway` is a small read-only service that lets ChatGPT (as a custom MCP server) and
+other OAuth MCP clients search and read your memory. You approve each app with a passphrase on
+your own consent page, only read tools are exposed (never write), tokens are stored hashed, every
+request is audited without its content, and `neocore gateway revoke` cuts an app off at once.
+What an app reads goes to that app's provider. Setup, the HTTPS options and the ChatGPT steps:
+[docs/gateway.md](docs/gateway.md).
+
 ## Why records: what was tried, shown before anyone changes it
 
 A lesson says something went wrong. It does not say what was tried, what the fix protects or
