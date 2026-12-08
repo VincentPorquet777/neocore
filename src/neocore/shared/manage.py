@@ -170,7 +170,9 @@ def _connect(args: argparse.Namespace) -> int:
     steps = [f"key -> {home / 'memory.key'} (only you can read it)",
              f"{client.REMOTE} in {home} -> {args.url}"
              + (f" over ssh {args.ssh}" if args.ssh else "")
-             + (" (tools only: this machine's chats are never sent)" if args.tools_only else "")]
+             + (" (tools only: this machine's chats are never sent)" if args.tools_only else
+                " (uploads: the Claude Code and Codex chats already saved on this machine are "
+                "copied to it, then each new turn; --tools-only sends none)")]
     if not args.no_claude:
         steps += [f"Claude Code hooks in {cli._claude_settings()}",
                   "Claude Code memory tools (claude mcp add-json --scope user neocore)"]

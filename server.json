@@ -3,7 +3,7 @@
   "name": "io.github.VincentPorquet777/neocore",
   "title": "NeoCore",
   "description": "One local memory shared by Claude Code, Codex, Cursor and Hermes. Zero model calls at recall.",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "repository": {
     "url": "https://github.com/VincentPorquet777/neocore",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "neocore-memory",
-      "version": "0.4.2",
+      "version": "0.4.3",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

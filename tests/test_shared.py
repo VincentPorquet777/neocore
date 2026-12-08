@@ -339,11 +339,17 @@ def test_connect_writes_remote_mode_and_hooks_once(device: Path, tmp_path: Path)
     assert cli_exit(["disconnect"]) == 0 and client.load(device) is None
 
 
-def test_connect_tools_only_dry_run_and_refusals(device: Path, tmp_path: Path) -> None:
+def test_connect_tools_only_dry_run_and_refusals(device: Path, tmp_path: Path,
+                                                 capsys: pytest.CaptureFixture[str]) -> None:
     key = _key_file(tmp_path)
     assert cli_exit(["connect", "--url", "https://m.example.com", "--key-file", str(key),
                      "--dry-run"]) == 0
     assert not device.exists() and not (tmp_path / "claude").exists()
+    shown = capsys.readouterr().out  # the plan says what uploads, and how to send nothing
+    assert "chats already saved on this machine" in shown and "--tools-only sends none" in shown
+    assert cli_exit(["connect", "--url", "https://m.example.com", "--key-file", str(key),
+                     "--tools-only", "--dry-run"]) == 0
+    assert "this machine's chats are never sent" in capsys.readouterr().out
     assert cli_exit(["connect", "--url", "https://m.example.com", "--key-file", str(key),
                      "--tools-only", "--no-claude", "--no-codex"]) == 0
     loaded = client.load(device)
