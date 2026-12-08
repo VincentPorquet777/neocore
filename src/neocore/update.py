@@ -732,8 +732,13 @@ def _binding(home: Path) -> None:
     payload = {"home": str(home), "env": env_key()}
     name = hashlib.sha256(os.path.normcase(str(home)).encode()).hexdigest()
     path = _bindings() / f"{name}.json"
-    if _json(path) != payload:
-        if path.exists():
+    found = _json(path)
+    if found != payload:
+        # The registry lives inside this environment's own folder, so a record for this same
+        # home is this environment's, written under another spelling of its path (a Windows
+        # 8.3 short name, a junction): it is rewritten, never a reason to stop.
+        same = os.path.normcase(str(found.get("home") or "")) == os.path.normcase(str(home))
+        if path.exists() and not same:
             raise BlockingIOError("An existing home registration cannot be established; resolve it before updating.")
         try:
             _dump(path, payload)
@@ -959,8 +964,33 @@ def idle_minutes(state: State) -> float:
 
 def env_key() -> str:
     """This Python environment: notices, rollback targets and journals are kept per environment
-    (Hermes's Python and NeoCore's own may share one memory folder)."""
-    return hashlib.sha256(os.path.normcase(os.path.abspath(sys.prefix)).encode()).hexdigest()[:12]
+    (Hermes's Python and NeoCore's own may share one memory folder). One environment has one
+    key however its path is spelled: on Windows an 8.3 short name counts as its long name."""
+    prefix = _long_path(os.path.abspath(sys.prefix))
+    return hashlib.sha256(os.path.normcase(prefix).encode()).hexdigest()[:12]
+
+
+def _long_path(path: str) -> str:
+    """Windows: the long spelling of an existing path (an 8.3 short name such as
+    ``PROGRA~1`` names the same folder as ``Program Files``). Elsewhere, or when it cannot
+    be read, the path as given."""
+    if os.name != "nt" or "~" not in path:
+        return path
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        kernel.GetLongPathNameW.restype = wintypes.DWORD
+        size = kernel.GetLongPathNameW(path, None, 0)
+        if not size:
+            return path
+        buffer = ctypes.create_unicode_buffer(size)
+        done = kernel.GetLongPathNameW(path, buffer, size)
+        return buffer.value if 0 < done < size else path
+    except (OSError, AttributeError, ValueError):
+        return path
 
 
 def _notice(state: State, text: str) -> None:
@@ -1067,11 +1097,20 @@ def _sent(path: Path) -> float | None:
     return int(ns) / 1e9 if ns.isdigit() else None
 
 
+def _register_for_hook(home: Path) -> None:
+    """Hooks fail open: a home this environment cannot register keeps updates notify-only;
+    it never costs a prompt its recall or a reply its upload."""
+    try:
+        register_served_home(home)
+    except OSError:
+        pass
+
+
 def turn_started(home: Path, session: str, at: float | None = None) -> float:
     """A prompt was sent in chat ``session``: no update until its reply ends. A reply can work
     for many minutes (commands, edits) without one memory call, so the idle clock alone would
     let an update in half way through it. Returns the time the mark carries."""
-    register_served_home(home)
+    _register_for_hook(home)
     at = time.time() if at is None else at
     path = home / FOLDER / TURNS / f"{_chat(session)}-{int(at * 1e9)}"
     try:
@@ -1087,7 +1126,7 @@ def turn_ended(home: Path, session: str, upto: float | None = None) -> None:
     has ended: its mark, and any older one of that chat (a reply interrupted before it), go. A
     hook passes the time its own process started (``process_started``): a reply hook the host
     runs in the background may finish after the next prompt's hook, whose mark must stay."""
-    register_served_home(home)
+    _register_for_hook(home)
     limit = int((time.time() if upto is None else upto) * 1e9)
     chat = _chat(session)
     try:

@@ -74,7 +74,7 @@ wheels = [
 
 [[package]]
 name = "hermes-plugin-neocore"
-version = "0.4.2"
+version = "0.4.3"
 source = { virtual = "." }
 dependencies = [
     { name = "neocore-memory", extra = ["embed"] },
@@ -177,7 +177,7 @@ wheels = [
 
 [[package]]
 name = "neocore-memory"
-version = "0.4.2"
+version = "0.4.3"
 source = { directory = "../.." }
 
 [package.optional-dependencies]

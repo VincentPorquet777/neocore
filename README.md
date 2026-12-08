@@ -369,7 +369,7 @@ Off switches: `"chat_cards": false` (no cards saved or shown), `"codex_cards": f
 
 For development, the Hermes plugin's lock points at this checkout's matching package through
 `tool.uv.sources`, so an unpublished release can be verified without fabricated PyPI hashes.
-Its published dependency requirement remains `neocore-memory[embed]>=0.4.2,<0.5`.
+Its published dependency requirement remains `neocore-memory[embed]>=0.4.3,<0.5`.
 
 ## Rules check: your standing rules, at the moment of action
 
