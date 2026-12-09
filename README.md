@@ -12,7 +12,7 @@
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 [![VincentPorquet777/neocore MCP server](https://glama.ai/mcp/servers/VincentPorquet777/neocore/badges/score.svg)](https://glama.ai/mcp/servers/VincentPorquet777/neocore)
 
-### One local memory for Claude Code, Codex, Cursor, Gemini CLI and Hermes. Zero LLM calls on recall.
+### One local memory for Claude Code, Codex, Cursor, Cline, Gemini CLI and Hermes. Zero LLM calls on recall.
 
 <p align="center">
   <img src="docs/assets/neocore-demo.svg" alt="Demo: on Monday you tell Claude Code to keep a database dump until Friday. On Tuesday you ask Cursor whether you can delete it; NeoCore's search returns Monday's line word for word, dated and marked as coming from Claude Code, in 22 ms with zero model calls, and Cursor answers: not yet." width="900">
@@ -49,8 +49,8 @@ brings back only the few lines this prompt needs.
 shouldn't.**
 
 NeoCore gives every AI harness you use one memory: Claude Code, Codex, Hermes, Gemini CLI,
-Cursor, GitHub Copilot CLI and opencode read and write the same memory of everything you told
-them, on all your machines. Tell Codex something at your
+Cursor, Cline, GitHub Copilot CLI and opencode read and write the same memory of everything you
+told them, on all your machines. Tell Codex something at your
 desk; Hermes knows it on Telegram tonight. It can also be dropped into any assistant as a Python
 library. Recall makes **zero LLM calls**: it is local,
 takes milliseconds and costs nothing (the optional [NeoSift](#neosift-the-local-relevance-filter)
@@ -99,7 +99,7 @@ neocore setup
 - adds a prompt hook and a stop hook to `~/.claude/settings.json` (merged, backup kept);
 - adds an MCP server and the same hooks to `~/.codex/config.toml` (inside marked lines);
 - writes `~/.neocore/config.json`;
-- sets up any [other AI tool](#quick-start-gemini-cli-cursor-copilot-cli-opencode) it finds on
+- sets up any [other AI tool](#quick-start-gemini-cli-cursor-cline-copilot-cli-opencode) it finds on
   the machine.
 
 Codex will ask you to trust the new hooks the first time they run. `neocore uninstall` removes
@@ -819,9 +819,9 @@ recovery both hold the updater lock and the memory sync lock. Then, in a backgro
 A reply is marked by the tool's prompt hook and cleared by its reply hook. A mark left behind (a
 reply stopped by closing the window) is cleared by that chat's next reply, or after 24 hours.
 Copilot CLI and opencode have no such hooks, and Cursor's reply hook can run after each message
-rather than once at the end: these hosts default to notify, as does an MCP-only host with no
-observed reliable reply hooks. NeoCore records each host seen through MCP initialization or
-hooks in the last **14 days**. Automatic updates default on only when every recently active
+rather than once at the end: these hosts default to notify, as do Cline (its hooks are new)
+and an MCP-only host with no observed reliable reply hooks. NeoCore records each host seen
+through MCP initialization or hooks in the last **14 days**. Automatic updates default on only when every recently active
 host has its own recent whole-reply hook evidence; one host's hooks never opt another one in.
 Unknown and MCP-only clients make the effective mode notify. Hook evidence also expires after
 14 days even if the host keeps making memory calls. `neocore update status` lists the active
@@ -981,7 +981,7 @@ server after `neocore connect`. Hermes gets the same memory tools. Groups, and a
 messages your agent, keep a separate memory per chat and never see yours. Settings, what is
 stored and the one-time downloads are described in [integrations/hermes](integrations/hermes/README.md).
 
-## Quick start: Gemini CLI, Cursor, Copilot CLI, opencode
+## Quick start: Gemini CLI, Cursor, Cline, Copilot CLI, opencode
 
 `neocore setup` also sets up each of these it finds on the machine (`--tools gemini-cli,cursor`
 to pick, `--tools none` to skip). Each gets what its own hooks allow:
@@ -990,12 +990,17 @@ to pick, `--tools none` to skip). Each gets what its own hooks allow:
 |---|---|---|---|
 | Gemini CLI | yes | yes (`BeforeAgent` hook) | yes (`AfterAgent` hook) |
 | Cursor (Grok Build) | yes | no: its prompt hook cannot add text, so the agent searches | yes |
+| Cline (VS Code extension) | yes | yes (`UserPromptSubmit` hook) | yes (`TaskComplete` hook) |
 | GitHub Copilot CLI | yes | no: its prompt hook cannot add text | not yet |
 | opencode | yes | not yet | not yet |
 
 Setup merges into each tool's own settings file and keeps a `.neocore-backup` copy;
 `neocore uninstall` removes only NeoCore's entries. Gemini CLI runs MCP servers only in folders
-you trust. For any other tool that speaks MCP, `neocore mcp-config` prints the entry to paste.
+you trust. Cline's hooks are script files in `Documents/Cline/Hooks` (`.ps1` on Windows) and
+Cline runs one file per event, so setup never replaces a hook file of your own: it stops and
+prints the line to add to it instead. The Cline CLI shares the extension's settings and gets the
+memory tools; its prompt hook runs detached, with no way to answer, so it cannot add recall.
+For any other tool that speaks MCP, `neocore mcp-config` prints the entry to paste.
 
 ## Quick start: any assistant
 
@@ -1112,6 +1117,9 @@ NeoCore 0.3 is beta.
   also called Grok Build) was checked live on Windows: its hooks kept a chat, and a fresh chat
   found it with `neocore_search`. The hooks are tested with the inputs each tool documents.
   Long daily use so far is on Claude Code, Codex and Hermes.
+- **Cline is new (0.4.5).** Its hooks were built from Cline 4.1's source, tested with the inputs
+  it sends, and run on Windows the way Cline runs them (PowerShell, the real hook files, text in
+  French, Japanese and emoji). They have not yet been checked inside a live Cline chat.
 
 ## License
 

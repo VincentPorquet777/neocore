@@ -37,7 +37,8 @@ import pytest
 _FOLDERS = {"NEOCORE_HOME": ".neocore", "CODEX_HOME": ".codex", "CLAUDE_CONFIG_DIR": ".claude",
             "HERMES_HOME": ".hermes", "COPILOT_HOME": ".copilot"}
 _CLEARED = ("NEOCORE_SERVER_HOME", "NEOCORE_RULES_HOME", "XDG_CONFIG_HOME", "COPILOT_HOME",
-            "CLAUDE_MEM_DATA_DIR", "CLAUDE_CODE_SESSION_ID", "HERMES_HOME", "NEOCORE_WHY_HOME")
+            "CLAUDE_MEM_DATA_DIR", "CLAUDE_CODE_SESSION_ID", "HERMES_HOME", "NEOCORE_WHY_HOME",
+            "CLINE_DATA_DIR", "CLINE_DIR")
 _WRITES = {"os.mkdir", "os.remove", "os.rename", "os.rmdir", "shutil.rmtree", "os.utime",
            "os.chmod", "os.truncate", "os.link", "os.symlink", "sqlite3.connect"}
 _READS = {"open", "os.listdir", "os.scandir"}
@@ -69,7 +70,7 @@ def _roots() -> tuple[tuple[str, ...], tuple[str, ...]]:
         real |= _forms(home / name)
         if os.environ.get(variable):
             real |= _forms(os.environ[variable])
-    for name in (".gemini", ".cursor"):
+    for name in (".gemini", ".cursor", ".cline", "Documents/Cline"):
         real |= _forms(home / name)
     for variable in ("NEOCORE_SERVER_HOME", "NEOCORE_WHY_HOME", "NEOCORE_RULES_HOME"):
         if os.environ.get(variable):
@@ -149,6 +150,10 @@ def _own_home(tmp_path_factory: pytest.TempPathFactory,
         monkeypatch.setattr(memory, "HOME", root / ".neocore")
     from neocore import update
 
+    # Hook folders found through the OS (Cline's Documents) are the test home's too.
+    tools = importlib.import_module("neocore.tools")
+    if hasattr(tools, "_documents"):
+        monkeypatch.setattr(tools, "_documents", lambda: Path.home() / "Documents")
     # Registry metadata belongs to the test home, never the runner environment.
     monkeypatch.setattr(update, "_bindings",
                         lambda: root / "update-environments" / update.env_key() / "served")

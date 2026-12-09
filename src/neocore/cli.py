@@ -2,7 +2,7 @@
 
     neocore setup [--dry-run] [--no-embedder] [--multilingual] [--no-sift] [--no-claude]
                   [--no-codex]
-                  [--tools gemini-cli,cursor,copilot-cli,opencode | none]
+                  [--tools gemini-cli,cursor,copilot-cli,opencode,cline | none]
     neocore mcp-config                                   (the MCP server entry for any other tool)
     neocore sift install [--force] | remove | status   (NeoSift, the local relevance filter)
     neocore embedder english | multilingual | status   (memories in other languages: multilingual)
@@ -48,7 +48,7 @@ as that chat's card, and a new or compacted chat is shown the other chats' cards
 Codex chats get cards only with ``"codex_cards": true`` (a capped background writer, one model
 call per compaction). Threads (``"chat_threads": true``) follow one subject across chats, built
 by a capped nightly pass. Both opt-ins are off by default.
-Other AI tools found on this machine (Gemini CLI, Cursor, GitHub Copilot CLI, opencode) get
+Other AI tools found on this machine (Gemini CLI, Cursor, GitHub Copilot CLI, opencode, Cline) get
 what their hooks allow, merged into their own settings files (``neocore.tools``).
 
 Rules check (``neocore rules``): its hooks are installed only while you have rules, and only the

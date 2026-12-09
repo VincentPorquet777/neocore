@@ -1,9 +1,11 @@
-"""Setup for Gemini CLI, Cursor, Copilot CLI and opencode, and their hooks, in throwaway homes."""
+"""Setup for Gemini CLI, Cursor, Copilot CLI, opencode and Cline, and their hooks, in throwaway
+homes."""
 
 from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -147,6 +149,96 @@ def test_cursor_hooks_let_the_prompt_through_and_pair_prompt_with_reply(home: Pa
     turn = memory.last_turn(str(path), "cursor")
     assert turn is not None and (turn.user, turn.assistant, turn.project) == (
         "fix the nav", "Nav fixed.", "/work/site")
+
+
+def _cline_hook(home: Path, event: str) -> Path:
+    return home / "Documents" / "Cline" / "Hooks" / (event + (".ps1" if os.name == "nt" else ""))
+
+
+def test_cline_gets_mcp_and_hook_files_and_never_replaces_a_users_hook(home: Path) -> None:
+    data = home / ".cline" / "data"
+    settings = data / "settings" / "cline_mcp_settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"mcpServers": {"git": {"command": "g"}}}), encoding="utf-8")
+    assert tools.installed() == ["cline"]
+    written = tools.install("cline")
+    tools.install("cline")  # setup again changes nothing
+    servers = _json(settings)["mcpServers"]
+    assert servers["git"] == {"command": "g"}
+    assert servers["neocore"]["type"] == "stdio" and servers["neocore"]["disabled"] is False
+    assert servers["neocore"]["args"] == ["-m", "neocore", "mcp"] and tools.status("cline")
+    steps = {"UserPromptSubmit": "prompt", "TaskComplete": "reply", "TaskCancel": "reply"}
+    for event, step in steps.items():
+        hook = _cline_hook(home, event)
+        assert hook in written
+        raw = hook.read_bytes()
+        if os.name == "nt":  # PowerShell 5.1 reads a script without a BOM as the system code page
+            assert raw.startswith(b"\xef\xbb\xbf")
+        else:
+            assert raw.startswith(b"#!/bin/sh\n") and os.access(hook, os.X_OK)
+        assert f"-m neocore host-hook cline {step}\n" in raw.decode("utf-8-sig")
+    tools.uninstall("cline")
+    assert _json(settings)["mcpServers"] == {"git": {"command": "g"}}
+    assert not any(_cline_hook(home, event).exists() for event in steps)
+    mine = _cline_hook(home, "TaskComplete")
+    mine.parent.mkdir(parents=True, exist_ok=True)
+    mine.write_text("notify-send done\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="host-hook cline reply"):
+        tools.install("cline")
+    assert mine.read_text(encoding="utf-8") == "notify-send done\n"
+    assert not _cline_hook(home, "UserPromptSubmit").exists()  # nothing written at all
+    assert _json(settings)["mcpServers"] == {"git": {"command": "g"}}
+    tools.uninstall("cline")
+    assert mine.read_text(encoding="utf-8") == "notify-send done\n"
+
+
+def test_cline_prompt_hook_adds_recall_as_one_brace_free_json(home: Path, monkeypatch,
+                                                             capsys) -> None:
+    asked = {}
+
+    def recall(host, prompt, session, transcript, **_):
+        asked.update(host=host, prompt=prompt, session=session)
+        return {"text": '<memory>{"port": 8793} café</memory>'}, None
+
+    monkeypatch.setattr(memory, "recall_for_prompt", recall)
+    monkeypatch.setattr(memory, "confirm_delivery", lambda *a: None)
+    monkeypatch.setattr(memory, "claude_stop_hook", lambda *a, **k: None)
+    wrapped = ('<mode_notice>The user switched from plan mode to act mode.</mode_notice>'
+               '<user_input mode="act">which port does the memory server use?</user_input>\n'
+               '<file_content path="a.py">x = {1}</file_content>')
+    base = {"clineVersion": "4.1.28", "taskId": "t7", "workspaceRoots": ["/work/site"]}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {**base, "hookName": "UserPromptSubmit",
+         "userPromptSubmit": {"prompt": wrapped, "attachments": []}})))
+    hosts.main(["cline", "prompt"])
+    out = capsys.readouterr().out
+    assert out.count("{") == 1 and out.count("}") == 1 and out.isascii()  # Cline counts braces
+    assert json.loads(out) == {"cancel": False,
+                               "contextModification": '<memory>{"port": 8793} café</memory>'}
+    assert asked == {"host": "cline", "prompt": "which port does the memory server use?",
+                     "session": "t7"}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {**base, "hookName": "TaskComplete", "taskComplete": {"taskMetadata": {
+            "taskId": "t7", "ulid": "", "initialTask": "", "result": "It uses 8793."}}})))
+    hosts.main(["cline", "reply"])
+    turn = memory.last_turn(str(spool.path_for(memory.HOME, "cline", "t7")), "cline")
+    assert turn is not None and (turn.user, turn.assistant, turn.project) == (
+        "which port does the memory server use?", "It uses 8793.", "/work/site")
+
+
+def test_a_cancelled_cline_task_keeps_nothing_and_prints_nothing(home: Path, monkeypatch,
+                                                                 capsys) -> None:
+    monkeypatch.setattr(memory, "recall_for_prompt", lambda *a, **k: None)
+    monkeypatch.setattr(memory, "claude_stop_hook",
+                        lambda *a, **k: pytest.fail("nothing to sync"))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {"taskId": "t8", "userPromptSubmit": {"prompt": "/deep-planning tidy"}})))
+    hosts.main(["cline", "prompt"])
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {"taskId": "t8", "taskCancel": {"taskMetadata": {"completionStatus": "cancelled"}}})))
+    hosts.main(["cline", "reply"])
+    assert capsys.readouterr().out == ""
+    assert memory.last_turn(str(spool.path_for(memory.HOME, "cline", "t8")), "cline") is None
 
 
 def test_a_broken_hook_payload_never_blocks_the_host(home: Path, monkeypatch, capsys) -> None:

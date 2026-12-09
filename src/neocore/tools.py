@@ -9,6 +9,11 @@ What each tool gets depends on what its hooks allow (checked against each tool's
   hook cannot add text to a prompt, so recall there is the agent calling ``neocore_search``.
 - GitHub Copilot CLI: the memory tools in ``~/.copilot/mcp-config.json``.
 - opencode: the memory tools in ``~/.config/opencode/opencode.json``.
+- Cline (VS Code extension, Dec 2026): the memory tools in its data folder's
+  ``settings/cline_mcp_settings.json``, recall with every prompt (``UserPromptSubmit``) and every
+  finished turn kept (``TaskComplete``; ``TaskCancel`` ends the turn), as hook scripts in
+  ``Documents/Cline/Hooks``: ``<Event>.ps1`` on Windows, an executable file elsewhere. Cline runs
+  one file per event, so a hook file that is not NeoCore's is never replaced.
 - Anything else that speaks MCP: ``neocore mcp-config`` prints the server entry to paste.
 
 Every edit merges into the user's own file, keeps a ``.neocore-backup`` copy of it first, and
@@ -20,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -69,6 +75,48 @@ def _copilot() -> Path:
 def _opencode() -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return base / "opencode" / "opencode.json"
+
+
+def _cline_data() -> Path:
+    """Cline's data folder: ``CLINE_DATA_DIR``, else ``CLINE_DIR``/data, else ~/.cline/data."""
+    if os.environ.get("CLINE_DATA_DIR", "").strip():
+        return Path(os.environ["CLINE_DATA_DIR"].strip())
+    if os.environ.get("CLINE_DIR", "").strip():
+        return Path(os.environ["CLINE_DIR"].strip()) / "data"
+    return Path.home() / ".cline" / "data"
+
+
+def _documents() -> Path:
+    """The Documents folder, found the way Cline finds it: Windows' own Documents folder (it may
+    have been moved, e.g. into OneDrive), the XDG one on Linux, else ~/Documents."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            import uuid
+            from ctypes import wintypes
+
+            class Guid(ctypes.Structure):
+                _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD),
+                            ("d", ctypes.c_ubyte * 8)]
+
+            known = uuid.UUID("FDD39AD0-238F-46AF-ADB4-6C85480369C7")  # FOLDERID_Documents
+            guid = Guid(known.time_low, known.time_mid, known.time_hi_version,
+                        (ctypes.c_ubyte * 8).from_buffer_copy(known.bytes[8:]))
+            found = ctypes.c_wchar_p()
+            shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+            if shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(found)) == 0:
+                path = found.value
+                ctypes.windll.ole32.CoTaskMemFree(found)  # type: ignore[attr-defined]
+                if path:
+                    return Path(path)
+        elif sys.platform.startswith("linux") and shutil.which("xdg-user-dir"):
+            path = subprocess.run(["xdg-user-dir", "DOCUMENTS"], capture_output=True, text=True,
+                                  timeout=5).stdout.strip()
+            if path:
+                return Path(path)
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        pass
+    return Path.home() / "Documents"
 
 
 # -- each tool's entries, added to and taken from its own settings --------------------------
@@ -178,6 +226,44 @@ def without_opencode(config: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def cline_mcp(config: dict[str, Any]) -> dict[str, Any]:
+    entry = {"type": "stdio", **_server(), "disabled": False}
+    return {**config, "mcpServers": {**(config.get("mcpServers") or {}), NAME: entry}}
+
+
+# Cline's hook events and the NeoCore step each runs. TaskCancel keeps nothing (there is no
+# reply) but ends the turn, so a cancelled task does not hold an update back.
+CLINE_HOOKS = {"UserPromptSubmit": "prompt", "TaskComplete": "reply", "TaskCancel": "reply"}
+_NOTE = "# NeoCore memory hook, written by `neocore setup`; `neocore uninstall` removes it."
+
+
+def _cline_script(step: str) -> str:
+    """A hook file: PowerShell on Windows (``.ps1``, read there as the system code page unless
+    it starts with a byte-order mark, so it is written with one), ``sh`` elsewhere. The hook's
+    input reaches Python unchanged: the script never reads it."""
+    if os.name == "nt":
+        python = "'" + _python().replace("'", "''") + "'"
+        return f"{_NOTE}\n& {python} -m neocore host-hook cline {step}\nexit 0\n"
+    python = "'" + _python().replace("'", "'\\''") + "'"
+    return f"#!/bin/sh\n{_NOTE}\n{python} -m neocore host-hook cline {step}\nexit 0\n"
+
+
+def _scripts(tool: str) -> dict[Path, str]:
+    """Whole files a tool's setup writes (hook scripts), with their text."""
+    if tool != "cline":
+        return {}
+    folder = _documents() / "Cline" / "Hooks"
+    suffix = ".ps1" if os.name == "nt" else ""
+    return {folder / f"{event}{suffix}": _cline_script(step) for event, step in CLINE_HOOKS.items()}
+
+
+def _our_script(path: Path) -> bool:
+    try:
+        return "neocore host-hook" in path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return False
+
+
 # -- the tools setup knows -----------------------------------------------------------------
 
 Edit = Callable[[dict[str, Any]], dict[str, Any]]
@@ -194,18 +280,24 @@ def _files(tool: str) -> list[tuple[Path, Edit, Edit]]:
         return [(_copilot(), copilot_mcp, lambda c: without_server(c, "mcpServers"))]
     if tool == "opencode":
         return [(_opencode(), opencode_config, without_opencode)]
+    if tool == "cline":
+        return [(_cline_data() / "settings" / "cline_mcp_settings.json", cline_mcp,
+                 lambda c: without_server(c, "mcpServers"))]
     raise ValueError(tool)
 
 
-TOOLS = ("gemini-cli", "cursor", "copilot-cli", "opencode")
+TOOLS = ("gemini-cli", "cursor", "copilot-cli", "opencode", "cline")
 WHAT = {"gemini-cli": "memory tools, recall with every prompt, turns kept",
         "cursor": "memory tools, turns kept (its prompt hook cannot add recall)",
-        "copilot-cli": "memory tools", "opencode": "memory tools"}
+        "copilot-cli": "memory tools", "opencode": "memory tools",
+        "cline": "memory tools, recall with every prompt, turns kept (the VS Code extension; "
+                 "the Cline CLI gets the memory tools)"}
 
 
 def installed() -> list[str]:
     """The tools this machine has used (their settings folder exists)."""
-    return [t for t in TOOLS if _files(t)[0][0].parent.is_dir()]
+    return [t for t in TOOLS
+            if (_cline_data() if t == "cline" else _files(t)[0][0].parent).is_dir()]
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -221,22 +313,35 @@ def _read(path: Path) -> dict[str, Any]:
 
 
 def files(tool: str) -> list[Path]:
-    return [path for path, _, _ in _files(tool)]
+    return [path for path, _, _ in _files(tool)] + list(_scripts(tool))
 
 
 def install(tool: str) -> list[Path]:
     """Add NeoCore to ``tool``'s settings; returns the files written. Raises ``ValueError``
-    (nothing written) when one of them is not plain JSON, e.g. JSONC with comments."""
+    (nothing written) when one of them is not plain JSON, e.g. JSONC with comments, or a hook
+    file there is someone else's."""
     if tool == "opencode" and not _opencode().exists()             and _opencode().with_suffix(".jsonc").exists():
         raise ValueError(f"{_opencode().with_suffix('.jsonc')} may hold comments NeoCore would "
                          "drop; add the server by hand (`neocore mcp-config`)")
+    scripts = _scripts(tool)
+    for path in scripts:
+        if path.exists() and not _our_script(path):
+            raise ValueError(f"{path} is a hook of your own, and Cline runs one file per event: "
+                             f"NeoCore left it alone. To have both, add this line to it: "
+                             f"{scripts[path].splitlines()[-2]}")
     plans = [(path, add(_read(path))) for path, add, _ in _files(tool)]
     for path, new in plans:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             shutil.copy2(path, path.with_name(path.name + ".neocore-backup"))
         path.write_text(json.dumps(new, indent=2) + "\n", encoding="utf-8")
-    return [path for path, _ in plans]
+    for path, text in scripts.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8-sig" if path.suffix == ".ps1" else "utf-8",
+                        newline="\n")
+        if os.name != "nt":
+            path.chmod(0o755)
+    return [path for path, _ in plans] + list(scripts)
 
 
 def uninstall(tool: str) -> list[Path]:
@@ -250,6 +355,10 @@ def uninstall(tool: str) -> list[Path]:
         new = remove(current)
         if path.exists() and new != current:
             path.write_text(json.dumps(new, indent=2) + "\n", encoding="utf-8")
+            changed.append(path)
+    for path in _scripts(tool):
+        if path.exists() and _our_script(path):
+            path.unlink()
             changed.append(path)
     return changed
 

@@ -649,7 +649,7 @@ class ReadGuard:
 
 def transcript_sources() -> list[tuple[str, Path, Callable[[Path, int], Iterator[tuple[Turn | None, int]]]]]:
     """Where each host keeps its transcripts, and how to read them. The turn files NeoCore's own
-    hooks write (Gemini CLI, Cursor, Copilot CLI, opencode ...) come first: they are small, and
+    hooks write (Gemini CLI, Cursor, Cline ...) come first: they are small, and
     read after a large Claude Code or Codex history they would wait many syncs behind the
     per-sync read budget."""
     from neocore.assistant import spool
