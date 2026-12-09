@@ -135,6 +135,8 @@ class Machine:
 @pytest.fixture(autouse=True)
 def _here(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NEOCORE_NO_UPDATE", raising=False)
+    monkeypatch.delenv(update.PINNED_BY, raising=False)  # set for a sync a pinning host starts
+    monkeypatch.setattr(update, "pinned_by", "")  # set in-process by the Hermes plugin
     monkeypatch.delenv("NEOCORE_UPDATE_IDLE_MINUTES", raising=False)
     monkeypatch.setattr(update, "environment", lambda: ("venv", ""))
     monkeypatch.setattr(update, "_reliable_turns", lambda state: True, raising=False)
@@ -322,6 +324,16 @@ def test_only_an_environment_neocore_owns_updates_itself(
     has.add("hermes-agent")
     assert REAL_ENVIRONMENT() == (None, update.HERMES)
     has.discard("hermes-agent")
+    assert REAL_ENVIRONMENT() == ("venv", "")
+    # Hermes's plugin pins its copy even where the hermes-agent metadata is not visible: in its
+    # own process, and in the sync it starts.
+    monkeypatch.setattr(update, "pinned_by", "hermes")
+    assert REAL_ENVIRONMENT() == (None, update.HERMES)
+    monkeypatch.setattr(update, "pinned_by", "")
+    monkeypatch.setenv(update.PINNED_BY, "acme")
+    assert REAL_ENVIRONMENT()[0] is None and "acme pins this copy" in REAL_ENVIRONMENT()[1]
+    monkeypatch.delenv(update.PINNED_BY)
+    assert REAL_ENVIRONMENT() == ("venv", "")
     (prefix / update.OWNED).unlink()
     monkeypatch.setattr(sys, "prefix", str(home / ".neocore" / "venv"))
     assert kind() == "venv"  # the installer's venv from before the marker

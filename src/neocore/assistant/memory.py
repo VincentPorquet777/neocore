@@ -348,12 +348,66 @@ def _passed(last: int, pending: dict[str, Any] | None, whole: int) -> Iterator[t
         yield None, reached
 
 
+# A message from another chat ("cross-session" peer message) and a background task's result are
+# not the user's words, but the replies they start are real work: they were lost (58% of the
+# assistant text of 8 Dec), so each now becomes a turn of its own, labelled as a notice.
+_PEER_MESSAGE = re.compile(
+    r"^\s*(?:Another Claude session sent a message:\s*)?<cross-session-message\b([^>]*)>"
+    r"([\s\S]*?)(?:</cross-session-message>|$)")
+_PEER_NAME = re.compile(r'\b(?:from-name|name)="([^"]*)"')
+_NOTICE_SUMMARY = re.compile(r"<summary>([\s\S]*?)</summary>")
+NOTICE_CHARACTERS = 600
+
+
+def notice_prompt(text: str) -> str:
+    """What a host notice said, labelled so recall never shows it as the user's words."""
+    peer = _PEER_MESSAGE.match(text)
+    if peer:
+        named = _PEER_NAME.search(peer.group(1))
+        source = f"the {named.group(1)} chat" if named and named.group(1) else "another chat"
+        body = " ".join(peer.group(2).split())
+        return f"[Message from {source}, not the user] " + body[:USER_CHARACTERS]
+    summary = _NOTICE_SUMMARY.search(text)
+    body = " ".join((summary.group(1) if summary else text).split())
+    return "[Background notice, not the user] " + body[:NOTICE_CHARACTERS]
+
+
+def _claude_prompt(record: dict[str, Any]) -> tuple[str, bool] | None:
+    """A message that can start a turn: ``(text, from the user)``. The host writes a message
+    that arrives while a turn runs (typed by the user, a task notice, another chat's message) as
+    a ``queued_command`` attachment, never as a user record: 656 typed prompts and every reply to
+    them were missing from memory."""
+    if record.get("type") == "attachment":
+        attachment = record.get("attachment") or {}
+        if attachment.get("type") != "queued_command":
+            return None
+        text = _INJECTED.sub("", _text_blocks(attachment.get("prompt"), ("text",))).strip()
+        human = (attachment.get("origin") or {}).get("kind") == "human" \
+            or attachment.get("humanTurn") is True
+    else:
+        text = _INJECTED.sub("", _text_blocks((record.get("message") or {}).get("content"),
+                                              ("text",))).strip()
+        human = True
+    if not text:
+        return None
+    return text, human and not is_machine_prompt(text) and not _PEER_MESSAGE.match(text)
+
+
 def claude_turns(path: Path, start: int) -> Iterator[tuple[Turn | None, int]]:
     """Completed turns after byte ``start``; yields each turn with the offset after it, and last
-    ``(None, offset)`` when the lines after the last turn hold no turn yet (``_passed``)."""
+    ``(None, offset)`` when the lines after the last turn hold no turn yet (``_passed``).
+
+    A turn ends after the LAST block of its ``end_turn`` message: the host writes each block as
+    its own line, all carrying the message's stop reason, so closing on the first one (a
+    thinking block) lost the final answer (38 of 228 on 8 Dec)."""
 
     pending: dict[str, Any] | None = None
     last = whole = start
+
+    def opened(record: dict[str, Any], user: str, at: int) -> dict[str, Any]:
+        return {"record": record, "user": user, "assistant": [], "calls": {},
+                "actions": [], "at_byte": at}
+
     with path.open("rb") as handle:
         handle.seek(start)
         offset = start
@@ -365,32 +419,52 @@ def claude_turns(path: Path, start: int) -> Iterator[tuple[Turn | None, int]]:
                 record = json.loads(raw)
             except ValueError:
                 continue
-            if record.get("isSidechain") or record.get("isMeta") or record.get("isCompactSummary"):
+            if record.get("isSidechain") or record.get("isCompactSummary"):
+                continue
+            kind = record.get("type")
+            # Another chat's message that arrives between turns is a hidden ("meta") user line.
+            if record.get("isMeta") and not (kind == "user" and _PEER_MESSAGE.match(
+                    _text_blocks((record.get("message") or {}).get("content"), ("text",)))):
                 continue
             message = record.get("message") or {}
             content = message.get("content")
-            if record.get("type") == "user":
-                if isinstance(content, list) and any(
-                    isinstance(b, dict) and b.get("type") == "tool_result" for b in content
-                ):
-                    if pending is not None:
-                        for block in content:
-                            command = pending["calls"].pop(
-                                str(block.get("tool_use_id") or ""), None) \
-                                if isinstance(block, dict) else None
-                            if command:
-                                pending["actions"] += tool_actions(
-                                    command, _output_text(block.get("content")))
+            results = kind == "user" and isinstance(content, list) and any(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+            prompt = _claude_prompt(record) if kind in ("user", "attachment") and not results \
+                else None
+            # A finished turn closes when anything but the rest of its final message arrives.
+            if pending is not None and "end_id" in pending and (
+                prompt is not None or results
+                or (kind == "assistant" and message.get("id")
+                    and message.get("id") != pending["end_id"])
+            ):
+                if pending["assistant"]:
+                    yield _claude_turn(pending), pending["end_at"]
+                    last = pending["end_at"]
+                pending = None
+            if results:
+                if pending is not None:
+                    for block in content:
+                        command = pending["calls"].pop(
+                            str(block.get("tool_use_id") or ""), None) \
+                            if isinstance(block, dict) else None
+                        if command:
+                            pending["actions"] += tool_actions(
+                                command, _output_text(block.get("content")))
+                continue
+            if prompt is not None:
+                text, human = prompt
+                if not human:
+                    # Mid-turn, a notice neither starts nor ends a turn; between turns, the
+                    # reply it starts is a turn of its own.
+                    if pending is None:
+                        pending = opened(record, notice_prompt(text), line_start)
                     continue
-                prompt = _INJECTED.sub("", _text_blocks(content, ("text",))).strip()
-                if not prompt or is_machine_prompt(prompt):
-                    continue  # a mid-turn notice neither starts nor ends a turn
                 if pending and pending["assistant"]:
                     yield _claude_turn(pending), line_start
                     last = line_start
-                pending = {"record": record, "user": prompt, "assistant": [], "calls": {},
-                           "actions": [], "at_byte": line_start}
-            elif record.get("type") == "assistant" and pending is not None:
+                pending = opened(record, text, line_start)
+            elif kind == "assistant" and pending is not None:
                 text = _text_blocks(content, ("text",)).strip()
                 if text:
                     pending["assistant"].append(text)
@@ -399,9 +473,18 @@ def claude_turns(path: Path, start: int) -> Iterator[tuple[Turn | None, int]]:
                         command = str((block.get("input") or {}).get("command") or "")
                         if command:
                             pending["calls"][str(block.get("id") or "")] = command
-                if message.get("stop_reason") == "end_turn" and pending["assistant"]:
-                    yield _claude_turn(pending), offset
-                    last, pending = offset, None
+                if message.get("stop_reason") == "end_turn":
+                    # Without message ids (older hosts), the blocks that follow one ending the
+                    # turn are taken as the rest of that message, until a prompt arrives.
+                    end_id = message.get("id") or ""
+                    same = pending.get("end_id") == end_id
+                    pending["end_text"] = bool(text) or (same and pending["end_text"])
+                    pending["end_id"], pending["end_at"] = end_id, offset
+    # The file ends with a finished turn whose final text is written: it is complete. (Only a
+    # thinking block so far: the answer may still be on its way, so it waits for the next read.)
+    if pending is not None and pending.get("end_text") and pending["assistant"]:
+        yield _claude_turn(pending), pending["end_at"]
+        last, pending = pending["end_at"], None
     yield from _passed(last, pending, whole)
 
 
@@ -1710,30 +1793,60 @@ def _sync(home: Path | None = None) -> dict[str, Any]:
     update.register_served_home(home)
     lock = home / "sync.lock"
     home.mkdir(parents=True, exist_ok=True)
-    if not _claim_sync(lock):
-        return {"skipped": "another sync is running"}
-    try:
-        (home / SYNC_STAMP).touch()
-    except OSError:
-        pass
-    try:
-        from neocore.shared import client
+    # A sync asked for while another runs (a Stop hook, mostly) used to be dropped, and its turn
+    # waited for the next background sync (p90 8.5 min). It now leaves a flag, and the running
+    # sync takes one more pass before it lets go.
+    again = lock.with_name(lock.name + ".again")
+    result: dict[str, Any] = {"skipped": "another sync is running"}
+    passes = 0
+    while passes <= SYNC_REPEATS:
+        if not _claim_sync(lock):
+            if passes == 0:
+                try:
+                    again.touch()
+                except OSError:
+                    pass
+            return result  # after a pass: a newer sync took the lock, and the flag with it
+        try:
+            while passes <= SYNC_REPEATS:
+                try:
+                    again.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                try:
+                    (home / SYNC_STAMP).touch()
+                except OSError:
+                    pass
+                result = _sync_once(home, lock)
+                passes += 1
+                if not again.exists():
+                    break
+        finally:
+            _release_sync(lock)
+        if not again.exists():  # set after the last check, before the release: claim again
+            break
+    return result
 
-        if (remote := client.load(home)) is not None:
-            from neocore.assistant import catchup
 
-            return {**client.upload_new(remote, home, keep=lambda: _renew_sync(lock)),
-                    "card_catchup": catchup.connected(home, remote,
-                                                       keep=lambda: _renew_sync(lock)),
-                    **_maybe_update(home)}
-        memory = DevMemory(home)
+SYNC_REPEATS = 2  # extra passes one sync takes for requests made while it ran
 
-        def keep() -> None:
-            _renew_sync(lock)
 
-        return {"ingested": memory.ingest(keep), **memory.maintain(keep), **_maybe_update(home)}
-    finally:
-        _release_sync(lock)
+def _sync_once(home: Path, lock: Path) -> dict[str, Any]:
+    from neocore.shared import client
+
+    if (remote := client.load(home)) is not None:
+        from neocore.assistant import catchup
+
+        return {**client.upload_new(remote, home, keep=lambda: _renew_sync(lock)),
+                "card_catchup": catchup.connected(home, remote,
+                                                   keep=lambda: _renew_sync(lock)),
+                **_maybe_update(home)}
+    memory = DevMemory(home)
+
+    def keep() -> None:
+        _renew_sync(lock)
+
+    return {"ingested": memory.ingest(keep), **memory.maintain(keep), **_maybe_update(home)}
 
 
 def _maybe_update(home: Path | None = None) -> dict[str, Any]:
@@ -2095,7 +2208,7 @@ def _background_python() -> str:
     return str(windowless) if os.name == "nt" and windowless.exists() else sys.executable
 
 
-def _detached(*args: str) -> None:
+def _detached(*args: str, env: dict[str, str] | None = None) -> None:
     from neocore import llm
 
     if llm.models_off():
@@ -2106,7 +2219,7 @@ def _detached(*args: str) -> None:
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         creationflags=flags, start_new_session=os.name != "nt",
         # Only the API key the configured backend needs; never the host's other keys.
-        env=llm.child_env(*llm.key_envs(_read_json(HOME / "config.json"))),
+        env=llm.child_env(*llm.key_envs(_read_json(HOME / "config.json")), **(env or {})),
     )
 
 

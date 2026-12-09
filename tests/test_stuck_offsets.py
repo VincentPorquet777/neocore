@@ -45,15 +45,25 @@ def _heartbeats() -> list[dict[str, Any]]:
 
 
 def test_offsets_move_past_tails_that_hold_no_turn(tmp_path: Path) -> None:
+    # A chat driven by other sessions' messages and task notices: their replies are turns of their
+    # own (labelled, never the user's words), and the offset reaches the end of the file. A Codex
+    # automation that only gets heartbeats has no turn at all, and its offset still moves.
     turn = _claude("Use pnpm here.", "Switched to pnpm.")
-    relayed = {**turn[0], "isMeta": True, "message": {"role": "user", "content": "relayed job"}}
-    notice = {**turn[0], "message": {"role": "user", "content":
-                                     "<task-notification>\n<task-id>b1</task-id></task-notification>"}}
+    relayed = {**turn[0], "uuid": "u2", "isMeta": True, "message": {
+        "role": "user", "content": "<cross-session-message from=\"x\">Do the job"
+        "</cross-session-message>"}}
+    notice = {**turn[0], "uuid": "u3", "message": {"role": "user", "content":
+              "<task-notification>\n<task-id>b1</task-id></task-notification>"}}
     path = _jsonl(tmp_path / "s.jsonl", [*turn, relayed, turn[1], notice, turn[1]])
-    [(first, after), (none, passed)] = list(claude_turns(path, 0))
-    assert (first.user, after, none, passed) == ("Use pnpm here.", _written(turn), None,
-                                                 path.stat().st_size)
-    assert list(claude_turns(path, passed)) == []
+    turns = list(claude_turns(path, 0))
+    assert [(t.user, t.turn_id) for t, _ in turns] == [
+        ("Use pnpm here.", "u1"),
+        ("[Message from another chat, not the user] Do the job", "u2"),
+        ("[Background notice, not the user] <task-notification> <task-id>b1</task-id>"
+         "</task-notification>", "u3")]
+    assert [after for _, after in turns] == [
+        _written(turn), _written([*turn, relayed, turn[1]]), path.stat().st_size]
+    assert list(claude_turns(path, path.stat().st_size)) == []
     codex = _jsonl(tmp_path / "r.jsonl", _heartbeats())
     assert list(codex_turns(codex, 0)) == [(None, codex.stat().st_size)]
 

@@ -1323,9 +1323,22 @@ def _has(name: str) -> bool:
     return True
 
 
+PINNED_BY = "NEOCORE_PINNED_BY"  # a pinning host's name, for the NeoCore processes it starts
+# Set in-process by a host that loads NeoCore as a pinned plugin (the Hermes plugin sets "hermes").
+# Not an environment variable there: the host's other children (its terminal commands, a pipx
+# NeoCore they run) must keep their own update rules.
+pinned_by = ""
+
+
 def environment() -> tuple[str | None, str]:
     """How NeoCore may update itself here (``pipx``, ``uv-tool``, ``venv``), or None and why
-    not. It replaces itself only in an environment that is NeoCore's own."""
+    not. It replaces itself only in an environment that is NeoCore's own. A host that pins its
+    copy (``pinned_by``, or ``NEOCORE_PINNED_BY`` in a process it started) is never replaced,
+    even where the ``hermes-agent`` package metadata cannot be seen (a source checkout)."""
+    pinned = (pinned_by or os.environ.get(PINNED_BY, "")).strip().lower()
+    if pinned:
+        return None, HERMES if pinned == "hermes" else (
+            f"{pinned} pins this copy: update it the way {pinned} updates its plugins")
     if not _has(PACKAGE):
         return None, "it is not installed as a package here"
     direct = _direct_url()

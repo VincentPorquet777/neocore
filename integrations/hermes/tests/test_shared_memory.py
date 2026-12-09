@@ -254,3 +254,30 @@ def test_through_a_memory_server_both_ways(machine, tmp_path):
         assert "December" in reply["text"] and "Hermes" in reply["text"]
     finally:
         server.stop()
+
+
+def test_neocore_never_updates_itself_inside_hermes(tmp_path, monkeypatch):
+    # Hermes pins the plugin (catalog sha, `hermes plugins update`): loading the plugin pins
+    # this process's NeoCore, and the background sync it starts never runs the update check at
+    # all (NousResearch/hermes-agent PR review, 2 Dec 2026).
+    import os
+
+    from neocore import update
+    from neocore.assistant import memory as dev
+
+    assert update.pinned_by == "hermes"
+    assert update.environment() == (None, update.HERMES)
+    assert update.PINNED_BY not in os.environ  # Hermes's terminal commands keep their own rules
+    spawned = []
+    monkeypatch.setattr(plugin, "SPAWN_SYNC", True)
+    monkeypatch.setattr(dev, "_sync_due", lambda home=None: True)
+    monkeypatch.setattr(dev, "_detached", lambda *args, env=None: spawned.append((args, env)))
+    shared = plugin.SharedMemory.__new__(plugin.SharedMemory)
+    shared.home, shared._synced = tmp_path, 0.0
+    shared.sync_soon()
+    assert spawned == [(("sync",), {"NEOCORE_NO_UPDATE": "1", "NEOCORE_PINNED_BY": "hermes"})]
+
+    from neocore import llm
+
+    child = llm.child_env(**spawned[0][1])
+    assert child["NEOCORE_NO_UPDATE"] == "1" and child[update.PINNED_BY] == "hermes"

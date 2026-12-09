@@ -32,8 +32,11 @@ NeoCore is open source (Apache-2.0): [github.com/VincentPorquet777/neocore](http
 
 ## Install
 
+Hermes Agent 0.22.2 or newer is required.
+
 ```bash
 hermes plugins install VincentPorquet777/neocore/integrations/hermes
+hermes plugins enable neocore
 hermes memory setup          # pick "neocore"
 ```
 
@@ -97,9 +100,14 @@ without the text).
 
 ## Disclosure
 
-- **Network:** the one-time downloads below, and, if you connected this machine to your own
-  memory server, your turns go to that server and recall comes from it. Nothing else: no
-  telemetry.
+- **Network:** the one-time downloads below, the update check below, and, if you connected this
+  machine to your own memory server, your turns go to that server and recall comes from it.
+  Nothing else: no telemetry.
+- **Updates:** NeoCore never updates itself under Hermes. The plugin's copy changes only through
+  `hermes plugins update neocore` (and the catalog's pinned commit); the background `neocore sync`
+  it starts runs no update check at all. At most once a day, in a background thread, it asks
+  `pypi.org/simple/neocore-memory/` whether a newer release is out and, if so, says so in
+  Hermes's log, never in a conversation.
 - **Embedding model:** only when `dense_recall` is on and the model is missing. Three files from
   `huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q` in a background thread, each refused unless
   its SHA-256 matches the hash pinned in `neocore-memory` (with `language: multilingual`, two
