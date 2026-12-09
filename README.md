@@ -369,7 +369,7 @@ Off switches: `"chat_cards": false` (no cards saved or shown), `"codex_cards": f
 
 For development, the Hermes plugin's lock points at this checkout's matching package through
 `tool.uv.sources`, so an unpublished release can be verified without fabricated PyPI hashes.
-Its published dependency requirement remains `neocore-memory[embed]>=0.4.3,<0.5`.
+Its published dependency requirement remains `neocore-memory[embed]>=0.4.4,<0.5`.
 
 ## Rules check: your standing rules, at the moment of action
 
@@ -967,10 +967,11 @@ Python that calls it.
 ## Quick start: Hermes Agent
 
 NeoCore is a memory provider for [Hermes Agent](https://github.com/NousResearch/hermes-agent)
-(0.22.2 or newer):
+(0.22.2 or newer is required):
 
 ```bash
 hermes plugins install VincentPorquet777/neocore/integrations/hermes
+hermes plugins enable neocore
 hermes memory setup          # pick "neocore"
 ```
 

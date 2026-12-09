@@ -1868,3 +1868,97 @@ def test_a_turn_compacted_out_of_the_window_no_longer_counts_as_shown(
     assert "nightly" not in memory.recall("when does the Acme CRM Xero sync run?", **ask)
     compacted = {**ask, "since": "2099-01-01T00:00:00"}
     assert "nightly" in memory.recall("when does the Acme CRM Xero sync run?", **compacted)
+
+
+def test_a_sync_asked_for_while_one_runs_gets_one_more_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A Stop hook's sync that finds one running leaves a flag; the running sync passes again, so
+    # the turn that just ended is not left for the next 5-minute loop.
+    lock = tmp_path / "sync.lock"
+    passes: list[int] = []
+
+    class Store:
+        def __init__(self, home: Path) -> None:
+            pass
+
+        def ingest(self, keep: Any = None) -> dict[str, int]:
+            passes.append(1)
+            if len(passes) == 1:  # a Stop hook fires while this pass runs
+                assert dev_memory._sync(tmp_path) == {"skipped": "another sync is running"}
+            return {"claude-code": len(passes), "codex": 0}
+
+        def maintain(self, keep: Any = None) -> dict[str, Any]:
+            return {}
+
+    monkeypatch.setattr(dev_memory, "DevMemory", Store)
+    assert dev_memory._sync(tmp_path)["ingested"]["claude-code"] == 2
+    assert len(passes) == 2 and not lock.exists()
+    assert not (tmp_path / "sync.lock.again").exists()
+
+    class Busy(Store):
+        def ingest(self, keep: Any = None) -> dict[str, int]:
+            passes.append(1)
+            dev_memory._sync(tmp_path)  # asked again on every pass: the passes stay capped
+            return {"claude-code": 0, "codex": 0}
+
+    passes.clear()
+    monkeypatch.setattr(dev_memory, "DevMemory", Busy)
+    dev_memory._sync(tmp_path)
+    assert len(passes) == 1 + dev_memory.SYNC_REPEATS and not lock.exists()
+
+
+def test_a_final_answer_written_after_its_thinking_is_kept(tmp_path: Path) -> None:
+    # The host writes each block of the final message as its own line, every one carrying
+    # end_turn: closing on the thinking block lost the answer (38 of 228 on 8 Dec).
+    turn = _claude("s1", "u1", "Is the cloud up?", "unused")[:3]
+    progress = {**turn[1], "message": {"id": "m1", "content": [
+        {"type": "text", "text": "Checking the server."}]}}
+    turn.insert(1, progress)  # earlier text in the turn: the old code closed on the thinking
+    thinking = {**turn[1], "message": {"id": "m9", "stop_reason": "end_turn",
+                                       "content": [{"type": "thinking", "thinking": "check"}]}}
+    answer = {**turn[1], "message": {"id": "m9", "stop_reason": "end_turn",
+                                     "content": [{"type": "text", "text": "Yes, it is up."}]}}
+    nxt = _claude("s1", "u2", "Thanks.", "You're welcome.")
+    path = _jsonl(tmp_path / "s.jsonl", [*turn, thinking, answer, *nxt])
+    turns = list(claude_turns(path, 0))
+    assert [(t.user, t.assistant) for t, _ in turns] == [
+        ("Is the cloud up?", "Checking the server.\n\nYes, it is up."),
+        ("Thanks.", "You're welcome.")]
+    assert turns[0][1] == _written([*turn, thinking, answer])
+    # Only the thinking block written so far: the turn waits, and the offset stays at its start.
+    early = _jsonl(tmp_path / "e.jsonl", [*turn, thinking])
+    assert list(claude_turns(early, 0)) == []
+    # The answer's block arrives later, so the turn now ends with it.
+    path = _jsonl(tmp_path / "e.jsonl", [*turn, thinking, answer])
+    [(only, after)] = list(claude_turns(path, 0))
+    assert (only.assistant, after) == ("Checking the server.\n\nYes, it is up.",
+                                       path.stat().st_size)
+
+
+def test_replies_to_queued_messages_are_kept(tmp_path: Path) -> None:
+    # A message that arrives while a turn runs is written as a queued_command attachment, never as
+    # a user line: what the user typed, a task's notice, or another chat's message.
+    first = _claude("s1", "u1", "Deploy the site.", "Deployed.")
+    base = {k: first[0][k] for k in ("sessionId", "cwd", "timestamp")}
+
+    def queued(uuid: str, prompt: str, **origin: Any) -> dict[str, Any]:
+        return {**base, "type": "attachment", "uuid": uuid, "attachment": {
+            "type": "queued_command", "prompt": prompt, "origin": origin}}
+
+    typed = queued("q1", "Also check the logs.", kind="human")
+    task = queued("q2", "<task-notification>\n<task-id>b7</task-id>\n<summary>Backup finished"
+                  "</summary>\n</task-notification>", kind="task-notification")
+    peer = queued("q3", '<cross-session-message from="local_1" from-name="Deploy bot">Restarted.'
+                  "</cross-session-message>", kind="peer")
+    reply = lambda text: {**first[3], "message": {  # noqa: E731
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}}
+    other = {**base, "type": "attachment", "attachment": {"type": "date", "date": "x"}}
+    path = _jsonl(tmp_path / "s.jsonl", [
+        *first, typed, other, reply("Logs are clean."), task, reply("Backup noted."),
+        peer, reply("Reconnected.")])
+    assert [(t.user, t.assistant, t.turn_id) for t, _ in claude_turns(path, 0)] == [
+        ("Deploy the site.", "Deployed.", "u1"),
+        ("Also check the logs.", "Logs are clean.", "q1"),
+        ("[Background notice, not the user] Backup finished", "Backup noted.", "q2"),
+        ("[Message from the Deploy bot chat, not the user] Restarted.", "Reconnected.", "q3")]

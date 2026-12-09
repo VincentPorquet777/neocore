@@ -32,8 +32,11 @@ NeoCore is open source (Apache-2.0): [github.com/VincentPorquet777/neocore](http
 
 ## Install
 
+Hermes Agent 0.22.2 or newer is required.
+
 ```bash
 hermes plugins install VincentPorquet777/neocore/integrations/hermes
+hermes plugins enable neocore
 hermes memory setup          # pick "neocore"
 ```
 
@@ -71,7 +74,8 @@ In your own conversations Hermes gets the same tools as Claude Code and Codex:
 |---|---|
 | `neocore_profile` | A short briefing on you: who you are, how you like to work, what you are working on. |
 | `neocore_search` | Searches everything you said and decided with any of your AIs. Dated hits with ids. |
-| `neocore_open` | Opens one memory in full, with the turns before and after it. |
+| `neocore_open` | Opens one memory in full, with the turns before and after it; also a chat's card or a thread's story. |
+| `neocore_chats` | Your chats by their cards (each chat's own summary, written when it was compacted), and the map of threads: subjects followed across chats. |
 | `neocore_timeline` | What you worked on, in time order, for a date range, project or AI. |
 | `neocore_facts` | Current facts about your work, newest first. |
 | `neocore_remember` | Stores something you asked it to remember, for every AI sharing the memory. |
@@ -97,9 +101,14 @@ without the text).
 
 ## Disclosure
 
-- **Network:** the one-time downloads below, and, if you connected this machine to your own
-  memory server, your turns go to that server and recall comes from it. Nothing else: no
-  telemetry.
+- **Network:** the one-time downloads below, the update check below, and, if you connected this
+  machine to your own memory server, your turns go to that server and recall comes from it.
+  Nothing else: no telemetry.
+- **Updates:** NeoCore never updates itself under Hermes. The plugin's copy changes only through
+  `hermes plugins update neocore` (and the catalog's pinned commit); the background `neocore sync`
+  it starts runs no update check at all. At most once a day, in a background thread, it asks
+  `pypi.org/simple/neocore-memory/` whether a newer release is out and, if so, says so in
+  Hermes's log, never in a conversation.
 - **Embedding model:** only when `dense_recall` is on and the model is missing. Three files from
   `huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q` in a background thread, each refused unless
   its SHA-256 matches the hash pinned in `neocore-memory` (with `language: multilingual`, two
@@ -110,9 +119,15 @@ without the text).
   release, refused unless its SHA-256 matches. NeoSift switches on only if a speed check
   passes; a failed install is retried after 7 days.
 - **Model calls:** recall never makes one, unless the shared memory was set up with the
-  optional hosted relevance filter (`OPENROUTER_API_KEY` at `neocore setup`). In the shared memory, the background `neocore sync`
-  turns conversations into dated facts with the model the memory is set up with (`neocore
-  doctor` shows which, or none), exactly as it does for Claude Code and Codex.
+  optional hosted relevance filter (`OPENROUTER_API_KEY` at `neocore setup`). In the shared
+  memory, the background `neocore sync` uses the model the memory is set up with (`neocore
+  doctor` shows which, or none), exactly as it does for Claude Code and Codex: it turns
+  conversations into dated facts, a short briefing and standing rules from repeated
+  corrections, and, unless `"chat_threads": false` in its config, writes thread stories (one
+  subject followed across chats; with the Claude Code CLI as that model, on Sonnet). Right after
+  setup, a first-install catch-up writes a story for every thread at any hour until it is done,
+  with no token budget and up to 6 at once (`"first_install_catchup": false` skips it); after
+  that, at most one pass a night, capped at 1 map call, 6 story calls and about 120,000 tokens.
 - **Background work:** one thread per provider instance stores turns off the conversation
   path. After your turns, at most once every 5 minutes, a separate `neocore sync` process indexes
   and forms facts; on a machine with Claude Code or Codex it also reads their new transcripts,

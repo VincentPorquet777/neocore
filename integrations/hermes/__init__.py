@@ -52,6 +52,22 @@ DEFAULTS: dict[str, Any] = {"scope": "auto", "budget_chars": 8000, "dense_recall
                             "owners": ""}
 HOST = "hermes"  # how the shared memory names Hermes's turns, next to claude-code and codex
 SPAWN_SYNC = True  # tests turn the detached background sync off
+# Hermes pins this plugin's NeoCore (catalog sha; `hermes plugins update`): NeoCore never
+# installs a release into Hermes's Python on its own. The background sync runs no update check at
+# all (NO_UPDATE), and this process's copy is marked pinned (``pin_neocore``); an "update is out"
+# notice is still logged. Never set in os.environ: Hermes's other children keep their own rules.
+NO_UPDATE = {"NEOCORE_NO_UPDATE": "1", "NEOCORE_PINNED_BY": "hermes"}
+
+
+def pin_neocore() -> None:
+    try:
+        from neocore import update
+    except Exception:  # noqa: BLE001
+        return
+    update.pinned_by = "hermes"
+
+
+pin_neocore()
 # NeoSift scores a wide pool and keeps the best: recall this many excerpts for it to read.
 SIFT_POOL: dict[str, Any] = {"top_spans": 48, "top_facts": 0, "budget_bytes": 40_000,
                              "focus_turns": 2}
@@ -303,7 +319,7 @@ class SharedMemory:
             return
         if dev._sync_due(self.home):
             self._synced = time.time()
-            dev._detached("sync")
+            dev._detached("sync", env=NO_UPDATE)  # the sync never runs the update check
 
 
 _SHARED: dict[str, SharedMemory] = {}
