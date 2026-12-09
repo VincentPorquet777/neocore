@@ -74,7 +74,8 @@ In your own conversations Hermes gets the same tools as Claude Code and Codex:
 |---|---|
 | `neocore_profile` | A short briefing on you: who you are, how you like to work, what you are working on. |
 | `neocore_search` | Searches everything you said and decided with any of your AIs. Dated hits with ids. |
-| `neocore_open` | Opens one memory in full, with the turns before and after it. |
+| `neocore_open` | Opens one memory in full, with the turns before and after it; also a chat's card or a thread's story. |
+| `neocore_chats` | Your chats by their cards (each chat's own summary, written when it was compacted), and the map of threads: subjects followed across chats. |
 | `neocore_timeline` | What you worked on, in time order, for a date range, project or AI. |
 | `neocore_facts` | Current facts about your work, newest first. |
 | `neocore_remember` | Stores something you asked it to remember, for every AI sharing the memory. |
@@ -118,9 +119,15 @@ without the text).
   release, refused unless its SHA-256 matches. NeoSift switches on only if a speed check
   passes; a failed install is retried after 7 days.
 - **Model calls:** recall never makes one, unless the shared memory was set up with the
-  optional hosted relevance filter (`OPENROUTER_API_KEY` at `neocore setup`). In the shared memory, the background `neocore sync`
-  turns conversations into dated facts with the model the memory is set up with (`neocore
-  doctor` shows which, or none), exactly as it does for Claude Code and Codex.
+  optional hosted relevance filter (`OPENROUTER_API_KEY` at `neocore setup`). In the shared
+  memory, the background `neocore sync` uses the model the memory is set up with (`neocore
+  doctor` shows which, or none), exactly as it does for Claude Code and Codex: it turns
+  conversations into dated facts, a short briefing and standing rules from repeated
+  corrections, and, unless `"chat_threads": false` in its config, writes thread stories (one
+  subject followed across chats; with the Claude Code CLI as that model, on Sonnet). Right after
+  setup, a first-install catch-up writes a story for every thread at any hour until it is done,
+  with no token budget and up to 6 at once (`"first_install_catchup": false` skips it); after
+  that, at most one pass a night, capped at 1 map call, 6 story calls and about 120,000 tokens.
 - **Background work:** one thread per provider instance stores turns off the conversation
   path. After your turns, at most once every 5 minutes, a separate `neocore sync` process indexes
   and forms facts; on a machine with Claude Code or Codex it also reads their new transcripts,
