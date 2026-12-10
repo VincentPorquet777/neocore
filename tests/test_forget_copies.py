@@ -24,7 +24,7 @@ import pytest
 
 from neocore import cli, store
 from neocore.assistant import changes, hygiene, inspector, memory, outcomes, prefs, profile, share
-from tests.test_inspector import QUESTION, RIGHT, _ids, _world
+from tests.test_inspector import QUESTION, RIGHT, _ids, _world, says_port
 from tests.test_share import _Server
 
 
@@ -55,7 +55,7 @@ def test_learnt_rule_quotes_and_their_log_forget_the_words(tmp_path: Path) -> No
     receipt = inspector.apply(tmp_path, "forget", w["wrong"], reason="wrong port")
     for name in (prefs.FILE, prefs.LOG):
         text = (tmp_path / name).read_text(encoding="utf-8")
-        assert "8793" not in text and "always use pnpm instead of npm" in text
+        assert not says_port(text) and "always use pnpm instead of npm" in text
     assert receipt["change"]["copies_scrubbed"]["learnt_rule_quotes"] == 3  # 2 signals, 1 rule
     assert receipt["change"]["copies_scrubbed"]["learnt_rule_log"] == 2
     assert {p["rule"] for p in prefs.active(tmp_path, ["internal"])} == {
@@ -195,8 +195,8 @@ def test_a_forget_that_stops_part_way_is_finished_by_the_next(
     with pytest.raises(KeyboardInterrupt):
         _cli_forget(tmp_path, monkeypatch, "codex:s1")
     job = json.loads((tmp_path / inspector.JOB).read_text(encoding="utf-8"))
-    assert "8793" not in json.dumps(job) and job["same_claim"] == [w["c"]]
-    assert "8793" not in (tmp_path / "pending.jsonl").read_text(encoding="utf-8")
+    assert not says_port(json.dumps(job)) and job["same_claim"] == [w["c"]]
+    assert not says_port((tmp_path / "pending.jsonl").read_text(encoding="utf-8"))
 
     _cli_forget(tmp_path, monkeypatch, "codex:s1")
     assert "finished an earlier forget" in capsys.readouterr().out

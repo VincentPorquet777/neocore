@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -22,6 +23,13 @@ from neocore.assistant import sleep as dev_sleep
 QUESTION = "which port does the memory server listen on"
 WRONG = "The memory server listens on port 8793."
 RIGHT = "The memory server listens on port 8795."
+_PORT = re.compile(r"(?<![\w-])8793(?![\w-])")
+
+
+def says_port(text: str) -> bool:
+    """The forgotten port as a number of its own: ids and timestamps such as
+    ``...T150242087938-982bbd`` contain the digits by chance."""
+    return bool(_PORT.search(text))
 
 
 def _ids(dev: memory.DevMemory, thread: str) -> dict[str, str]:
@@ -84,7 +92,7 @@ def test_recall_logs_ids_and_the_question_never_the_memory(tmp_path: Path) -> No
     [logged] = inspector.answers(tmp_path)
     assert logged["host"] == "codex" and logged["prompt"] == QUESTION
     assert {i["id"] for i in logged["items"]} & {w["wrong"], w["a"], w["b"], w["c"]}
-    assert "8793" not in (tmp_path / inspector.LOG).read_text(encoding="utf-8")
+    assert not says_port((tmp_path / inspector.LOG).read_text(encoding="utf-8"))
     assert inspector.answer(tmp_path, "last")["id"] == logged["id"]
     assert inspector.answer(tmp_path, logged["id"][:10])["id"] == logged["id"]
 
@@ -212,7 +220,7 @@ def test_forget_cascades_scrubs_copies_and_is_permanent(tmp_path: Path) -> None:
     assert receipt["change"]["review_replaced"] == [w["old"]]  # nothing replaces it: review
     assert profile._read(tmp_path) == {} and validity.load(tmp_path) == {}
     pending = (tmp_path / "pending.jsonl").read_text(encoding="utf-8")
-    assert "8793" not in pending and "unrelated" in pending
+    assert not says_port(pending) and "unrelated" in pending
     [logged] = inspector.answers(tmp_path)
     assert logged["prompt"] == "" and logged["prompt_forgotten"]
     assert receipt["change"]["undo"].startswith("permanent")
@@ -251,7 +259,7 @@ def test_the_existing_correct_and_forget_commands_cascade_too(
     replaced = dev_sleep.replacements(tmp_path / "one")
     assert replaced[w["c"]] == replaced[w["a"]] == replaced[w["old"]] == done["new_fact"]
     notes = dev.store.rows("SELECT content FROM evidence WHERE thread_id='note:corrections'")
-    assert notes and not any("8793" in str(r["content"]) for r in notes)
+    assert notes and not any(says_port(str(r["content"])) for r in notes)
     dev.store.close()
 
     w = _world(tmp_path / "two")

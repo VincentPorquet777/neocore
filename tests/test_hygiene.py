@@ -9,6 +9,7 @@ import pytest
 
 from neocore.assistant import changes, hygiene, memory, prefs
 from neocore.assistant import sleep as dev_sleep
+from tests.test_inspector import says_port
 
 
 def _memory(home: Path) -> tuple[memory.DevMemory, str, str]:
@@ -106,7 +107,7 @@ def test_withdrawing_a_message_drops_its_facts_and_undo_brings_them_back(
     assert dev.store.rows("SELECT 1 FROM recall_facts WHERE fact_id=?", (other,))
     entry = [e for e in changes.entries(tmp_path) if e.get("what") == "correction: message "
              "withdrawn"][0]
-    assert entry["messages_withdrawn"] == 1 and "8793" not in json.dumps(entry)  # no text in log
+    assert entry["messages_withdrawn"] == 1 and not says_port(json.dumps(entry))  # no text in log
 
     [run] = changes.runs(tmp_path)
     result = changes.undo(dev, run["run"])
