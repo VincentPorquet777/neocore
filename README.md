@@ -1024,6 +1024,11 @@ prints the line to add to it instead. The Cline CLI shares the extension's setti
 memory tools; its prompt hook runs detached, with no way to answer, so it cannot add recall.
 For any other tool that speaks MCP, `neocore mcp-config` prints the entry to paste.
 
+Grok Build can also get NeoCore as a plugin ([`integrations/grok-build`](integrations/grok-build)):
+the same memory tools and kept turns, through `neocore` on your PATH. On a machine where
+`neocore setup` already set up Grok Build, the plugin's hooks stay quiet, so each turn is kept
+once.
+
 ## Quick start: any assistant
 
 ```python

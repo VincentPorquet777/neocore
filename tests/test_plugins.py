@@ -1,4 +1,5 @@
-"""The Claude Code and Codex plugins: valid manifests, hooks that exist, and no double hooks."""
+"""The Claude Code, Codex and Grok Build plugins: valid manifests, hooks that exist, and no
+double hooks."""
 
 from __future__ import annotations
 
@@ -26,13 +27,22 @@ def test_marketplaces_point_at_the_plugins() -> None:
     assert (ROOT / claude["source"] / ".claude-plugin" / "plugin.json").is_file()
     codex = load(".agents/plugins/marketplace.json")["plugins"][0]
     assert (ROOT / codex["source"]["path"] / ".codex-plugin" / "plugin.json").is_file()
+    grok = load(".cursor-plugin/marketplace.json")
+    entry = grok["plugins"][0]
+    plugin = ROOT / entry["source"]
+    assert grok["owner"]["name"] and entry["name"] == load(
+        f"{entry['source']}/.cursor-plugin/plugin.json")["name"] == "neocore"
+    assert (plugin / entry["logo"]).is_file() and (plugin / "README.md").is_file()
+    assert load(f"{entry['source']}/mcp.json")["mcpServers"]["neocore"] == {
+        "command": "neocore", "args": ["mcp"]}
 
 
 def test_versions_match_the_package() -> None:
     import neocore
 
     for path in ("integrations/claude-code/.claude-plugin/plugin.json",
-                 "integrations/codex/.codex-plugin/plugin.json"):
+                 "integrations/codex/.codex-plugin/plugin.json",
+                 "integrations/grok-build/.cursor-plugin/plugin.json"):
         assert load(path)["version"] == neocore.__version__
 
 
@@ -64,6 +74,13 @@ def test_hooks_run_neocore_with_the_plugin_flag(hooks: str, host: str) -> None:
              if host == "claude" else ["neocore codex-compact-hook --plugin"])
     assert sorted(found) == sorted([f"neocore {host}-prompt-hook --plugin",
                                     f"neocore {host}-stop-hook --plugin", *cards])
+
+
+def test_grok_build_hooks_run_the_cursor_host_hook_with_the_plugin_flag() -> None:
+    hooks = load("integrations/grok-build/hooks/hooks.json")["hooks"]
+    assert {event: [h["command"] for h in entries] for event, entries in hooks.items()} == {
+        "beforeSubmitPrompt": ["neocore host-hook cursor prompt --plugin"],
+        "afterAgentResponse": ["neocore host-hook cursor reply --plugin"]}
 
 
 def test_plugin_hook_stays_quiet_when_setup_installed_it(

@@ -171,6 +171,18 @@ def without_gemini(settings: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def cursor_hooks_set_up() -> bool:
+    """Whether ``neocore setup`` put NeoCore's hooks in ``~/.cursor/hooks.json``: the Grok Build
+    (Cursor) plugin's own hooks then stay quiet, so a turn is kept once."""
+    try:
+        hooks = json.loads((_cursor() / "hooks.json").read_text(encoding="utf-8")).get("hooks")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(hooks, dict) and any(
+        _ours(entry) for entries in hooks.values() if isinstance(entries, list)
+        for entry in entries)
+
+
 def cursor_mcp(config: dict[str, Any]) -> dict[str, Any]:
     servers = {**(config.get("mcpServers") or {}), NAME: {"type": "stdio", **_server()}}
     return {**config, "mcpServers": servers}

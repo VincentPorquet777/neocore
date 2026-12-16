@@ -1,0 +1,17 @@
+{
+  "name": "neocore",
+  "owner": {
+    "name": "VincentPorquet777"
+  },
+  "metadata": {
+    "description": "NeoCore: one memory for Grok Build, Claude Code, Codex and other AIs."
+  },
+  "plugins": [
+    {
+      "name": "neocore",
+      "source": "./integrations/grok-build",
+      "description": "One memory for every AI you use: Grok Build, Claude Code, Codex and others share it. Your agent searches past chats and facts with the memory tools, and every finished turn is kept.",
+      "logo": "assets/logo.svg"
+    }
+  ]
+}

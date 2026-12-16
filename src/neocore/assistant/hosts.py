@@ -150,11 +150,20 @@ def reply_hook(host: str, event: dict[str, Any]) -> bool:
 
 
 def main(argv: list[str]) -> None:
+    plugin = "--plugin" in argv  # run by a plugin's hooks, not by ``neocore setup``'s
+    argv = [arg for arg in argv if arg != "--plugin"]
     if len(argv) != 2 or argv[0] not in EVENTS or argv[1] not in ("prompt", "reply"):
-        sys.exit(f"usage: neocore host-hook {{{','.join(EVENTS)}}} prompt|reply")
+        sys.exit(f"usage: neocore host-hook {{{','.join(EVENTS)}}} prompt|reply [--plugin]")
     try:
         if os.environ.get("NEOCORE_DISABLED"):
             return
+        if plugin and argv[0] == "cursor":
+            from neocore import tools
+
+            if tools.cursor_hooks_set_up():  # setup's own hooks keep this turn: once, not twice
+                if argv[1] == "prompt":
+                    print(json.dumps(EVENTS["cursor"]["passes"]), flush=True)
+                return
         from neocore import update
         from neocore.assistant import memory
 

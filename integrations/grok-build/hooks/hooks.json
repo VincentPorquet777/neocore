@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [
+      {
+        "command": "neocore host-hook cursor prompt --plugin",
+        "timeout": 10
+      }
+    ],
+    "afterAgentResponse": [
+      {
+        "command": "neocore host-hook cursor reply --plugin",
+        "timeout": 10
+      }
+    ]
+  }
+}

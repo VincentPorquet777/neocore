@@ -1,0 +1,20 @@
+{
+  "name": "neocore",
+  "displayName": "NeoCore",
+  "version": "0.4.5",
+  "description": "One memory for every AI you use: Grok Build, Claude Code, Codex and others share it. Your agent searches past chats and facts with the memory tools, and every finished turn is kept.",
+  "author": {
+    "name": "VincentPorquet777"
+  },
+  "homepage": "https://github.com/VincentPorquet777/neocore",
+  "repository": "https://github.com/VincentPorquet777/neocore",
+  "license": "Apache-2.0",
+  "keywords": [
+    "memory",
+    "recall",
+    "mcp",
+    "claude-code",
+    "codex"
+  ],
+  "logo": "assets/logo.svg"
+}
