@@ -171,6 +171,12 @@ def test_grok_build_plugin_hooks_keep_a_turn_once_beside_setups_own(home: Path, 
     (home / ".cursor" / "hooks.json").write_text(json.dumps({"hooks": {"stop": [
         {"command": "their-own-hook"}]}}), encoding="utf-8")
     assert not tools.cursor_hooks_set_up() and turn("theirs", "--plugin")
+    (home / ".cursor" / "hooks.json").write_text(json.dumps({"hooks": {"beforeSubmitPrompt": [
+        {"command": '"/dev/venv/python" -m dev_memory host-hook cursor prompt'}]}}),
+        encoding="utf-8")  # a development install's own hook counts as set up too
+    assert tools.cursor_hooks_set_up() and not turn("dev", "--plugin")
+    (home / ".cursor" / "hooks.json").write_text(json.dumps({"hooks": {"stop": [
+        {"command": "their-own-hook"}]}}), encoding="utf-8")
     tools.install("cursor")
     assert tools.cursor_hooks_set_up()
     assert not turn("both", "--plugin")  # setup's own hooks keep it instead: once, not twice
