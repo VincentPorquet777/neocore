@@ -26,6 +26,9 @@ Tell one agent something on Monday; any of the others can quote it back on Tuesd
 word, with the date and the tool it came from. Everything lives in one SQLite file on your own
 machine: no account, no API key, no cloud. `neocore setup` finds the AI tools you have and wires
 them all up ([details](#quick-start-claude-code-and-codex)).
+Want the same memory inside ChatGPT, Claude or Grok as well? Use the hosted
+[NeoCore Cloud](#neocore-cloud-your-memory-in-chatgpt-claude-and-grok), or run the
+[gateway](#your-memory-inside-chatgpt-the-gateway) yourself for ChatGPT.
 
 | | NeoCore |
 | --- | --- |
@@ -735,6 +738,23 @@ your own consent page, only read tools are exposed (never write), tokens are sto
 request is audited without its content, and `neocore gateway revoke` cuts an app off at once.
 What an app reads goes to that app's provider. Setup, the HTTPS options and the ChatGPT steps:
 [docs/gateway.md](docs/gateway.md).
+
+## NeoCore Cloud: your memory in ChatGPT, Claude and Grok
+
+Rather not run a server? [NeoCore Cloud](https://aiforge.uk/cloud) is the hosted option: the same
+memory kept on our server, one link for your AI apps, and your own computers adding their chats
+with `neocore connect`. The apps can search and read your memory; they cannot add to it or change
+it. NeoCore itself needs no account: Cloud is optional.
+
+**Grok** (new, 16 Dec 2026, checked end to end on grok.com):
+
+1. On [grok.com](https://grok.com), open your account menu, then **Settings** and **Connect Apps**.
+2. Choose **Add a custom connector**, give it a name, paste `https://cloud.aiforge.uk/mcp` and
+   press **Add MCP**.
+3. Sign in to NeoCore Cloud when asked, and approve.
+
+ChatGPT (**Add custom MCP server**) and Claude (**Settings**, **Connectors**, **Add custom
+connector**) take the same link. What an app reads goes to that app's provider.
 
 ## Why records: what was tried, shown before anyone changes it
 

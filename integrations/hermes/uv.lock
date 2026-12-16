@@ -177,7 +177,7 @@ wheels = [
 
 [[package]]
 name = "neocore-memory"
-version = "0.4.5"
+version = "0.4.6"
 source = { directory = "../.." }
 
 [package.optional-dependencies]
