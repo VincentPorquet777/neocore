@@ -29,6 +29,8 @@ them all up ([details](#quick-start-claude-code-and-codex)).
 Want the same memory inside ChatGPT, Claude or Grok as well? Use the hosted
 [NeoCore Cloud](#neocore-cloud-your-memory-in-chatgpt-claude-and-grok), or run the
 [gateway](#your-memory-inside-chatgpt-the-gateway) yourself for ChatGPT.
+Building automations? The [n8n-nodes-neocore](https://www.npmjs.com/package/n8n-nodes-neocore)
+community node lets n8n workflows and AI Agents search and add to the same memory.
 
 | | NeoCore |
 | --- | --- |
