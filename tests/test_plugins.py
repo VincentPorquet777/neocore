@@ -36,6 +36,24 @@ def test_versions_match_the_package() -> None:
         assert load(path)["version"] == neocore.__version__
 
 
+def test_the_hermes_plugin_installs_on_its_own() -> None:
+    """Hermes copies only integrations/hermes into $HERMES_HOME/plugins/neocore and runs uv lock
+    there, so the plugin must not point at the repository: neocore-memory comes from PyPI."""
+    folder = ROOT / "integrations" / "hermes"
+    project = (folder / "pyproject.toml").read_text(encoding="utf-8")
+    code = [line for line in project.splitlines() if not line.lstrip().startswith("#")]
+    assert not any("[tool.uv.sources]" in line or "../" in line for line in code)
+    lock = (folder / "uv.lock").read_text(encoding="utf-8")
+    assert "directory =" not in lock and "editable =" not in lock and "path =" not in lock
+    assert 'name = "neocore-memory"' in lock
+    manifest = (folder / "plugin.yaml").read_text(encoding="utf-8")
+    assert f'version = "{_line(manifest, "version: ")}"' in project
+
+
+def _line(text: str, start: str) -> str:
+    return next(line[len(start):].strip() for line in text.splitlines() if line.startswith(start))
+
+
 @pytest.mark.parametrize(("hooks", "host"), [
     ("integrations/claude-code/hooks/hooks.json", "claude"),
     ("integrations/codex/hooks.json", "codex"),
