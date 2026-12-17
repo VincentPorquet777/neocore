@@ -74,14 +74,14 @@ wheels = [
 
 [[package]]
 name = "hermes-plugin-neocore"
-version = "0.4.4"
+version = "0.4.6"
 source = { virtual = "." }
 dependencies = [
     { name = "neocore-memory", extra = ["embed"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "neocore-memory", extras = ["embed"], directory = "../.." }]
+requires-dist = [{ name = "neocore-memory", extras = ["embed"], specifier = ">=0.4.4,<0.5" }]
 
 [[package]]
 name = "hf-xet"
@@ -178,7 +178,11 @@ wheels = [
 [[package]]
 name = "neocore-memory"
 version = "0.4.6"
-source = { directory = "../.." }
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/2a/87/541b5806fd7d3d36c232dc1ed7e5ee89acb0b68d1c79acc6ea1d813a9ccd/neocore_memory-0.4.6.tar.gz", hash = "sha256:50b612071279af9f081b0dabce08b858988ec82a76212ab8fdd1e1e1bb87de6a", size = 1484095, upload-time = "2026-12-16T10:31:00.759Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/76/81/8ae229dabcbaf79e9a8167ad39d8d512a102d3a2261bf9495751630bb2b8/neocore_memory-0.4.6-py3-none-any.whl", hash = "sha256:cf85677df255d2fbacf4fbe870080b296c8dfa2d207a56e2ce77f6ae588e0720", size = 502985, upload-time = "2026-12-16T10:30:58.624Z" },
+]
 
 [package.optional-dependencies]
 embed = [
@@ -186,23 +190,6 @@ embed = [
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "onnxruntime" },
     { name = "tokenizers" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "numpy", marker = "extra == 'embed'", specifier = ">=1.24,<3" },
-    { name = "onnxruntime", marker = "python_full_version >= '3.11' and extra == 'embed'", specifier = ">=1.17,<2" },
-    { name = "onnxruntime", marker = "python_full_version < '3.11' and extra == 'embed'", specifier = ">=1.17,<1.24" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
-    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5" },
-    { name = "tokenizers", marker = "extra == 'embed'", specifier = ">=0.15,<1" },
-]
-provides-extras = ["embed", "dev"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8" },
-    { name = "ruff", specifier = ">=0.5" },
 ]
 
 [[package]]
