@@ -1,7 +1,7 @@
 {
   "name": "neocore",
   "displayName": "NeoCore",
-  "version": "0.4.5",
+  "version": "0.4.7",
   "description": "One memory for every AI you use: Grok Build, Claude Code, Codex and others share it. Your agent searches past chats and facts with the memory tools, and every finished turn is kept.",
   "author": {
     "name": "VincentPorquet777"

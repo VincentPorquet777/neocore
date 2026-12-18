@@ -20,7 +20,8 @@ NeoCore itself is a Python package. Install it once, then add this plugin:
 pipx install "neocore-memory[embed]" && neocore setup
 ```
 
-The plugin runs `neocore`, so it must be on your PATH. If `neocore setup` already set up
+The plugin runs `neocore`, so it must be on your PATH, and it needs NeoCore 0.4.7 or later
+(`pipx upgrade neocore-memory` updates an older install). If `neocore setup` already set up
 Grok Build (Cursor) on this machine, the plugin's hooks stay quiet and each turn is kept once.
 
 Everything stays on your machine unless you connect it to your own memory server with
