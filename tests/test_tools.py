@@ -151,6 +151,38 @@ def test_cursor_hooks_let_the_prompt_through_and_pair_prompt_with_reply(home: Pa
         "fix the nav", "Nav fixed.", "/work/site")
 
 
+def test_grok_build_plugin_hooks_keep_a_turn_once_beside_setups_own(home: Path, monkeypatch,
+                                                                    capsys) -> None:
+    monkeypatch.setattr(memory, "claude_stop_hook", lambda *a, **k: None)
+
+    def turn(session: str, *flags: str) -> bool:
+        base = {"conversation_id": session, "workspace_roots": ["/work/site"]}
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({**base, "prompt": "fix it"})))
+        hosts.main(["cursor", "prompt", *flags])
+        assert json.loads(capsys.readouterr().out) == {"continue": True}
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({**base, "text": "Fixed."})))
+        hosts.main(["cursor", "reply", *flags])
+        return memory.last_turn(str(spool.path_for(memory.HOME, "cursor", session)),
+                                "cursor") is not None
+
+    assert not tools.cursor_hooks_set_up()
+    assert turn("plugin-only", "--plugin")  # the plugin alone keeps the turn
+    (home / ".cursor").mkdir()
+    (home / ".cursor" / "hooks.json").write_text(json.dumps({"hooks": {"stop": [
+        {"command": "their-own-hook"}]}}), encoding="utf-8")
+    assert not tools.cursor_hooks_set_up() and turn("theirs", "--plugin")
+    (home / ".cursor" / "hooks.json").write_text(json.dumps({"hooks": {"beforeSubmitPrompt": [
+        {"command": '"/dev/venv/python" -m dev_memory host-hook cursor prompt'}]}}),
+        encoding="utf-8")  # a development install's own hook counts as set up too
+    assert tools.cursor_hooks_set_up() and not turn("dev", "--plugin")
+    (home / ".cursor" / "hooks.json").write_text(json.dumps({"hooks": {"stop": [
+        {"command": "their-own-hook"}]}}), encoding="utf-8")
+    tools.install("cursor")
+    assert tools.cursor_hooks_set_up()
+    assert not turn("both", "--plugin")  # setup's own hooks keep it instead: once, not twice
+    assert turn("both")
+
+
 def _cline_hook(home: Path, event: str) -> Path:
     return home / "Documents" / "Cline" / "Hooks" / (event + (".ps1" if os.name == "nt" else ""))
 
