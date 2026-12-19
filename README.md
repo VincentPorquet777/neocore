@@ -11,6 +11,7 @@
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 [![VincentPorquet777/neocore MCP server](https://glama.ai/mcp/servers/VincentPorquet777/neocore/badges/score.svg)](https://glama.ai/mcp/servers/VincentPorquet777/neocore)
+[![Paper DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25062251.svg)](https://doi.org/10.5281/zenodo.25062251)
 
 ### One local memory for Claude Code, Codex, Cursor, Cline, Gemini CLI and Hermes. Zero LLM calls on recall.
 
@@ -1088,7 +1089,8 @@ More in [docs/how-it-works.md](docs/how-it-works.md) and [docs/governance.md](do
 
 Everything below runs through `neocore.Memory` and `GovernedRecall` from this repository. The
 recall step makes no model calls. Reader and judge are the only models. See
-[evals/README.md](evals/README.md) to reproduce them.
+[evals/README.md](evals/README.md) to reproduce them. The method and these results are written up
+in the [NeoCore paper](https://doi.org/10.5281/zenodo.25062251) on Zenodo.
 
 | Benchmark | Questions | NeoCore | Reader / judge | Recall p50 | Cost |
 | --- | --- | --- | --- | --- | --- |
@@ -1156,6 +1158,23 @@ NeoCore 0.3 is beta.
 - **Cline is new (0.4.5).** Its hooks were built from Cline 4.1's source, tested with the inputs
   it sends, and run on Windows the way Cline runs them (PowerShell, the real hook files, text in
   French, Japanese and emoji). They have not yet been checked inside a live Cline chat.
+
+## Cite
+
+The paper is on Zenodo: [doi.org/10.5281/zenodo.25062251](https://doi.org/10.5281/zenodo.25062251)
+(that DOI always opens the newest version; v2 of 19 Dec 2026 is
+[10.5281/zenodo.25426422](https://doi.org/10.5281/zenodo.25426422)).
+
+```bibtex
+@misc{porquet2026neocore,
+  author    = {Porquet, Vincent},
+  title     = {NeoCore: Zero-Model-Call, Governed Recall for a Long-Term Memory Shared Across AI Coding Agents},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25062251},
+  url       = {https://doi.org/10.5281/zenodo.25062251}
+}
+```
 
 ## License
 
