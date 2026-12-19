@@ -39,7 +39,8 @@ Recall works in four steps.
    **receipt** lists every delivered excerpt (evidence id and character offsets) and every fact
    with its sources.
 
-On LoCoMo, recall takes a median of 22 ms on a laptop, with no network and no model calls.
+On LoCoMo, recall takes a median of 16 ms (p95 20 ms) on a desktop CPU, the embedding of the question
+included, with no network and no model calls (`python evals/recall_speed.py` measures it).
 
 ## 3. Grow: facts, sleep, lessons (background)
 
