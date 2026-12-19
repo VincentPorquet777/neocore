@@ -1098,7 +1098,8 @@ recall step makes no model calls. Reader and judge are the only models. See
 
 Recall speed on LoCoMo has its own free check, no API key needed: `python evals/recall_speed.py`
 times all 1,540 recalls, the embedding of the question included, and checks every receipt for
-model calls. On 0.4.5, on a desktop CPU (Intel i9-12900K): p50 16 ms, p95 20 ms, 0 model calls.
+model calls. On 0.4.7, on a desktop CPU (Intel i9-12900K, Python 3.14): p50 15.4 ms, p95 19.5 ms,
+worst 27.5 ms, 0 model calls.
 
 By category:
 
