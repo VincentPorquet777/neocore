@@ -121,6 +121,7 @@ Then run each benchmark:
 M=~/.neocore/models/bge-small-en-v1.5-onnx-Q
 
 python evals/governance.py --model-dir $M --out governance.json   # free, ~20 min on CPU
+python evals/recall_speed.py                                      # free: recall time, question embedding included
 
 python evals/locomo.py answer --run runs/locomo --model-dir $M    # ~$2.50
 python evals/locomo.py judge  --run runs/locomo
