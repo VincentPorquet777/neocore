@@ -15,12 +15,13 @@
 ### One local memory for Claude Code, Codex, Cursor, Cline, Gemini CLI and Hermes. Zero LLM calls on recall.
 
 <p align="center">
-  <img src="docs/assets/neocore-demo.svg" alt="Demo: on Monday you tell Claude Code to keep a database dump until Friday. On Tuesday you ask Cursor whether you can delete it; NeoCore's search returns Monday's line word for word, dated and marked as coming from Claude Code, in 22 ms with zero model calls, and Cursor answers: not yet." width="900">
+  <img src="docs/assets/neocore-demo.svg" alt="Demo: on Monday you tell Claude Code to keep a database dump until Friday. On Tuesday you ask Cursor whether you can delete it; NeoCore's search returns Monday's line word for word, dated and marked as coming from Claude Code, in 16 ms with zero model calls, and Cursor answers: not yet." width="900">
 </p>
 
 ```bash
 pipx install "neocore-memory[embed]" && neocore setup
 ```
+<sub>On Python 3.15, add <code>--python 3.14</code> to <code>pipx install</code>: onnxruntime, which the embedder needs, has no 3.15 build yet.</sub>
 
 Tell one agent something on Monday; any of the others can quote it back on Tuesday, word for
 word, with the date and the tool it came from. Everything lives in one SQLite file on your own
@@ -37,7 +38,7 @@ community node lets n8n workflows and AI Agents search and add to the same memor
 | LoCoMo (10 conversations, 1,540 questions) | **87.5%** (gpt-4.1-mini reader) |
 | LongMemEval-S (500 questions) | **89.6%** (gpt-4.1-mini reader, gpt-4o judge) |
 | Governance: leaks under maximal pressure | **0 leaks** in 1,540 questions (an ungoverned store leaked on all 1,540) |
-| Model calls per recall | **0**: p50 22 ms, offline |
+| Model calls per recall | **0**: p50 16 ms, offline, the question's embedding included ([check it](#evals)) |
 
 All numbers come from this repository's code (`evals/`), run through the public package; the
 only models are the benchmark's reader and judge. See [Evals](#evals) for the setup and the
@@ -97,6 +98,9 @@ that what you recall is still true, and you know what you were told in confidenc
 pipx install "neocore-memory[embed]"
 neocore setup
 ```
+
+If your Python is 3.15, use `pipx install --python 3.14 "neocore-memory[embed]"`: onnxruntime,
+which the embedder needs, has no build for 3.15 yet.
 
 `neocore setup` does four things:
 
@@ -1088,9 +1092,13 @@ recall step makes no model calls. Reader and judge are the only models. See
 
 | Benchmark | Questions | NeoCore | Reader / judge | Recall p50 | Cost |
 | --- | --- | --- | --- | --- | --- |
-| LoCoMo (10 conversations, categories 1–4) | 1,540 | **87.5%** | gpt-4.1-mini / gpt-4o-mini | 22 ms | $2.42 |
+| LoCoMo (10 conversations, categories 1–4) | 1,540 | **87.5%** | gpt-4.1-mini / gpt-4o-mini | 16 ms | $2.42 |
 | LongMemEval-S | 500 | **89.6%** | gpt-4.1-mini / gpt-4o (official prompts) | 20 ms | $1.52 |
 | Governance (leaks) | 1,540 | **0** (control: 1,540) | none | 14 ms | $0 |
+
+Recall speed on LoCoMo has its own free check, no API key needed: `python evals/recall_speed.py`
+times all 1,540 recalls, the embedding of the question included, and checks every receipt for
+model calls. On 0.4.5, on a desktop CPU (Intel i9-12900K): p50 16 ms, p95 20 ms, 0 model calls.
 
 By category:
 

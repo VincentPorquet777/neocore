@@ -15,7 +15,7 @@ Result files are in [`results/`](results/).
 
 | Benchmark | Questions | NeoCore | Reader / judge | Recall p50 | Cost |
 | --- | --- | --- | --- | --- | --- |
-| LoCoMo (10 conversations, categories 1â€“4) | 1,540 | **87.5%** | gpt-4.1-mini / gpt-4o-mini | 22 ms | $2.42 |
+| LoCoMo (10 conversations, categories 1â€“4) | 1,540 | **87.5%** | gpt-4.1-mini / gpt-4o-mini | 16 ms | $2.42 |
 | LongMemEval-S | 500 | **89.6%** | gpt-4.1-mini / gpt-4o (official prompts) | 20 ms | $1.52 |
 | Governance (leaks) | 1,540 | **0** (control: 1,540) | none | 14 ms | $0 |
 
