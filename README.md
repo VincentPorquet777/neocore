@@ -7,6 +7,8 @@
 
 <!-- mcp-name: io.github.VincentPorquet777/neocore -->
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-vincentporquet777-neocore-93e0a95e/badge.svg)](https://www.tensorblock.co/mcp/servers/github-vincentporquet777-neocore-93e0a95e)
+
 [![test](https://github.com/VincentPorquet777/neocore/actions/workflows/test.yml/badge.svg)](https://github.com/VincentPorquet777/neocore/actions/workflows/test.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
