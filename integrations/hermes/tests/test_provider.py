@@ -164,7 +164,10 @@ def test_config_round_trip(home):
     provider.save_config({"scope": "user", "budget_chars": "12000", "junk": 1}, str(home))
     config = plugin.load_config(home / plugin.DATA_DIR)
     assert config == {"scope": "user", "budget_chars": 12000, "dense_recall": False,
-                      "language": "english", "neosift": "auto", "shared": "off", "owners": ""}
+                      "language": "english", "neosift": "auto", "shared": "off", "owners": "",
+                      "tools": "full"}
+    provider.save_config({"tools": "everything"}, str(home))
+    assert plugin.load_config(home / plugin.DATA_DIR)["tools"] == "full"  # unknown: the default
 
 
 def test_the_language_setting_chooses_the_embedder(home):
@@ -268,3 +271,31 @@ def test_off_inside_neocores_own_background_calls(monkeypatch):
     assert provider.is_available()
     monkeypatch.setenv("NEOCORE_DISABLED", "1")
     assert not provider.is_available()
+
+
+def tools_mode(home, mode):
+    config = home / plugin.DATA_DIR / "config.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "tools": mode}))
+
+
+def test_lean_keeps_search_and_forget_in_hermess_own_memory(home):
+    tools_mode(home, "lean")
+    manager, provider = start(home, "s1")
+    names = {t["name"] for t in manager.get_all_tool_schemas()}
+    assert {"neocore_search", "neocore_forget"} <= names  # "forget that" must still work
+    manager.shutdown_all()
+
+
+def test_none_offers_no_tools_and_still_recalls(home):
+    tools_mode(home, "none")
+    manager, provider = start(home, "s1")
+    turn(manager, provider, "I moved to Lisbon in May for the Feedzai job.", "Congratulations!")
+    manager.shutdown_all()
+    manager, provider = start(home, "s2")
+    assert provider.get_tool_schemas() == []
+    assert not any(t["name"].startswith("neocore_") for t in manager.get_all_tool_schemas())
+    assert "neocore_search" not in provider.system_prompt_block()  # never point at a missing tool
+    assert "Lisbon" in provider.prefetch("Where do I live now? Lisbon?", session_id="s2")
+    refused = json.loads(provider.handle_tool_call("neocore_search", {"query": "Lisbon"}))
+    assert "error" in refused
+    manager.shutdown_all()

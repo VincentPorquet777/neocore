@@ -47,9 +47,14 @@ LANGUAGES = ("english", "multilingual")
 SCOPES = ("auto", "profile", "chat", "user")
 SIFT_MODES = ("auto", "off")
 SHARE_MODES = ("auto", "off")
+# Which memory tools the AI is offered. Every tool's schema rides along on every turn, so fewer
+# tools is fewer tokens per turn. full: all of them. lean: only looking things up (search, open;
+# a memory of Hermes's own keeps forget, so "forget that" still works). none: recall only.
+TOOL_MODES = ("full", "lean", "none")
+LEAN_TOOLS = ("neocore_search", "neocore_open")
 DEFAULTS: dict[str, Any] = {"scope": "auto", "budget_chars": 8000, "dense_recall": True,
                             "language": "english", "neosift": "auto", "shared": "auto",
-                            "owners": ""}
+                            "owners": "", "tools": "full"}
 HOST = "hermes"  # how the shared memory names Hermes's turns, next to claude-code and codex
 SPAWN_SYNC = True  # tests turn the detached background sync off
 # Hermes pins this plugin's NeoCore (catalog sha; `hermes plugins update`): NeoCore never
@@ -86,6 +91,21 @@ SHARED_NOTE = (
     "worked on when, neocore_facts lists current facts. Call neocore_remember only when the "
     "person asks you to remember something, and neocore_feedback when they correct how you "
     "did something."
+)
+SHARED_LEAN_NOTE = (
+    "NeoCore memory is on: one memory shared by every AI harness this person uses (Claude Code, "
+    "Codex, Hermes, ...), on all their machines. Before a turn, dated items from it may appear "
+    "in a memory block, each saying which AI and project it came from. To look further, call "
+    "neocore_search; neocore_open reads one item in full."
+)
+SHARED_RECALL_NOTE = (
+    "NeoCore memory is on: one memory shared by every AI harness this person uses (Claude Code, "
+    "Codex, Hermes, ...), on all their machines. Before a turn, dated items from it may appear "
+    "in a memory block, each saying which AI and project it came from."
+)
+RECALL_NOTE = (
+    "NeoCore long-term memory is on. Before a turn, dated excerpts from earlier conversations "
+    "may appear in a memory block."
 )
 # Recalled context Hermes fenced into a message is not something the person said: never store it.
 _FENCED = re.compile(r"<memory-context>.*?</memory-context>", re.S | re.I)
@@ -160,6 +180,9 @@ def load_config(folder: Path) -> dict[str, Any]:
     if config["shared"] not in SHARE_MODES:
         config["shared"] = DEFAULTS["shared"]
     config["owners"] = str(config["owners"] or "")
+    config["tools"] = str(config["tools"]).lower()
+    if config["tools"] not in TOOL_MODES:
+        config["tools"] = DEFAULTS["tools"]
     return config
 
 
@@ -608,7 +631,10 @@ class NeoCoreMemoryProvider(MemoryProvider):
             self._store = self._engine = None
 
     def system_prompt_block(self) -> str:
-        return SHARED_NOTE if self._shared is not None else SYSTEM_NOTE
+        mode = self._config["tools"]
+        if self._shared is not None:
+            return {"lean": SHARED_LEAN_NOTE, "none": SHARED_RECALL_NOTE}.get(mode, SHARED_NOTE)
+        return RECALL_NOTE if mode == "none" else SYSTEM_NOTE
 
     # -- recall ------------------------------------------------------------------------------
 
@@ -855,14 +881,20 @@ class NeoCoreMemoryProvider(MemoryProvider):
     # -- tools -------------------------------------------------------------------------------
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
+        mode = self._config["tools"]
+        if mode == "none":
+            return []
         if self._shared is not None:
             from neocore.shared.tools import TOOLS
 
             return [{"name": t["name"], "description": t["description"],
-                     "parameters": t["inputSchema"]} for t in TOOLS]
+                     "parameters": t["inputSchema"]} for t in TOOLS
+                    if mode == "full" or t["name"] in LEAN_TOOLS]
         return [SEARCH_TOOL, FORGET_TOOL]
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
+        if tool_name not in {t["name"] for t in self.get_tool_schemas()}:
+            return json.dumps({"error": f"unknown tool {tool_name}"})  # not offered in this mode
         if self._shared is not None:
             return self._shared_tool(tool_name, args)
         if self._engine is None:
@@ -969,6 +1001,13 @@ class NeoCoreMemoryProvider(MemoryProvider):
                             "Claude Code and Codex share (or the memory server it is connected "
                             "to), so every harness remembers the same things. Groups and other "
                             "people keep their own. off: Hermes keeps a memory of its own."},
+            {"key": "tools", "default": DEFAULTS["tools"], "choices": list(TOOL_MODES),
+             "description": "Which memory tools the AI gets; each tool's description is sent "
+                            "with every turn. full: all of them (search, open, timeline, facts, "
+                            "remember, ...; about 1,700 tokens a turn in your own chats). lean: "
+                            "only search and open (about 500). none: no tools, memory still "
+                            "arrives before each turn on its own (0). In a memory of Hermes's "
+                            "own, full and lean both give search and forget (about 250)."},
             {"key": "owners", "default": DEFAULTS["owners"],
              "description": "Your own user ids on messaging platforms, comma separated (e.g. "
                             "telegram:123456789). Direct messages from them join the shared "

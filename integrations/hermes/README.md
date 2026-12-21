@@ -65,10 +65,11 @@ Hermes uses whatever that machine is set up with; nothing else to configure.
 | `dense_recall` | `true` | Also match meaning, not only words. Downloads the embedding model once (see below). `false`: word matching only, no download. |
 | `language` | `english` | The language of your chats. `multilingual`: use multilingual-e5-small (~135 MB, about 100 languages) instead of the English model. On 20 test questions it found the right memory for 18 in Arabic (English model: 2) and 20 in Chinese (9). The shared memory keeps the model it has; switch it with `neocore embedder multilingual`. |
 | `neosift` | `auto` | NeoSift, the relevance model. `auto`: on a machine with an NVIDIA graphics card or Apple silicon, install it once in the background and filter every recall with it. `off`: never. |
+| `tools` | `full` | Which memory tools the AI gets. Each tool's description travels with every turn, so fewer tools means fewer tokens. `full`: all of them (below; about 1,700 tokens a turn in your own conversations). `lean`: only `neocore_search` and `neocore_open` (about 500). `none`: no tools; memory still arrives before each turn on its own (0). A chat's own memory gets `neocore_search` and `neocore_forget` (about 250) with `full` or `lean`. |
 
 ## Tools
 
-In your own conversations Hermes gets the same tools as Claude Code and Codex:
+In your own conversations Hermes gets the same tools as Claude Code and Codex (with `tools: lean`, only search and open):
 
 | Tool | What it does |
 |---|---|

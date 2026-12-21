@@ -281,3 +281,26 @@ def test_neocore_never_updates_itself_inside_hermes(tmp_path, monkeypatch):
 
     child = llm.child_env(**spawned[0][1])
     assert child["NEOCORE_NO_UPDATE"] == "1" and child[update.PINNED_BY] == "hermes"
+
+
+def test_lean_offers_only_search_and_open(machine):
+    manager, provider = start(machine, config={"tools": "lean"})
+    names = {t["name"] for t in provider.get_tool_schemas()}
+    assert names == {"neocore_search", "neocore_open"}
+    note = provider.system_prompt_block()
+    assert "neocore_search" in note and "neocore_open" in note
+    assert "neocore_remember" not in note and "neocore_timeline" not in note
+    assert "PELICAN-42" in provider.handle_tool_call("neocore_search",
+                                                     {"query": "atlas deploy codeword"})
+    refused = provider.handle_tool_call("neocore_remember", {"text": "not offered in lean"})
+    assert "error" in refused and "unknown tool" in refused
+    manager.shutdown_all()
+
+
+def test_none_still_recalls_the_shared_memory(machine):
+    manager, provider = start(machine, config={"tools": "none"})
+    assert provider._shared is not None and provider.get_tool_schemas() == []
+    assert "neocore_" not in provider.system_prompt_block()
+    assert "PELICAN-42" in provider.prefetch("What is the deploy codeword for the atlas release?",
+                                             session_id="h1")
+    manager.shutdown_all()
