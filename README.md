@@ -1002,6 +1002,10 @@ hermes plugins enable neocore
 hermes memory setup          # pick "neocore"
 ```
 
+Install with the GitHub path above, not `hermes plugins install neocore` from Hermes's plugin
+list: the list still points at NeoCore 0.4.4, which fails when enabled. The fix is waiting for
+review in [NousResearch/hermes-agent#172061](https://github.com/NousResearch/hermes-agent/pull/172061).
+
 Your own Hermes conversations (the CLI, the desktop app, and your own direct messages) join the
 same memory as Claude Code and Codex: this machine's after `neocore setup`, or your memory
 server after `neocore connect`. Hermes gets the same memory tools. Groups, and anyone else who

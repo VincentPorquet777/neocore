@@ -40,6 +40,10 @@ hermes plugins enable neocore
 hermes memory setup          # pick "neocore"
 ```
 
+Install with the GitHub path above, not `hermes plugins install neocore` from Hermes's plugin
+list: the list still points at NeoCore 0.4.4, which fails when enabled. The fix is waiting for
+review in [NousResearch/hermes-agent#172061](https://github.com/NousResearch/hermes-agent/pull/172061).
+
 Or copy this folder to `$HERMES_HOME/plugins/neocore/`, install `neocore-memory[embed]` into the
 Hermes environment, and set `memory.provider: neocore` in `config.yaml`.
 
