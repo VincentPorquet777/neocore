@@ -8,7 +8,7 @@ import json
 import re
 from argparse import Namespace
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -351,9 +351,10 @@ def test_the_off_switches_save_and_show_nothing(
 def test_a_new_chat_is_shown_the_other_chats_and_codex_once_per_compaction(
     home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    recent = f"{datetime.now(timezone.utc) - timedelta(days=1):%Y-%m-%d}"  # the index has an age limit
     for session in ("s1", "s2"):
         assert cards.keep(home, host="claude-code", session_id=session, title=f"Chat {session}",
-                          text=CARD.replace("2026-11-01", "2026-12-01")) == "captured"
+                          text=CARD.replace("2026-11-01", recent)) == "captured"
     _event(monkeypatch, session_id="s2")
     cards.session_hook()
     added = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]

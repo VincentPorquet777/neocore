@@ -1,15 +1,17 @@
 """NeoSift: NeoCore's own relevance filter, run locally on a graphics card.
 
 NeoSift 32M is a small cross-encoder trained to say which recalled memories would help with a
-prompt. Its teacher was a frontier model grading real coding-assistant prompts; on a held-out
-test of 103 real prompts it ranks memories at 0.914 (the teacher 0.970). It scores a 48-memory
-prompt in under 0.1 s on a recent graphics card, but takes 7-8 s on a desktop processor, longer
-than a prompt can wait, so it is installed only where a graphics card is found (NVIDIA, or
-Apple silicon). Without it, NeoCore injects its top matches within the budget.
+prompt. Frontier models graded the real coding-assistant prompts it learned from. On 337 later
+prompts it had never seen, Version D (this release) puts 73.8% of the best five memories in its
+own top five, against 69.4% for round 10, the model before it. It scores a 48-memory prompt in
+under 0.1 s on a recent graphics card, but takes seconds on a desktop processor, longer than a
+prompt can wait, so it is installed only where a graphics card is found (NVIDIA, or Apple
+silicon). Without it, NeoCore injects its top matches within the budget.
 
 ``neocore sift install`` makes ``~/.neocore/sift``: its own Python environment (torch,
-transformers), the pinned model and ``server.py`` (a copy of ``neocore.neosift_server``). The
-NeoCore daemon starts the server on the first prompt that needs it; it listens on 127.0.0.1 and
+transformers), the pinned model and ``server.py`` (a copy of ``neocore.neosift_server``). After an
+update, the background sync moves an installed NeoSift to the new release's model (``upgrade``).
+The NeoCore daemon starts the server on the first prompt that needs it; it listens on 127.0.0.1 and
 keeps nothing. When it cannot answer in time, the prompt gets unfiltered recall instead.
 """
 
@@ -27,31 +29,33 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from neocore.llm import child_env
 
-NAME = "neosift-32m-r10"
+NAME = "neosift-32m-vd"
 MODEL_URL = ("https://github.com/VincentPorquet777/neocore/releases/download/"
              f"{NAME}/{NAME}.zip")
 # Pinned: a download that does not match is refused, never loaded.
-MODEL_SHA256 = "4e58d6e3be6206a0708bee45d5d4d23b47a193a9404b6920f87639bc14261e3d"
+MODEL_SHA256 = "eb30d4cf22319b8d0c4e6fab648b8984242126865e4538ec3c2f8f1dc7ad50a5"
 PORT = 8796
 TIMEOUT = 2.5  # seconds per scoring request; the hook waits 6 in all
 MAX_SECONDS = 1.5  # slower than this per 48 memories on this machine: not installed
-# Selection for NeoSift's scores, set on the 885 real prompts graded after their replies:
-# >= 0.4 catches 66% of the memories the replies needed at 5.7 items per prompt; 0.6 catches
-# 55% at 3.6, and each step up loses needed memories about as fast as it saves space.
+# Selection for NeoSift's scores. They are on one shared scale (``neosift.json`` "scale"), so
+# these cut-offs and the ones users set keep their meaning when the model changes. On 337 later
+# real prompts, Version D injects 8.5 memories per prompt with them, 68.5% graded useful
+# (round 10: 8.9 and 63.1%), and delivers 25.2% of all useful candidates (24.3%).
 POLICY = {"relevance_threshold": 0.4, "relevance_fallback": 0.35, "relevance_max_items": 12,
           "relevance_fallback_items": 2}
-# Per 0.1 score bin: (share the reply turned out to need, share the teacher graded useful
-# before the reply), from the same 885 prompts (55,842 memories).
+# Per 0.1 score bin on that scale: (share graded useful, share graded at least of some use), from
+# Version D on the same 337 prompts (37,051 memories).
 CALIBRATION = (
-    (0.003, 0.005), (0.019, 0.052), (0.035, 0.130), (0.057, 0.246), (0.083, 0.386),
-    (0.131, 0.568), (0.168, 0.700), (0.264, 0.843), (0.397, 0.925), (0.642, 0.993),
+    (0.034, 0.099), (0.163, 0.382), (0.273, 0.559), (0.385, 0.692), (0.440, 0.744),
+    (0.520, 0.771), (0.645, 0.859), (0.728, 0.921), (0.822, 0.956), (1.000, 1.000),
 )
-# NeoSift learned on English prompts. Measured on the same 20 facts asked and stored in five
+# NeoSift learned on English prompts. Measured with round 10 on the same 20 facts asked and stored in five
 # languages, the right memory passes 0.4 for 18/20 in English but 8-9/20 in French, Spanish,
 # Arabic and Chinese, so prompts in other languages get unfiltered recall instead.
 # Words common in other languages and rare in English prompts. Left out because English or code
@@ -110,12 +114,28 @@ SKIP_FOR = 30.0
 RESTART_AFTER = (60.0, 300.0, 1800.0)
 
 
+RETRY_UPGRADE = 86400.0  # a model upgrade that failed is tried again a day later
+
+
 class Skipped(OSError):
     """NeoSift did not answer moments ago, so this prompt does not wait for it again."""
 
 
 def folder(home: Path) -> Path:
     return home / "sift"
+
+
+def model_name(home: Path) -> str:
+    """The name of the model in ``~/.neocore/sift``, or ``""``."""
+    return str(_stamp(folder(home) / "model/neosift.json").get("name") or "")
+
+
+def _stamp(path: Path) -> dict[str, Any]:
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _python(venv: Path) -> Path:
@@ -253,6 +273,90 @@ def plan(device: str) -> list[str]:
             f"{MAX_SECONDS} s"]
 
 
+def _fetch(work: Path, model: Path, opener: Any = None,
+           keep: Callable[[], None] | None = None) -> None:
+    """Download the pinned model through ``work`` into ``model``, replacing what is there only
+    once the download matched its hash."""
+    partial = work / f"{NAME}.zip.part"
+    with (opener or urllib.request.urlopen)(MODEL_URL, timeout=600) as response, \
+            partial.open("wb") as out:
+        while block := response.read(1 << 20):
+            out.write(block)
+            if keep:
+                keep()
+    if _sha256(partial) != MODEL_SHA256:
+        partial.unlink()
+        raise OSError(f"{NAME} does not match its pinned hash; not used")
+    if model.exists():
+        shutil.rmtree(model)
+    with zipfile.ZipFile(partial) as archive:
+        names = archive.namelist()
+        if any("/" in n or "\\" in n or n.startswith(".") for n in names):
+            raise OSError("unexpected file names in the model archive")
+        archive.extractall(model)
+    partial.unlink()
+
+
+def _bench(sift: Path, server: Path) -> dict[str, Any]:
+    """Time the model beside ``server`` in NeoSift's environment."""
+    out = subprocess.run([str(_python(sift / "venv")), str(server), "bench"], capture_output=True,
+                         text=True, check=True, cwd=server.parent, env=child_env())
+    bench = json.loads(out.stdout.strip().splitlines()[-1])
+    return {"name": NAME, "device": bench["device"], "seconds": float(bench["seconds"])}
+
+
+def upgrade(home: Path, *, opener: Any = None, keep: Callable[[], None] | None = None
+            ) -> dict[str, Any]:
+    """Move an installed NeoSift to this release's model (the background sync calls it). The new
+    model is downloaded and timed beside the one in use, which stays if anything fails; the next
+    try is a day later. No setting changes: scores stay on the scale the cut-offs were set on."""
+    sift = folder(home)
+    model, previous, staged = sift / "model", sift / "previous", sift / "next"
+    if not model.exists() and previous.exists():
+        previous.rename(model)  # interrupted between the two renames below
+    if not installed(home) or model_name(home) == NAME:
+        return {}
+    note = sift / "upgrade.json"
+    last = _stamp(note)
+    if last.get("name") == NAME and 0 <= time.time() - float(last.get("at") or 0) < RETRY_UPGRADE:
+        return {}
+    note.write_text(json.dumps({"name": NAME, "at": time.time()}), encoding="utf-8")
+    before = model_name(home)
+    source = Path(__file__).resolve().parent.parent / "neosift_server.py"
+    # Someone who forced NeoSift onto a slower machine keeps the speed they accepted.
+    limit = max(MAX_SECONDS, 1.25 * float(_stamp(sift / "ready.json").get("seconds") or 0))
+    try:
+        shutil.rmtree(staged, ignore_errors=True)
+        staged.mkdir()
+        _fetch(staged, staged / "model", opener, keep)
+        shutil.copy2(source, staged / "server.py")
+        ready = _bench(sift, staged / "server.py")
+        if ready["seconds"] > limit:
+            raise RuntimeError(f"{NAME} takes {ready['seconds']:.1f} s per prompt here")
+        stop(home)
+        # The server first: it also runs the older model, but an older server would not put the
+        # new model's scores on the shared scale.
+        shutil.copy2(source, sift / "server.py")
+        shutil.rmtree(previous, ignore_errors=True)
+        model.rename(previous)
+        try:
+            (staged / "model").rename(model)
+        except OSError:
+            previous.rename(model)
+            raise
+        (sift / "ready.json").write_text(json.dumps(ready), encoding="utf-8")
+        note.unlink(missing_ok=True)
+        stop(home)  # a prompt may have started it on the older model meanwhile
+        shutil.rmtree(previous, ignore_errors=True)
+        result = {"from": before, "to": NAME}
+    except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError,
+            zipfile.BadZipFile, subprocess.SubprocessError) as error:
+        result = {"kept": before, "error": f"{type(error).__name__}: {error}"[:300]}
+    shutil.rmtree(staged, ignore_errors=True)
+    ensure(home)
+    return result
+
+
 def install(home: Path, *, force: bool = False, opener: Any = None) -> dict[str, Any]:
     """Make ``~/.neocore/sift`` and return the config settings that switch NeoSift on.
     Raises RuntimeError when this machine is too slow for it (unless ``force``)."""
@@ -270,32 +374,17 @@ def install(home: Path, *, force: bool = False, opener: Any = None) -> dict[str,
     _run([python, "-m", "pip", "install", *torch_install(device)])
     _run([python, "-m", "pip", "install", TRANSFORMERS, SAFETENSORS])
     model = sift / "model"
-    info = model / "neosift.json"
-    if not (info.exists() and json.loads(info.read_text(encoding="utf-8")).get("name") == NAME):
-        partial = sift / f"{NAME}.zip.part"
+    if model_name(home) != NAME:
+        stop(home)  # it holds the model it is running
         print(f"  downloading {NAME} ...", flush=True)
-        with (opener or urllib.request.urlopen)(MODEL_URL, timeout=600) as response:
-            partial.write_bytes(response.read())
-        if _sha256(partial) != MODEL_SHA256:
-            partial.unlink()
-            raise OSError(f"{NAME} does not match its pinned hash; not used")
-        if model.exists():
-            shutil.rmtree(model)
-        with zipfile.ZipFile(partial) as archive:
-            names = archive.namelist()
-            if any("/" in n or "\\" in n or n.startswith(".") for n in names):
-                raise OSError("unexpected file names in the model archive")
-            archive.extractall(model)
-        partial.unlink()
+        _fetch(sift, model, opener)
     shutil.copy2(Path(__file__).resolve().parent.parent / "neosift_server.py", sift / "server.py")
     # A failed download or pip step keeps the folder, so trying again is cheaper; a speed check
     # that crashes or refuses means NeoSift cannot run here, so its 2-3 GB go.
     try:
-        out = subprocess.run([python, str(sift / "server.py"), "bench"], capture_output=True,
-                             text=True, check=True, cwd=sift, env=child_env())
-        bench = json.loads(out.stdout.strip().splitlines()[-1])
-        seconds = float(bench["seconds"])
-        print(f"  NeoSift on {bench['device']}: {seconds:.2f} s per 48-memory prompt")
+        ready = _bench(sift, sift / "server.py")
+        seconds = ready["seconds"]
+        print(f"  NeoSift on {ready['device']}: {seconds:.2f} s per 48-memory prompt")
         if seconds > MAX_SECONDS and not force:
             raise RuntimeError(f"NeoSift takes {seconds:.1f} s per prompt here; it needs under "
                                f"{MAX_SECONDS} s (removed {sift})")
@@ -303,8 +392,7 @@ def install(home: Path, *, force: bool = False, opener: Any = None) -> dict[str,
             subprocess.SubprocessError):
         remove(home)
         raise
-    (sift / "ready.json").write_text(json.dumps(
-        {"name": NAME, "device": bench["device"], "seconds": seconds}), encoding="utf-8")
+    (sift / "ready.json").write_text(json.dumps(ready), encoding="utf-8")
     return {"relevance": "filter", "relevance_scorer": "neosift", **POLICY}
 
 
