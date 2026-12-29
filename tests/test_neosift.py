@@ -335,3 +335,117 @@ def test_remove_stops_the_recorded_server_first(
     (tmp_path / "sift/server.pid").write_text("4243")
     neosift.remove(tmp_path)
     assert killed == [(4242, signal.SIGTERM)] and not (tmp_path / "sift").exists()
+
+
+def test_scores_go_on_the_shared_scale() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from neocore.neosift_server import rescale
+
+    scale = [[0, 0], [0.35, 0.40], [0.40, 0.50], [0.50, 0.60], [1, 1]]
+    assert [round(rescale(s, scale), 6) for s in (0.0, 0.35, 0.375, 0.5, 1.0)] == [
+        0.0, 0.4, 0.45, 0.6, 1.0]
+    assert rescale(0.123, [[0.0, 0.0], [1.0, 1.0]]) == pytest.approx(0.123)
+
+
+def _older(home: Path, seconds: float = 0.1) -> Path:
+    """A NeoSift installed by an earlier release."""
+    sift = home / "sift"
+    (sift / "model").mkdir(parents=True)
+    (sift / "model/neosift.json").write_text(json.dumps({"name": "neosift-32m-r10"}))
+    (sift / "model/model.safetensors").write_bytes(b"old")
+    (sift / "server.py").write_text("old server")
+    (sift / "ready.json").write_text(json.dumps({"name": "neosift-32m-r10", "seconds": seconds}))
+    (sift / "venv").mkdir()
+    (sift / "venv/python").write_text("")
+    return sift
+
+
+def _new_model(monkeypatch: pytest.MonkeyPatch) -> bytes:
+    data = _archive({"neosift.json": json.dumps({"name": neosift.NAME}).encode(),
+                     "model.safetensors": b"new"})
+    monkeypatch.setattr(neosift, "MODEL_SHA256", hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(neosift, "ensure", lambda home: None)
+    monkeypatch.setattr(neosift, "health", lambda port=neosift.PORT: None)
+    return data
+
+
+def test_an_installed_neosift_moves_to_the_new_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _new_model(monkeypatch)
+    _fake_install(monkeypatch, seconds=0.2)
+    sift = _older(tmp_path)
+    kept: list[int] = []
+    result = neosift.upgrade(tmp_path, opener=lambda url, timeout: _Response(data),
+                             keep=lambda: kept.append(1))
+    assert result == {"from": "neosift-32m-r10", "to": neosift.NAME} and kept
+    assert (sift / "model/model.safetensors").read_bytes() == b"new"
+    assert (sift / "server.py").read_text(encoding="utf-8").startswith('"""NeoSift local')
+    assert neosift.installed(tmp_path) and neosift.model_name(tmp_path) == neosift.NAME
+    assert not any((sift / name).exists() for name in ("next", "previous", "upgrade.json"))
+
+    def never(*_: Any, **__: Any) -> Any:
+        raise AssertionError("already on this model")
+
+    assert neosift.upgrade(tmp_path, opener=never) == {}
+
+
+def test_a_failed_upgrade_keeps_the_model_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _new_model(monkeypatch)
+    sift = _older(tmp_path)
+    calls: list[str] = []
+
+    def bad(url: str, timeout: float) -> _Response:
+        calls.append(url)
+        return _Response(data + b"tampered")
+
+    def check(result: dict[str, Any], why: str) -> None:
+        assert result["kept"] == "neosift-32m-r10" and why in result["error"]
+        assert (sift / "model/model.safetensors").read_bytes() == b"old"
+        assert (sift / "server.py").read_text() == "old server" and neosift.installed(tmp_path)
+        assert not (sift / "next").exists()
+
+    _fake_install(monkeypatch, seconds=0.2)
+    check(neosift.upgrade(tmp_path, opener=bad), "pinned hash")
+    assert neosift.upgrade(tmp_path, opener=bad) == {} and len(calls) == 1  # not again today
+    (sift / "upgrade.json").unlink()
+    _fake_install(monkeypatch, seconds=6.0)
+    check(neosift.upgrade(tmp_path, opener=lambda url, timeout: _Response(data)), "takes 6.0 s")
+
+    # Forced onto a slow machine before: that speed was accepted, so it still gets the new model.
+    (sift / "upgrade.json").unlink()
+    (sift / "ready.json").write_text(json.dumps({"seconds": 6.0}))
+    assert neosift.upgrade(
+        tmp_path, opener=lambda url, timeout: _Response(data))["to"] == neosift.NAME
+
+
+def test_an_interrupted_upgrade_puts_the_model_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _new_model(monkeypatch)
+    _fake_install(monkeypatch, seconds=0.2)
+    sift = _older(tmp_path)
+    (sift / "upgrade.json").write_text(json.dumps(
+        {"name": neosift.NAME, "at": neosift.time.time()}))
+    (sift / "model").rename(sift / "previous")
+    assert neosift.upgrade(tmp_path) == {}  # tried today already
+    assert neosift.installed(tmp_path) and neosift.model_name(tmp_path) == "neosift-32m-r10"
+
+
+def test_the_sync_upgrades_neosift_unless_updates_are_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from neocore.assistant import memory
+
+    _older(tmp_path)
+    monkeypatch.delenv("NEOCORE_NO_UPDATE", raising=False)
+    monkeypatch.setattr(neosift, "upgrade", lambda home, keep=None: {"to": neosift.NAME})
+    run = memory._maybe_upgrade_sift
+    assert run(tmp_path, lambda: None) == {}  # NeoSift is not what filters here
+    (tmp_path / "config.json").write_text(json.dumps({"relevance_scorer": "neosift"}))
+    assert run(tmp_path, lambda: None) == {"neosift": {"to": neosift.NAME}}
+    monkeypatch.setenv("NEOCORE_NO_UPDATE", "1")
+    assert run(tmp_path, lambda: None) == {}

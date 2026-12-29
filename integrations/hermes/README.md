@@ -25,8 +25,10 @@ help.
 - **Filtered by NeoSift.** On a machine with an NVIDIA graphics card or Apple silicon, NeoSift
   (a 32M-parameter model trained for this) scores every recalled memory against the turn,
   locally, and only the ones that help are added. It installs itself once in the background
-  when it finds the graphics card. On 103 real held-out prompts it ranks memories at 0.914
-  against 0.970 for the frontier model that taught it, at 0.07 s a prompt on an RTX 3080.
+  when it finds the graphics card. On 337 later real
+  prompts it had not seen, 68.5% of what it lets through at the default cut-off is useful, at
+  0.07 s a prompt on an RTX 3080. If NeoSift was already installed, `neocore sift install` moves
+  it to the newest model.
 
 NeoCore is open source (Apache-2.0): [github.com/VincentPorquet777/neocore](https://github.com/VincentPorquet777/neocore).
 

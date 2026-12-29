@@ -820,6 +820,8 @@ def sift(args: argparse.Namespace) -> None:
     config = memory._read_json(config_path)
     if args.action == "status":
         print(json.dumps({"installed": neosift.installed(memory.HOME),
+                          "model": neosift.model_name(memory.HOME) or "none",
+                          "this release's model": neosift.NAME,
                           "graphics card": neosift.gpu() or "none",
                           "in use": config.get("relevance_scorer") == "neosift"}, indent=1))
     elif args.action == "install":

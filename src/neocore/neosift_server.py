@@ -39,6 +39,16 @@ PORT = 8796
 IDLE_SECONDS = 8 * 3600  # the daemon starts it again on the next prompt
 
 
+def rescale(score: float, scale: list[list[float]]) -> float:
+    """A model's own score on NeoSift's shared scale (``neosift.json`` "scale": [[own, shared],
+    ...], straight lines between the points), so a cut-off keeps its meaning when the model
+    changes."""
+    for (x0, y0), (x1, y1) in zip(scale, scale[1:]):
+        if score <= x1:
+            return y0 + (score - x0) * (y1 - y0) / (x1 - x0)
+    return scale[-1][1]
+
+
 class NeoSift(torch.nn.Module):
     """A cross-encoder: the [CLS] state of (prompt side, memory) -> Dense+GELU -> LayerNorm -> 1."""
 
@@ -81,6 +91,7 @@ class Scorer:
     def __init__(self) -> None:
         info = json.loads((MODEL_DIR / "neosift.json").read_text(encoding="utf-8"))
         self.name, self.max_length = info["name"], int(info.get("max_length", 512))
+        self.scale = info.get("scale") or [[0.0, 0.0], [1.0, 1.0]]
         tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR)
         self.tok = tokenizer.backend_tokenizer
         self.tok.no_padding()
@@ -124,7 +135,7 @@ class Scorer:
                 ids, mask = self._batch(side, memories)
                 with torch.autocast(self.device, dtype=torch.bfloat16, enabled=self.bf16):
                     scores += torch.sigmoid(self.model(ids, mask).float()).tolist()
-        return scores
+        return [rescale(score, self.scale) for score in scores]
 
 
 SCORER: Scorer | None = None

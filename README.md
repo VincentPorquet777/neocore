@@ -657,20 +657,28 @@ prompt. NeoSift is a 32M-parameter cross-encoder that reads the prompt, the end 
 before it and each candidate memory, and gives the chance that the memory would help. Only the
 best are injected (score >= 0.4, at most 12).
 
-It was trained on real coding-assistant prompts whose candidate memories were graded by a
-frontier model (GPT-6.1). On 103 held-out real prompts, ranking useful memories above useless
-ones:
+It was trained on real coding-assistant prompts whose candidate memories were graded by frontier
+models. The current model, Version D, was tested against the one before it (round 10) on 337
+later prompts from one heavy user that neither had seen, graded by GPT-6.1:
 
-| Scorer | Where it runs | Score |
+| 337 unseen prompts | Version D | Round 10 |
 | --- | --- | --- |
-| GPT-6.1 (the teacher) | hosted | 0.970 |
-| TypeSafe Jev 1.13 | hosted, ~$0.0007 per prompt | 0.931 |
-| **NeoSift 32M** | **your graphics card, free** | **0.914** |
+| Of the best five memories, share in its top five | **73.8%** | 69.4% |
+| Ranking useful above useless (1.0 is perfect) | **0.845** | 0.821 |
+| Injected per prompt at the default cut-off | 8.5 | 8.9 |
+| Share of the injected memories that were useful | **68.5%** | 63.1% |
 
-On prompts where no memory was useful, NeoSift still let something through 40% of the time,
-against 74% for Jev. On 885 real prompts graded *after* their replies, the default cut-off
-injected 5.7 memories per prompt and caught 66% of the memories the replies needed. Raising the
-cut-off trades needed memories away about as fast as it saves space.
+A hosted model still ranks better. On a separate locked test of 192 prompts, by the same
+top-five measure:
+
+| Scorer | Where it runs | Top five |
+| --- | --- | --- |
+| TypeSafe Jev 1.14 | hosted, paid per prompt | 82.9% |
+| **NeoSift Version D** | **your graphics card, free** | **76.3%** |
+| NeoSift round 10 | your graphics card, free | 67.5% |
+
+The weak spot is a prompt that needs no memory: only 11 of the 337 were like that, and Version D
+still injected something on 8 of them (round 10 on 5).
 
 **It runs on your graphics card.** One prompt (48 candidates) takes 0.07 s on an RTX 3080.
 `neocore setup` installs it when it finds an NVIDIA card or Apple silicon, and only if a speed
@@ -683,9 +691,15 @@ neocore sift remove
 
 It lives in `~/.neocore/sift`: its own Python environment (torch, transformers, ~2-3 GB), the
 pinned model (~120 MB, hash-checked) and a server on `127.0.0.1` that keeps nothing. If it ever
-cannot answer in time, that prompt gets unfiltered recall instead of none. It was trained on
-English prompts: in other languages it let only 8-9 of 20 needed memories through (English
-18), so a prompt that is not in English skips it and gets unfiltered recall. NeoSift is
+cannot answer in time, that prompt gets unfiltered recall instead of none.
+
+When a NeoCore update brings a new model, NeoSift moves to it by itself in the background: it
+downloads the model, times it beside the one in use, and switches only if that passes. Your
+cut-offs keep their meaning. `NEOCORE_NO_UPDATE=1` stops this too, and `neocore sift status`
+shows which model you have.
+
+NeoSift was trained on English prompts: in other languages round 10 let only 8-9 of 20 needed
+memories through (English 18), so a prompt that is not in English skips it and gets unfiltered recall. NeoSift is
 fine-tuned from [Ettin](https://huggingface.co/cross-encoder/ettin-reranker-32m-v1)
 (Apache-2.0); see [NOTICE](NOTICE).
 

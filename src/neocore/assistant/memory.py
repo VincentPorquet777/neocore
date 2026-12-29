@@ -1846,7 +1846,25 @@ def _sync_once(home: Path, lock: Path) -> dict[str, Any]:
     def keep() -> None:
         _renew_sync(lock)
 
-    return {"ingested": memory.ingest(keep), **memory.maintain(keep), **_maybe_update(home)}
+    return {"ingested": memory.ingest(keep), **memory.maintain(keep),
+            **_maybe_upgrade_sift(home, keep), **_maybe_update(home)}
+
+
+def _maybe_upgrade_sift(home: Path, keep: Callable[[], None]) -> dict[str, Any]:
+    """After an update, an installed NeoSift moves to that release's model
+    (``neosift.upgrade``); never costs the sync, and off wherever updates are off."""
+    try:
+        if _read_json(home / "config.json").get("relevance_scorer") != "neosift":
+            return {}
+        from neocore import update
+        from neocore.assistant import neosift
+
+        if neosift.model_name(home) == neosift.NAME or update.mode({}) == "off":
+            return {}
+        result = neosift.upgrade(home, keep=keep)
+    except Exception:  # noqa: BLE001
+        return {}
+    return {"neosift": result} if result else {}
 
 
 def _maybe_update(home: Path | None = None) -> dict[str, Any]:
